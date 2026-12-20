@@ -1570,3 +1570,28 @@ pub fn extract_links(text: &str) -> Vec<String> {
 
     links
 }
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_links_from_feeds_and_pages() {
+        let rss = r#"
+            <rss><channel>
+              <item><title>Ep 12</title><link>https://cdn.example/ep12.mp3</link></item>
+              <item><enclosure url="https://cdn.example/ep13.mp3" type="audio/mpeg"/></item>
+            </channel></rss>"#;
+        let links = extract_links(rss);
+        assert!(links.iter().any(|link| link == "https://cdn.example/ep12.mp3"));
+        assert!(links.iter().any(|link| link == "https://cdn.example/ep13.mp3"));
+
+        let page = r#"<a href="https://files.example/a.iso">a</a><a href="/relative">b</a>"#;
+        let links = extract_links(page);
+        assert_eq!(links, vec!["https://files.example/a.iso".to_string()]);
+
+        // No duplicates, and js: links are ignored.
+        let twice = r#"<a href="https://x.example/1.zip">1</a><a href="https://x.example/1.zip">1</a><a href="javascript:void(0)">j</a>"#;
+        assert_eq!(extract_links(twice).len(), 1);
+    }
+}

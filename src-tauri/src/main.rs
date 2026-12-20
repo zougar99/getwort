@@ -44,10 +44,10 @@ fn main() {
                 .build()?;
 
             // ---------------------------------------------------------- tray
-            let show = MenuItem::with_id(app, "show", "Show GetWort", true, None::<&str>)?;
-            let mini = MenuItem::with_id(app, "mini", "Mini speed widget", true, None::<&str>)?;
-            let pause = MenuItem::with_id(app, "pause", "Pause all", true, None::<&str>)?;
-            let resume = MenuItem::with_id(app, "resume", "Resume all", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Show GetWort", true, Some("CmdOrCtrl+Shift+G"))?;
+            let mini = MenuItem::with_id(app, "mini", "Mini speed widget", true, Some("CmdOrCtrl+Shift+M"))?;
+            let pause = MenuItem::with_id(app, "pause", "Pause all", true, Some("CmdOrCtrl+Shift+P"))?;
+            let resume = MenuItem::with_id(app, "resume", "Resume all", true, Some("CmdOrCtrl+Shift+R"))?;
             let quit = MenuItem::with_id(app, "quit", "Quit GetWort", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &mini, &pause, &resume, &quit])?;
 

@@ -967,7 +967,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                         />
                       </label>
                       <label className="rule-field">
-                        <span className="field-label">Only links containing</span>
+                        <span className="field-label">Must contain</span>
                         <input
                           className="input mono"
                           placeholder=".mp3"
@@ -1207,7 +1207,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     </span>
                   </Row>
                   <div className="card-field">
-                    <div className="btn-row">
+                    <div className="btn-row token-row">
                       <input
                         className="input mono"
                         placeholder="paste or generate a token"

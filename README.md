@@ -119,6 +119,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 | ![About](docs/screenshots/settings-about.png) | ![About, light](docs/screenshots/settings-about-light.png) |
 | ![Command palette](docs/screenshots/palette.png) | ![Multi-select](docs/screenshots/bulk-actions.png) |
 | ![Rules](docs/screenshots/settings-rules.png) | ![Arabic interface](docs/screenshots/arabic.png) |
+| ![Watchers](docs/screenshots/settings-watchers.png) | ![API access](docs/screenshots/settings-security.png) |
+| ![Upload after finishing](docs/screenshots/settings-upload.png) | ![Mini widget](docs/screenshots/mini-widget.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 
@@ -139,6 +141,12 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
 - **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge, take-over rules by size and extension, a popup with speed and queue, and a floating **“GetWort · video”** button on pages that actually play something (with a per-site block list); works in Chrome, Edge and Firefox.
+- **HLS playlists** (`.m3u8` / `.m3u`): the master playlist is parsed, the variant with the highest `BANDWIDTH` is chosen, the `#EXT-X-MAP` init segment is written first and the segments are fetched one after another into a single file — the usual "this is a stream, not a file" case finally works. AES-128 encrypted playlists are rejected with a clear message instead of a broken file.
+- **Adaptive connections**: when throughput falls under half of what the same download already reached, GetWort trims its parallel connections (down to one) instead of hammering a struggling origin; the count grows back when the speed recovers.
+- **Watchers (RSS / page crawler)**: point one at a feed or a listing page plus a pattern (`.mp3`, `.iso`, `1080p`), and every ten minutes the engine extracts the links, skips the ones it has already queued and adds the rest to the queue in the folder you chose. Up to 30 watchers; *Check now* polls immediately.
+- **Tray icon and mini widget** (desktop app): show / hide, a small always-on-top speed widget, pause all, resume all and quit from the tray menu, without opening the main window.
+- **API token and LAN mode**: require `Authorization: Bearer <token>` (or `?token=`) on every `/api` call, and optionally bind `0.0.0.0` so a phone or another machine on your network can open the UI. The UI asks for the token once and remembers it; the CLI reads `GETWORT_TOKEN`.
+- **Upload after finishing**: files can be PUT to a WebDAV folder (Nextcloud, ownCloud, a NAS) as soon as they finish, with optional basic authentication.
 - **Proxy and custom User-Agent** applied to every request (rebuilt from settings, no restart).
 - **Night schedule**: a different speed limit inside a time window, in your own timezone.
 - **Auto-sort** finished files into `Video/`, `Audio/`, `Archives/`, `Documents/`, `Programs/`.
@@ -245,10 +253,11 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 | `GETWORT_HOST` | `127.0.0.1` | Bind address. Keep it on loopback unless you really mean it |
 | `GETWORT_DATA_DIR` | OS config dir | Where `state.json` lives |
 | `GETWORT_DOWNLOAD_DIR` | `~/Downloads/GetWort` | Default download folder |
+| `GETWORT_TOKEN` | — | API token, when the engine requires one (used by the CLI) |
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
-Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Rules, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
+Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Rules, Watchers, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
 
 ### How it works
 
@@ -286,6 +295,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2" \| "metalink", start}` — metalink is also detected from the content |
 | `GET /api/events` | Server-Sent Events: `hello`, `download`, `removed`, `settings`, `toast`, `turbo` |
 | `POST /api/turbo` | `{minutes}` — lift every speed limit until the timer ends (`0` cancels) |
+| `POST /api/watchers/check` | Poll every watcher now instead of waiting for the ten-minute tick |
 | `GET /api/logs` | Recent engine activity: `{logs: [{at, level, message}]}` |
 | `GET /api/update` | Latest GitHub release vs. the running version |
 | `POST /api/tools/hash` | `{path, algorithm}` → SHA-256 / SHA-1 / MD5 of a local file |
@@ -320,23 +330,23 @@ getwort/
 cargo test -p getwort-engine
 ```
 
-Unit tests cover filename sanitising, header parsing, segment planning and stealing, categories, the clock window parser, aria2 input-file parsing, rate parsing, state persistence and checksum helpers. End-to-end tests run a real axum source server and check the full pipeline: multi-connection downloads, pause/resume, checksum verification, mirror fallback, priority ordering, per-download limits and that the worker pool writes every byte exactly once. CI runs them on every push and pull request.
+Unit tests cover filename sanitising, header parsing, segment planning and stealing, categories, the clock window parser, aria2 input-file parsing, rate parsing, state persistence, checksum helpers and the RSS/Atom link extractor used by the watchers. End-to-end tests run a real axum source server and check the full pipeline: multi-connection downloads, pause/resume, checksum verification, mirror fallback, priority ordering, per-download limits and that the worker pool writes every byte exactly once. CI runs them on every push and pull request.
 
 ### Security notes
 
-- The API binds to `127.0.0.1` and has no authentication: it is meant for your machine only. Do not expose it to a network.
+- The API binds to `127.0.0.1` by default and has no authentication: it is meant for your machine only.
+- If you need it from another device, turn on **Settings → Connection → API access**: set a token (every `/api` call then needs `Authorization: Bearer <token>` or `?token=`, except `/api/health`), and only then switch **Listen on the local network** on. The token and the WebDAV password live in `state.json` in clear text — it is a LAN convenience, not a vault.
 - Downloads only use `http(s)`; filenames are sanitised, nothing is executed after download.
 - The Tauri window has no IPC surface: the UI talks to the local engine over HTTP only.
 
 ### Roadmap
 
-- FTP/FTPS and HLS/DASH segments
+- FTP/FTPS, and DASH (`.mpd`) on top of the HLS support
 - BitTorrent / magnet links
 - Native messaging host so the extension can run without a fixed port
-- Metalink, HLS/DASH and FTP
 - Scheduling windows (start/stop hours) per queue
-- Metalink / chunk checksums
-- Arabic / French interface, tray icon and mini-window
+- Per-chunk checksums inside metalink files
+- S3 / object-storage uploads next to WebDAV
 - macOS packaging
 
 ### Credits

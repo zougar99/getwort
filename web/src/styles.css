@@ -890,6 +890,14 @@ kbd {
   background: rgba(255, 255, 255, 0.07);
 }
 
+.row-chip.hls {
+  color: var(--accent-bright);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  letter-spacing: 0.04em;
+  font-weight: 700;
+}
+
 .row-chip.hi {
   color: #fff;
   background: var(--accent);
@@ -2542,6 +2550,11 @@ input[type='range']::-moz-range-thumb {
   color: var(--text);
 }
 
+.token-row .input {
+  flex: 1 1 240px;
+  width: auto;
+}
+
 .btn-row {
   display: flex;
   align-items: center;
@@ -3282,7 +3295,13 @@ input[type='range']::-moz-range-thumb {
 
 /* --------------------------------------------------------- watcher helpers */
 .watcher-grid {
-  grid-template-columns: 1.4fr 0.8fr 1fr;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.7fr) minmax(0, 1.1fr);
+  align-items: start;
+}
+
+.watcher-grid .rule-field,
+.watcher-grid .input {
+  min-width: 0;
 }
 
 @media (max-width: 980px) {

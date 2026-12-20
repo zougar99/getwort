@@ -131,6 +131,26 @@ The first worker to fail sets an `abort` flag; the others stop at their next
 chunk, all workers are joined, and only then does the job report `failed`. That
 ordering means no task can still hold the file when the state is written.
 
+### 2.5b Streams (HLS)
+
+A `.m3u8`/`.m3u` URL is not a file, so `run_inner` branches off to `run_hls`
+before probing:
+
+1. fetch the playlist; if it is a **master** playlist, parse every
+   `#EXT-X-STREAM-INF` line, read its `BANDWIDTH` and pick the biggest variant;
+2. if the playlist carries `#EXT-X-KEY` with `METHOD=AES-128`, stop with a clear
+   error (decrypting needs a key fetch this build does not do);
+3. if `#EXT-X-MAP:URI="…"` is present, that init segment (the fMP4 header) is
+   written first;
+4. every segment URI is resolved against the playlist URL and fetched
+   sequentially through the same `reqwest` client, appending to
+   `<name>.getwort.part`; the record's `size` is estimated from the average
+   segment size × count so the progress bar is meaningful, and `speed`/`eta`/
+   `activeConnections` keep updating for the UI;
+5. `finish_download` renames the part file like any other download. The segments
+   are appended raw, which is exactly right for MPEG-TS and for fMP4 with an init
+   segment; there is no remux pass, so no ffmpeg is required.
+
 ### 2.6 Automation
 
 Everything here is optional and off by default:
@@ -143,6 +163,9 @@ Everything here is optional and off by default:
 | `duplicateCheck` | A URL already queued/probing/downloading/paused is refused with "Already in the list". |
 | `scheduleEnabled` + `scheduleStart/End/Limit` | `tick()` recomputes the effective limit every 400 ms: inside the window (compared in local minutes using `utcOffsetMinutes`, which the UI sends once) the scheduled limit is used, otherwise the global one. |
 | `onCompleteCommand` | After `finish()` the command runs through `sh -c` / `cmd /C` with `GETWORT_FILE`, `GETWORT_NAME`, `GETWORT_DIR`, `GETWORT_URL`, `GETWORT_SIZE` exported. |
+| `watchers[]` | Each entry is `{name, url, pattern, dir, enabled, seen[], lastCheck}`. `tick()` calls `check_watchers()` at most once a minute; a watcher is polled when ten minutes have passed since `lastCheck`. `poll_watcher` GETs the page, runs `extract_links` (RSS `<link>`, Atom `href=`, `<enclosure url=`, any `href=`, `http(s)` only, de-duplicated), keeps the links containing `pattern`, skips everything in `seen` and queues up to 20 new ones per poll. `seen` is capped so `state.json` cannot grow forever, and `POST /api/watchers/check` polls immediately. |
+| `adaptiveConnections` | `measure_speeds()` (every second) compares the current total throughput of a download with the peak it already reached (`Shared::peaks`). Under 40 % of that peak for three consecutive samples, the job's connection count is halved (never below 1) — a busy origin gets fewer sockets instead of more. When the throughput comes back above 80 % of the peak, the count climbs back toward the configured value. |
+| `uploadUrl` + `uploadUser` + `uploadPassword` | After `finish_download` the file is PUT to `<uploadUrl>/<file name>` with the shared client, adding basic auth when a user is set. Failures are logged and never roll back a completed download. |
 | `shutdownWhenDone` | When the last queued download finishes and nothing else is pending, the machine is asked to power off — and the flag resets itself so the next run is normal. |
 
 ### 2.7 Rate limiting
@@ -166,7 +189,10 @@ When every segment reaches `pos == end`:
 2. the checksum is verified if one was requested (`sha256`, `sha1`, `md5`,
    streamed in 1 MiB blocks on a blocking thread),
 3. `rename(<name>.getwort.part → <name>)` — atomic on both target filesystems,
-4. status becomes `completed`, and a toast/notification event is emitted.
+4. status becomes `completed`, and a toast/notification event is emitted;
+5. `finish_download` then runs the automation hook and, when configured, the
+   WebDAV upload — both after the rename, so a failed upload never touches the
+   finished file.
 
 If the checksum fails the part file is kept (`verified: false`) so the user can
 see what happened and retry; nothing is renamed.
@@ -185,7 +211,12 @@ see what happened and retry; nothing is renamed.
 ## 3. API reference
 
 All responses are JSON; errors are `{"error": "…"}` with a 4xx/5xx status.
-Everything is bound to loopback and unauthenticated by design.
+Everything is bound to loopback by default. If `apiToken` is set, every `/api`
+route except `/api/health` goes through the `require_token` middleware, which
+accepts `Authorization: Bearer <token>` or `?token=` (for `EventSource`, which
+cannot send headers) and answers `401 {"error": "unauthorized"}` otherwise.
+`allowLan` only changes the bind address to `0.0.0.0` — the two switches are
+independent, so you can open the port without a token if you insist.
 
 | Method & path | Body | Result |
 |---|---|---|
@@ -320,6 +351,12 @@ adds CORS headers for `chrome-extension://`, `moz-extension://` and
 - The UI is a static single-page app: no server-side rendering, no globals, and
   all URLs are relative (`/api/...`) so the same build works in a browser, behind
   the Tauri window, or behind the dev proxy.
+- `api.ts` keeps a token in `localStorage['getwort.token']`, sends it as a bearer
+  header on every call (and as `?token=` for the `EventSource`, which cannot set
+  headers), and on a `401` prompts once for the token and retries.
+- `main.tsx` renders `MiniWidget` instead of `App` when the URL carries `?mini=1`:
+  a 336×148 always-on-top window with the speed, the current file's progress and
+  pause/resume, styled by the `.mini` rules in `styles.css`.
 
 ## 5. Desktop shell (`src-tauri/`)
 
@@ -331,6 +368,15 @@ and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 - The webview is the OS one (WebView2 on Windows, WebKitGTK on Linux) — nothing
   Chromium-shaped is bundled, which is where the RAM saving comes from.
 - Icons live in `src-tauri/icons/` (generated from `build/icon.png`).
+- The shell owns a **tray icon** (`TrayIconBuilder`, feature `tray-icon`): left
+  click shows the main window, and the menu offers *Show*, *Mini speed widget*,
+  *Pause all*, *Resume all* and *Quit*. Pause/resume call `Manager::pause_all` /
+  `resume_all` on the engine handle the shell already owns, so the tray, the mini
+  widget and the main window always see the same queue. The items carry
+  `CmdOrCtrl+Shift+{G,M,P,R}` accelerators for when a window has focus (a truly
+  global hotkey would need the `global-shortcut` plugin, which is not wired yet).
+- The mini widget is a second window pointing at `{url}/?mini=1`, 336×148,
+  always on top, no decorations; the webview renders the same React build.
 - `cargo tauri build` produces an AppImage + `.deb` on Linux and an NSIS
   installer on Windows.
 
@@ -366,8 +412,14 @@ comment, so the failure is readable from the PR instead of only in the logs.
   it never merges two slow ranges back together, and stealing stops at 512 KiB.
 - Mirrors must serve the same bytes (no per-chunk checksums yet), so a mirror
   that returns a different file is only caught by the final checksum.
-- No FTP, no HLS/DASH (m3u8 merge), no BitTorrent yet.
-- The API has no authentication; it is loopback-only on purpose. A browser
-  extension bridge (like Prism's native messaging host) would need a bearer token.
+- No FTP, no DASH (`.mpd`), no BitTorrent yet. HLS is single-variant and
+  unencrypted-only: no AES-128, no `#EXT-X-BYTERANGE`, no remux — fine for the
+  usual MPEG-TS / fMP4 stream, explicit about what it cannot do.
+- Adaptive connections only ever shrink a job's socket count; they never raise it
+  above what the download was configured with.
+- Watchers remember at most a few thousand links per watcher, do not follow
+  pagination, and rely on the pattern to filter rather than on a real feed reader.
+- The API token is a shared secret in `state.json`; there is no per-client
+  session, no rate limiting on auth attempts and no TLS. It is a LAN convenience.
 - `totalMemory`/`freeMemory` are reported as 0: reading them portably would need
   another platform-specific dependency, and the UI treats 0 as "unknown".

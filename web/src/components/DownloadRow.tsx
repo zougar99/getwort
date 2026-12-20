@@ -177,6 +177,17 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
               </span>
             </>
           ) : null}
+          {/\.m3u8?($|\?)/i.test(download.url) ? (
+            <>
+              <i className="sep" />
+              <span
+                className="row-chip hls"
+                title="Streamed playlist: segments are fetched one by one and joined into one file"
+              >
+                HLS
+              </span>
+            </>
+          ) : null}
           {download.urls && download.urls.length > 1 ? (
             <>
               <i className="sep" />

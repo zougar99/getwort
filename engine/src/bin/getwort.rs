@@ -29,7 +29,14 @@ USAGE
 
 ENV
   GETWORT_PORT   engine port (default 5178)
-  GETWORT_HOST   defaults to 127.0.0.1"
+  GETWORT_HOST   defaults to 127.0.0.1
+  GETWORT_TOKEN  API token, when the engine requires one"
+}
+
+fn token() -> Option<String> {
+    std::env::var("GETWORT_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn base() -> String {
@@ -45,6 +52,9 @@ async fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, St
         "DELETE" => client.delete(format!("{}{path}", base())),
         _ => client.get(format!("{}{path}", base())),
     };
+    if let Some(token) = token() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
     if let Some(body) = body {
         // reqwest's `json` feature is not enabled in this crate, and the body is
         // already serde_json — send it as-is.
