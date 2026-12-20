@@ -23,6 +23,18 @@ real (code + tests + docs + screenshots), not as mockups.
 - [x] Settings → Automation: AutoPilot Studio card (templates, enable, steps
       chips, run-now, recent runs).
 
+## Docs
+- [x] `docs/PLATFORM.md` — the platform map: three layers, the eight MZ1 ideas
+      with status, and the answer to "does it need its own file/operation
+      management?" (one registry keyed by download id, one path-changing
+      function, append-only facts — a second file manager would desynchronise
+      three stores).
+- [x] README: platform positioning line, three feature bullets, six API rows,
+      three screenshot cells, "The platform behind it".
+- [x] ARCHITECTURE: §2.5k File DNA, §2.5l AutoPilot, §2.5m Mission Control, the
+      finish-tail order, the component list, and seven new limits.
+- [x] IDEAS: 2.4 / 2.5 / 3.6 shipped, 2.3 unblocked by DNA, next round reordered.
+
 ## Ship
 - [x] versions 1.4.0 (engine/app), extension unchanged at 1.7.0.
 - [x] README / ARCHITECTURE (§2.5k File DNA, §2.5l AutoPilot, §2.5m Mission

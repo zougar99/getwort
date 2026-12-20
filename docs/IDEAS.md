@@ -158,7 +158,7 @@ bytes)>` pruned by age) plus a `HashMap<host, HostTotals>` updated in `finish_do
 and in the ticker. `/api/stats/daily`, and a small `<svg>` heatmap in the UI — no chart
 library.
 
-### 2.3 Content-duplicate detection — S
+### 2.3 Content-duplicate detection — S · **next** (File DNA already stores one sha256 per finished file)
 **What:** "you already downloaded this file, as `ubuntu-24.04.iso`" even when the URL
 differs (mirrors, signed URLs).
 
@@ -167,6 +167,25 @@ differs (mirrors, signed URLs).
 tool). Keep `HashMap<fingerprint, path>` in `state.json`; compare before finishing and
 raise an `info` toast with both paths. Full-file equality is only checked when the
 fingerprint matches, so the cost is one read of 128 KiB per file.
+
+### 2.4 File DNA — M · **shipped in 1.4.0**
+**What:** every finished file gets a digital identity: path, size, source, the
+SHA-256, a version count and one verdict (`unknown`, `ok`, `changed`, `missing`),
+shown as a chip on the Finished page.
+
+**How:** `engine/src/dna.rs` keeps `dna.json` (flat list, cap 1000) and is written
+from `finish_download`. `POST /api/dna/verify` rehashes one entry (or the ones that
+never had a hash) in `spawn_blocking`; a pipeline that moves a file calls
+`Shared::relocate_download` so the entry follows it. `GET /api/dna` feeds the chips.
+
+### 2.5 Mission Control — M · **shipped in 1.4.0**
+**What:** one screen with the queue, the throughput, today/session/all-time bytes,
+the disk guard, the busiest servers, the DNA verdicts, the last AutoPilot run and a
+single *Needs attention* column — plus a Link radar of the last two minutes.
+
+**How:** `GET /api/mission` returns the aggregate in one request; the page polls it
+every 2.5 s and never writes. Alerts are computed (failed downloads, missing/changed
+DNA entries, parked hosts, low disk), not stored.
 
 ---
 
@@ -221,6 +240,17 @@ a `401` as "needs pairing" in the popup and options page.
 
 The Tauri shell writes the manifest on first run, so the installer does not need a
 separate step.
+
+### 3.6 AutoPilot pipelines (post-download studio) — M · **shipped in 1.4.0**
+**What:** named pipelines — a match (extensions, hosts, min size) plus ordered steps
+(`verify`, `rename`, `move`, `extract`, `notify`, `command`) — that run when a file
+finishes, with a run log and a *Run now* button. This is the "download → verify →
+organize → extract → notify" chain from the MZ1 list.
+
+**How:** `engine/src/pilot.rs`, stored in `Settings.pipelines` so `PATCH /api/settings`
+edits it, dispatched from `finish_download` on a detached thread per matching
+pipeline. The UI is `AutoPilotCard` inside *Settings → Automation*; three templates
+ship with it.
 
 ### 3.4 Queue templates — S
 **What:** "grab every `.iso` from this page, into `ISOs/`, at low priority" saved as a
@@ -305,14 +335,21 @@ metalink reader; they eat attacker-controlled text today.
 ## Recommended next round
 
 0. ~~1.5, 2.1, 2.2, 3.1, 3.2~~ — done in 1.1.0. ~~1.1, 1.2, 1.8, 3.5~~ — done in 1.2.0.
-   ~~1.3, 3.3, 4.1, 6.1~~ — done in 1.3.0.
-1. **4.2 per-site capture profiles** — the popup now knows which manifests a page
+   ~~1.3, 3.3, 4.1, 6.1~~ — done in 1.3.0. ~~2.4, 2.5, 3.6~~ — done in 1.4.0 (the first
+   three ideas from the MZ1 list: File DNA, Mission Control, AutoPilot).
+1. **2.3 content-duplicate detection** — File DNA now stores one sha256 per finished
+   file, so "you already downloaded this" is a query over data that already exists.
+   A cheap 128 KiB fingerprint first keeps it honest on huge files.
+2. **4.2 per-site capture profiles** — the popup now knows which manifests a page
    plays; a profile per site (folder, priority, quality) is the natural next step
    and it is all UI plus one settings array.
-2. **2.3 content-duplicate detection** — `history.json` already has size and
-   checksum state per finished file, so an "already downloaded" warning is cheap.
-3. **1.4 hierarchical speed limits** — global / per-download / per-host buckets,
+3. **Storage Galaxy (MZ1 #4)** — Mission Control already reports free space and DNA
+   already knows sizes and paths, so a folder treemap is a view, not a new engine.
+4. **Network Radar (MZ1 #5)** — the Link radar samples speed client-side today; the
+   next step is to store a series in the engine and derive outages from it (worth it
+   for the "adapt settings to link state" half of the idea).
+5. **1.4 hierarchical speed limits** — global / per-download / per-host buckets,
    the limiter is already a tree of one.
-4. **6.3 fuzz the parsers** — `dash.rs`, the HLS playlist reader and
+6. **6.3 fuzz the parsers** — `dash.rs`, the HLS playlist reader and
    `import_downloads` now eat attacker-controlled text and only have hand-written
    cases.

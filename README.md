@@ -5,8 +5,8 @@
 <h1 align="center">GetWort</h1>
 
 <p align="center">
-  <b>Download manager for Windows and Linux — Rust engine + React UI + Tauri shell.</b><br>
-  Multi-connection downloads, pause &amp; resume, a queue, speed limits and a glassy UI.
+  <b>A download intelligence platform for Windows and Linux — Rust engine + React UI + Tauri shell.</b><br>
+  Multi-connection downloads, pause &amp; resume, a queue and speed limits — plus Mission Control, File DNA and AutoPilot.
 </p>
 
 <p align="center">
@@ -131,6 +131,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 | ![Pairing code](docs/screenshots/settings-pairing.png) | ![Finished](docs/screenshots/finished.png) |
 | ![Host totals](docs/screenshots/stats-hosts.png) | ![Webhook](docs/screenshots/settings-webhook.png) |
 | ![Native host](docs/screenshots/settings-native.png) | ![Servers in use](docs/screenshots/settings-servers.png) |
+| ![Mission Control](docs/screenshots/mission-control.png) | ![AutoPilot Studio](docs/screenshots/settings-autopilot.png) |
+| ![File DNA on the Finished page](docs/screenshots/finished-dna.png) | ![Usage calendar](docs/screenshots/stats-calendar.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 
@@ -157,6 +159,9 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **AIMD per server**: the connection cap a server teaches us is not permanent. Every clean answer counts, and after twelve of them (at most one probe a minute) the learned limit climbs by one socket — never above `maxPerHost`. A refusal drops the count back to zero, so the loop tightens fast and recovers slowly. *Servers in use* shows the progress (`↑7/12`).
 - **Native messaging host**: instead of guessing a port, the extension can ask the browser to launch the engine and talk over a pipe (`4-byte length + JSON`). One click in *Settings → Browser integration* writes the manifest for Chrome/Chromium/Edge/Brave and Firefox (Windows also gets the registry key); the host proxies `/api` calls with the caller's bearer token, so the extension needs neither a port nor CORS. `getwort-server --install-native-host <id>` and `--native-status` do the same from a terminal.
 - **Stream detection in the popup**: when the page is already playing something, the popup lists the manifests it fetched (`.m3u8` / `.mpd`) with **HLS** / **DASH** buttons that queue them straight into the engine — no network interception and no extra permission.
+- **Mission Control** (sidebar): one screen for the whole machine — a throughput ring, the queue as a stacked bar, bytes today / this session / all time, the disk guard, the busiest servers with their caps and any parking, the DNA verdicts, the last AutoPilot run and a single *Needs attention* column that collects failures, files that changed under us and a host that asked us to wait. Under it, the **Link radar** samples speed every 2.5 seconds and draws the last two minutes, so a dip is visible instead of remembered. `GET /api/mission` is the same object.
+- **File DNA**: every finished file gets an entry in `dna.json` — real path, size, source host and URL, the SHA-256 (on first verify), a version counter when the bytes change under us, and one verdict: `unknown`, `ok`, `changed` or `missing`. The **Finished** page shows it as a chip per row (`verified`, `changed`, `missing`, `not hashed`) that rehashes that one file when clicked, and *Verify unhashed files* in Mission Control catches up with the backlog off the request thread. A pipeline that moves a file keeps its DNA entry pointing at the new path.
+- **AutoPilot Studio** (*Settings → Automation*): named pipelines — a match (extensions, hosts, minimum size) plus ordered steps: **verify**, **rename**, **move**, **extract** (zip/tar), **notify**, **command** (`$GETWORT_FILE` in the environment). Every enabled pipeline whose match accepts a finished file runs on its own thread, in order; a step that fails is written to the run log and the rest still run, because "that archive was not a zip" should not swallow the notification. Three templates (*Verify and notify*, *File the ISOs*, *Unpack archives*), a *Run now* button that tries a pipeline on the newest finished file, and a *Recent runs* feed with the line-by-line outcome. `GET /api/pipelines`, `POST /api/pipelines/run`, `GET /api/pipelines/runs`.
 - **Per-host connection budget**: every worker takes a slot for the server it talks to, so three files running with 8 connections each will not open 24 sockets to the same host. A server that answers 503/429 (or resets a connection) while several sockets are open teaches GetWort a lower number *for that host* for half an hour, instead of being hammered again on the next attempt. `Settings → Speed & queues → Connections per server`, 0 turns it off.
 - **Servers in use**: *Settings → Speed & queues* lists every host the engine has talked to — sockets open right now, the limit in force and anything the server taught us — and a *Forget* button drops a learned cap. `GET /api/hosts` is the same data.
 - **A Finished page** (sidebar): the last 500 completed files with size, duration, average speed, checksum state and where they came from — filterable, with *show in folder* and *copy link*, and a *Clear list* that keeps the daily totals. The engine keeps it in `history.json`, so it survives a restart.
@@ -190,6 +195,17 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Built-in tools**: a HEAD link checker (status, size, range support, latency), a checksum tool (SHA-256 / SHA-1 / MD5 for any local file), stray `*.getwort.part` cleanup, and a live activity log — all from Settings → Tools, no terminal.
 - **About that tells you something**: version, engine and shell, uptime, CPU threads, state-file size, links, keyboard shortcuts and a one-click **update check** against the latest GitHub release, plus *copy a bug report* for issues.
 - **One binary** for the API and the UI: `getwort-engine` works on a headless box too.
+
+### The platform behind it
+
+Mission Control, File DNA and AutoPilot are the first three pieces of the same
+idea: **facts are stored** (`dna.json`, `history.json`, `state.json`), **actions are
+explicit** (pipelines, the same operations the UI uses) and **views are computed**
+(nothing on the Mission Control screen writes). `docs/PLATFORM.md` maps the rest of
+the plan — Storage Galaxy, Network Radar, Time Machine, Extension Universe, natural
+language control — says where each one stands, and answers the design question that
+comes with it: the platform needs *one* file registry (the download id) and *one*
+path-changing function (`relocate_download`), not a second file manager.
 
 ### Download
 
@@ -355,6 +371,12 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `DELETE /api/history` | Clear the finished list (the day/host totals stay) |
 | `GET /api/stats/daily` | `{days: [{day, bytes}], hosts: [{host, bytes, files}]}` for the calendar |
 | `POST /api/webhook/test` | Send one signed test payload and report `{ok, status, attempts}` |
+| `GET /api/mission` | Everything Mission Control shows: `{queue, speed, bytes, hosts, disk, dna, automation, alerts, uptime}` |
+| `GET /api/dna` | File DNA ledger: `{entries: [{id, fileName, path, url, host, size, sha256, state, checkedAt, versions}], total, missing, changed}` |
+| `POST /api/dna/verify` | `{id}` rehashes one file; `{}` hashes up to 20 entries that never had a hash |
+| `GET /api/pipelines` | `{pipelines, templates}` — AutoPilot as stored in the settings |
+| `POST /api/pipelines/run` | `{pipelineId, downloadId?}` → one run now (newest finished file when no id is given) |
+| `GET /api/pipelines/runs` | The last 40 runs, newest first, each with its step-by-step lines |
 | `GET /api/native` | Native messaging manifests: where they would live, which exist, and this binary's path |
 | `POST /api/native/install` | `{extensionId}` → writes the browser manifests (`{written, failed, host, binary}`) |
 | `GET /api/hosts` | Per-host budget: `{hosts: [{host, active, limit, learned, learnedSeconds}], sockets, granted, waits, maxPerHost}` |

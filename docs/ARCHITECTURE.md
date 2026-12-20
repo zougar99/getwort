@@ -297,6 +297,95 @@ runs through, so exactly one hook records the outcome:
 list — the day and host counters are totals, not a log the user asked to delete.
 `GET /api/stats/daily` is the small version the Statistics page polls.
 
+Two more things are written by that same tail, in this order:
+
+1. **File DNA** (`engine/src/dna.rs`) — `dna.record(&finished, now)` puts the file
+   in the ledger, then `dna.save(&data_dir)` writes `dna.json`.
+2. **AutoPilot** (`engine/src/pilot.rs`) — `pilot::dispatch()` starts one detached
+   thread per matching pipeline, so a slow `extract` or `command` step cannot
+   hold the download queue or the completion hook.
+
+### 2.5k File DNA
+
+`dna.json` is a flat list (newest first, `CAP = 1000`) of what each finished file
+*is*:
+
+| Field | Meaning |
+|---|---|
+| `id` | the download id, so a row in the Finished page can find its entry |
+| `fileName`, `dir`, `path` | where the file actually lives (a pipeline can move it) |
+| `url`, `host` | where it came from |
+| `size` | bytes at the last check |
+| `sha256` | the hash, once something asked for it |
+| `state` | `unknown` (never hashed) · `ok` · `changed` · `missing` |
+| `checkedAt`, `recordedAt` | when it was last verified and when it was first seen |
+| `versions` | how many times the bytes changed under us |
+| `expected` | the checksum the download asked for, when it had one |
+
+`verify(id, at)` stats the path first: no file is `Missing` and stops there, so a
+big file that was deleted is not hashed pointlessly. Otherwise it hashes with
+`job::hash_file` and compares against `expected` (when set) and against the stored
+`sha256`; a mismatch bumps `versions` and sets `Changed`. One file, one verdict —
+a `Missing` file keeps its `versions` but stops being counted as `Changed`, so
+`summary()` (total, missing, changed) never counts the same entry twice.
+
+`POST /api/dna/verify` runs the hash inside `tokio::task::spawn_blocking`, because
+hashing a multi-gigabyte ISO would otherwise stall the reactor that is also
+streaming events. A pipeline that moves or renames a file calls
+`Shared::relocate_download`, which updates the download record *and* the DNA entry
+in one place, so the next verify checks the new path.
+
+### 2.5l AutoPilot
+
+A pipeline is `{id, name, enabled, extensions[], hosts[], minSize, steps[]}` and
+lives in `Settings.pipelines` (so it survives a restart in `state.json` and is
+editable through the normal `PATCH /api/settings`). A step is `{kind, value}`:
+
+| Step | Value | What it does |
+|---|---|---|
+| `verify` | — | SHA-256 of the file, compared with the download's own checksum; logs `mismatch` on disagreement |
+| `rename` | prefix | `prefix + name`, renamed in place |
+| `move` | folder | moved (rename, or copy+delete across filesystems), creating the folder |
+| `extract` | — | `unzip -o` / `tar -xf` into `stem/` (or `stem-2/`, … if it exists) |
+| `notify` | text | a toast and a log line (`value`, or the file name when empty) |
+| `command` | shell | `sh -c` / `cmd /C` with `GETWORT_FILE`, `GETWORT_NAME`, `GETWORT_DIR` |
+
+`matches()` needs `enabled`, `size >= minSize`, an extension in `extensions`
+(case-insensitive, the dot is optional) when the list is not empty, and a host in
+`hosts` when that one is not empty. `run()` keeps a `Target {dir, name}` that each
+step can change, and when it no longer equals the download's file name or folder
+it calls `relocate_download`. Failures never abort the run: each one is a line in
+the report, and the outcome is `ok` (no failures), `partial` (some) or `error`
+(every step failed). Reports are pushed into `Shared::pilot_runs`, a
+`VecDeque<Run>` capped at `RUN_CAP = 40`, and broadcast as a `pilot` event.
+
+### 2.5m Mission Control
+
+`GET /api/mission` is one request that aggregates what the rest of the API already
+knows, so the screen can refresh every 2.5 seconds without six round-trips:
+
+```json
+{
+  "queue":   {"active": 2, "queued": 1, "paused": 1, "failed": 1, "completed": 2, "total": 7},
+  "speed":   {"now": 17500000.0, "limit": 0},
+  "bytes":   {"session": 41300000000, "allTime": 512300000000, "today": 18700000000},
+  "hosts":   [{"host": "cdn.example.org", "active": 4, "limit": 4, "learned": 4, "parkedSeconds": null}],
+  "disk":    {"free": 268435456000, "total": 1000204886016, "floor": 2147483648},
+  "dna":     {"entries": 4, "missing": 1, "changed": 1},
+  "automation": {"pipelines": 3, "enabled": 2, "lastRun": {"pipelineName": "File the ISOs", "outcome": "ok"}},
+  "alerts":  [{"level": "error", "text": "paper-draft.pdf — File not found on the server (404)"}],
+  "uptime":  5400
+}
+```
+
+The alert list is built, not stored: failed downloads, DNA entries that are
+`missing`/`changed` (at most 20 are inspected), hosts currently parked by a
+`Retry-After`, and the disk guard when free space is under the floor. The page
+itself writes nothing — every action belongs to the list or to Settings — and the
+*Link radar* under the cards is sampled client-side from `speed.now` and drawn as
+an SVG polyline whose baseline is the quietest sample of the window, so a steady
+link does not render as a flat block.
+
 ### 2.5g Webhook
 
 `engine/src/webhook.rs` implements HMAC-SHA256 by hand on top of `sha2`
@@ -606,7 +695,9 @@ first and falls back to the port scan on the first failure, remembering that
   (batch URLs, priority, per-file limit, mirrors), `StatsPage` (all-time and
   session totals, speed graph from `/api/stats`, type breakdown),
   `SettingsModal` (downloads, speed, network, automation, data import/export,
-  appearance, about), `FolderPicker`, `Toast`.
+  appearance, about), `MissionControl` (the aggregate screen and its Link radar),
+  `AutoPilotCard` (the pipeline editor inside *Settings → Automation*),
+  `FolderPicker`, `Toast`.
 - Two UI habits worth knowing: `App` sends `utcOffsetMinutes` once so the engine's
   night schedule matches the local clock, and — when enabled — polls the
   clipboard for links and opens the add dialog with the first URL it finds.
@@ -718,5 +809,25 @@ comment, so the failure is readable from the PR instead of only in the logs.
 - AIMD is per process and in memory: restarting the engine forgets what a host
   taught it, and the loop only probes upward once a minute, so a host that
   recovers just after a refusal stays capped for a while.
-- `totalMemory`/`freeMemory` are reported as 0: reading them portably would need
-  another platform-specific dependency, and the UI treats 0 as "unknown".
+- File DNA hashes on demand, never automatically: a 100 GB file would otherwise
+  cost a full read the moment it lands, so a fresh entry says `unknown` until the
+  user (or a `verify` step) asks. The ledger is a flat list of 1000 entries with
+  no cross-file dedup — "these two files are identical" is a query the UI does not
+  run yet.
+- `dna.verify()` trusts the path it stored. A file moved by hand is `missing`
+  until something relocates the entry; GetWort does not rescan the download
+  folder looking for it.
+- AutoPilot steps are deliberately small and sequential: there is no branching,
+  no retry of a failed step, no per-step timeout, and `extract` shell-outs to
+  `unzip`/`tar` instead of linking an archive crate. A pipeline that moves files
+  across filesystems copies them (slow, no progress bar) and the outcome is only
+  visible in the run log.
+- Pipelines run in the order they are stored in `state.json`, and a run happens on
+  a detached thread: nothing waits for it, so a `command` step can still be
+  running when the next file finishes. Reports live in memory only (`RUN_CAP`
+  40) — they are a feed, not a history file.
+- Mission Control aggregates; it never acts. Mutating from that screen would need
+  a per-card API, and mixing "look" and "do" is how dashboards start to lie.
+- The Link radar keeps the last 72 samples (about three minutes) in component
+  state, so it empties on reload — it reads the live number, not a stored series.
+- `totalMemory`/`freeMemory` are reported as 0: reading it portably would need
