@@ -240,6 +240,23 @@ Everything is bound to loopback and unauthenticated by design.
 
 ### 3.2 Event stream
 
+Rules ("packagizer") live in `Settings.rules`: each rule has a field (`url`,
+`host`, `name`, `ext`), a case-insensitive pattern, and optional overrides for
+the folder, priority, per-download limit and connection count. `Shared::add`
+runs `match_rule` once, before the auto-sort step, and the first match wins per
+field. The disk guard is the same idea for the filesystem: `min_free_disk` plus
+a cached `fs2::available_space` check (at most once every three seconds) stops
+`tick()` from starting new jobs and logs a warning instead.
+
+The UI is two-way localised (`web/src/i18n.ts`): `document.documentElement.dir`
+becomes `rtl` for Arabic, layout uses logical CSS properties (`padding-inline`,
+`inset-inline-start`), and numbers, sizes and URLs get `unicode-bidi: plaintext`
+so they never scramble inside right-to-left text.
+
+`getwort` (`engine/src/bin/getwort.rs`) is a second binary in the engine crate:
+a small CLI over the same REST API, so a headless box can be driven from a
+shell script without the UI.
+
 Turbo mode is a single `turbo_until: AtomicU64` in `Shared`: while it is in the
 future, `effective_speed_limit()` returns 0 for every download, so both the
 global limit and the scheduler window are bypassed without touching the saved

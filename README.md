@@ -117,6 +117,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 | ![New download](docs/screenshots/add-download.png) | ![Settings](docs/screenshots/settings.png) |
 | ![Speed & queues](docs/screenshots/settings-speed.png) | ![Tools](docs/screenshots/settings-tools.png) |
 | ![About](docs/screenshots/settings-about.png) | ![About, light](docs/screenshots/settings-about-light.png) |
+| ![Command palette](docs/screenshots/palette.png) | ![Multi-select](docs/screenshots/bulk-actions.png) |
+| ![Rules](docs/screenshots/settings-rules.png) | ![Arabic interface](docs/screenshots/arabic.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 
@@ -136,12 +138,20 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
-- **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge with the number of running downloads, take-over rules by size and extension, and a popup with speed, queue and recent items; works in Chrome, Edge and Firefox.
+- **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge, take-over rules by size and extension, a popup with speed and queue, and a floating **“GetWort · video”** button on pages that actually play something (with a per-site block list); works in Chrome, Edge and Firefox.
 - **Proxy and custom User-Agent** applied to every request (rebuilt from settings, no restart).
 - **Night schedule**: a different speed limit inside a time window, in your own timezone.
 - **Auto-sort** finished files into `Video/`, `Audio/`, `Archives/`, `Documents/`, `Programs/`.
 - **Automation hooks**: run a shell command after each download (`GETWORT_FILE`, `GETWORT_DIR`, `GETWORT_URL` in the environment) and optionally shut the machine down when the queue empties.
 - **Duplicate check** so the same link is not queued twice.
+- **Command palette** (`Ctrl+K`): every action, filter, setting and download from one search field, with arrow-key navigation.
+- **Multi-select** in the list (`Ctrl`/`Cmd`-click, `Shift`-click for a range) with a bulk bar for pause, resume, retry, priority and remove.
+- **Search syntax**: `status:failed`, `type:video`, `host:github.com`, `size:>1gb` — combined with plain words, no query language to learn.
+- **Undo after removing** a download, straight from the toast.
+- **Rules (packagizer)**: route downloads by host, name or extension to a folder, priority, speed limit or connection count.
+- **Disk-space guard**: hold new downloads (with a log line) when the disk drops below the floor you set.
+- **Metalink (.meta4)** import: mirrors and checksums come from the file.
+- **English, العربية and Français**, with a real right-to-left layout for Arabic (logical CSS, mirrored chrome, bidi-safe numbers and URLs).
 - **Statistics page**: all-time and per-session bytes, a live total-speed graph, and a breakdown by file type.
 - **Import / export**: move a list between machines as GetWort JSON, or import an aria2 input file (`-i`) with `dir=`, `out=`, `split=`, `max-download-limit=`, `header=` options.
 - **Built-in tools**: a HEAD link checker (status, size, range support, latency), a checksum tool (SHA-256 / SHA-1 / MD5 for any local file), stray `*.getwort.part` cleanup, and a live activity log — all from Settings → Tools, no terminal.
@@ -169,6 +179,21 @@ Run the tests:
 ```bash
 cargo test -p getwort-engine
 ```
+
+### Command line
+
+`getwort` is a small client for a running engine — useful on a server or over SSH:
+
+```bash
+cargo run -p getwort-engine --bin getwort -- add https://example.com/big.iso --dir /srv/media --limit 5
+getwort list --active          # or --failed / --done
+getwort pause all              # resume all / pause <id>
+getwort turbo 30               # lift every limit for 30 minutes, `turbo off` stops it
+getwort check https://…        # HEAD probe: status, size, ranges, latency
+getwort logs 20                # last lines of the engine activity log
+```
+
+Set `GETWORT_PORT` (default `5178`) or `GETWORT_HOST` when the engine listens somewhere else.
 
 ### Desktop app
 
@@ -223,7 +248,7 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
-Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
+Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Rules, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
 
 ### How it works
 
@@ -258,7 +283,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `POST /api/open` | `{path}` to open a file, `{target: "downloads" \| "data"}` for a folder, `{target: "url", path}` for an http(s) link |
 | `GET /api/stats` | `{stats, history, uptime}` — counter totals and the speed graph |
 | `GET /api/downloads/export` | Portable JSON of the list (URLs, mirrors, priorities, limits) |
-| `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2", start}` |
+| `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2" \| "metalink", start}` — metalink is also detected from the content |
 | `GET /api/events` | Server-Sent Events: `hello`, `download`, `removed`, `settings`, `toast`, `turbo` |
 | `POST /api/turbo` | `{minutes}` — lift every speed limit until the timer ends (`0` cancels) |
 | `GET /api/logs` | Recent engine activity: `{logs: [{at, level, message}]}` |

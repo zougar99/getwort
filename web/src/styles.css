@@ -746,7 +746,8 @@ kbd {
   grid-template-columns: 42px minmax(0, 1fr) 128px 108px auto;
   align-items: center;
   gap: 12px;
-  padding: 11px 12px;
+  padding-block: 11px;
+  padding-inline: 28px 12px;
   border-radius: var(--radius-lg);
   border: 1px solid transparent;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.012));
@@ -862,6 +863,18 @@ kbd {
 }
 .row-meta > span {
   flex: none;
+}
+
+/* The host is the one piece that may shrink, and it ellipsises from the end. */
+.row-meta > span.host {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-meta {
+  justify-content: flex-start;
 }
 
 .row-chip {
@@ -2844,9 +2857,12 @@ input[type='range']::-moz-range-thumb {
 
 /* ------------------------------------------------------- bulk selection bar */
 .row-check {
+  position: absolute;
+  inset-inline-start: 6px;
+  top: 50%;
+  transform: translateY(-50%);
   width: 18px;
   height: 18px;
-  margin-left: 2px;
   border-radius: 5px;
   border: 1px solid var(--stroke-strong);
   background: var(--surface-solid);
@@ -2977,7 +2993,14 @@ input[type='range']::-moz-range-thumb {
 
 .rule-field .input {
   height: 28px;
+  padding: 0 9px;
   font-size: 12px;
+  line-height: 26px;
+}
+
+.rule-field select.input {
+  padding-inline: 8px;
+  cursor: pointer;
 }
 
 .input-suffix {
@@ -3098,11 +3121,6 @@ input[type='range']::-moz-range-thumb {
   transform: scaleX(-1);
 }
 
-[dir='rtl'] .row-progress-fill,
-[dir='rtl'] .storage-fill {
-  margin-left: auto;
-}
-
 [dir='rtl'] .settings-nav {
   border-right: none;
   border-left: 1px solid var(--stroke);
@@ -3126,4 +3144,25 @@ input[type='range']::-moz-range-thumb {
 
 [dir='rtl'] .slider-row input[type='range'] {
   direction: ltr;
+}
+
+/* Numbers, sizes and URLs keep their own direction inside RTL text. */
+[dir='rtl'] .row-meta,
+[dir='rtl'] .row-numbers,
+[dir='rtl'] .storage-text,
+[dir='rtl'] .slider-value,
+[dir='rtl'] .mono,
+[dir='rtl'] kbd,
+[dir='rtl'] .nav-count,
+[dir='rtl'] .count,
+[dir='rtl'] .page-sub,
+[dir='rtl'] .row-chip {
+  direction: ltr;
+  unicode-bidi: plaintext;
+}
+
+[dir='rtl'] .row-meta,
+[dir='rtl'] .page-sub,
+[dir='rtl'] .storage-text {
+  text-align: start;
 }
