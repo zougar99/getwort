@@ -309,8 +309,12 @@ export const Logo = ({ size = 28, ...rest }: Props) => (
     </defs>
     <rect x="2" y="2" width="28" height="28" rx="9" fill="url(#gw-logo)" opacity="0.16" />
     <rect x="2" y="2" width="28" height="28" rx="9" stroke="url(#gw-logo)" strokeWidth="1.2" opacity="0.7" />
-    <path d="M16 8v9" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" />
-    <path d="m11.5 13.5 4.5 4.5 4.5-4.5" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M10.5 22.5h11" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" opacity="0.55" />
+    <g stroke="url(#gw-logo)" strokeWidth="1.8" strokeLinecap="round" opacity="0.45">
+      <path d="M7 9.5h3.5M21.5 9.5H25" />
+      <path d="M7 13.2h2.6M22.4 13.2H25" />
+    </g>
+    <path d="M16 8v8.6" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" />
+    <path d="m12 13 4 4 4-4" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M10.5 22.6h11" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" opacity="0.55" />
   </svg>
 );

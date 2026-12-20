@@ -74,6 +74,11 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 🚦 **تحديد السرعة** | حد عام، و حد خاص بكل ملف بوحدو (`--max-download-limit` بحال aria2). |
 | 🪞 **Mirrors** | تقدر تعطي نفس الملف من عند بزاف ديال السيرفرات؛ كيبدل بيناتهم إلا واحد طاح. |
 | 🗂 **Types** | تصفية حسب النوع (Video / Audio / Images / Archives / Documents / Programs…) |
+| 🧩 **Browser extension** | كليك يمين على أي لينك → "Download with GetWort"، و تقدر تخليها تحل محل دوانلودر ديال المتصفح. |
+| 🌙 **برنامج ليلي** | ساعة معينة فيها حد للسرعة بوحدو (مثلا 1 MB/s من 1:00 حتى 7:00). |
+| 📊 **Statistics** | شحال تحمل من الأول، السرعة الإجمالية، و توزيع الملفات حسب النوع. |
+| 📥 **Import / Export** | تصدير اللائحة JSON، ولا تدخيل ملف aria2 (`-i`) بالخيارات ديالو. |
+| 🗃 **Auto-sort + hooks** | ترتيب أوتوماتيكي فـ مجلدات، أمر shell من بعد كل تحميل، و إطفاء الجهاز من بعد ما تسالي اللائحة. |
 | ✅ **Checksum** | SHA-256 / SHA-1 / MD5 كيتأكد من الملف من بعد ما يكمل. |
 | 🔁 **Retry ذكي** | backoff + jitter، و كيكمل من نفس الـ offset. |
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
@@ -127,6 +132,14 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
+- **Browser extension** (`extension/`, Manifest V3): right-click any link → *Download with GetWort*, optionally take over the browser's own downloads; works in Chrome, Edge and Firefox.
+- **Proxy and custom User-Agent** applied to every request (rebuilt from settings, no restart).
+- **Night schedule**: a different speed limit inside a time window, in your own timezone.
+- **Auto-sort** finished files into `Video/`, `Audio/`, `Archives/`, `Documents/`, `Programs/`.
+- **Automation hooks**: run a shell command after each download (`GETWORT_FILE`, `GETWORT_DIR`, `GETWORT_URL` in the environment) and optionally shut the machine down when the queue empties.
+- **Duplicate check** so the same link is not queued twice.
+- **Statistics page**: all-time and per-session bytes, a live total-speed graph, and a breakdown by file type.
+- **Import / export**: move a list between machines as GetWort JSON, or import an aria2 input file (`-i`) with `dir=`, `out=`, `split=`, `max-download-limit=`, `header=` options.
 - **One binary** for the API and the UI: `getwort-engine` works on a headless box too.
 
 ### Requirements
@@ -168,6 +181,21 @@ cargo tauri build                  # installers into target/release/bundle/
 
 Installers have to be built on their own OS — CI does exactly that on every `v*` tag (see `.github/workflows/ci.yml`).
 
+### Browser extension
+
+`extension/` is a Manifest V3 add-on with no build step:
+
+1. **Chrome / Edge** — `chrome://extensions` → *Developer mode* → *Load unpacked* → pick `extension/`.
+2. **Firefox** — `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `extension/manifest.json`.
+3. Open the extension options and set the engine port (default `5178`; the desktop app picks a random port, so run `GETWORT_PORT=5178 cargo run -p getwort-engine` if you want the browser bridge next to the window).
+
+What it does:
+
+- right-click a link, image, video or the page → **Download with GetWort**;
+- optionally **take over** the browser's own downloads (cancel + hand the URL to the engine);
+- the popup adds the current tab's URL with a priority, and lists the last five tasks;
+- the engine answers CORS only for `chrome-extension://` / `moz-extension://` origins, so a random web page still cannot drive it.
+
 ### Developing the UI
 
 ```bash
@@ -188,6 +216,8 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 | `GETWORT_DOWNLOAD_DIR` | `~/Downloads/GetWort` | Default download folder |
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
+
+Settings live in `state.json` and are editable from the UI: folder, concurrency, connections, global and scheduled speed limits, proxy, User-Agent, retry budget, auto-sort, duplicate check, clipboard watch, post-download command, shutdown-when-done, theme and accent.
 
 ### How it works
 
@@ -220,6 +250,9 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `GET`/`PATCH /api/settings` | Read or change settings |
 | `GET /api/browse?path=` | Folder picker backend |
 | `POST /api/open` | Open or reveal a path with the OS |
+| `GET /api/stats` | `{stats, history, uptime}` — counter totals and the speed graph |
+| `GET /api/downloads/export` | Portable JSON of the list (URLs, mirrors, priorities, limits) |
+| `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2", start}` |
 | `GET /api/events` | Server-Sent Events: `hello`, `download`, `removed`, `settings`, `toast` |
 
 ### Project layout
@@ -239,6 +272,7 @@ getwort/
 │       └── config.rs      paths, defaults, disk info
 ├── src-tauri/           Tauri 2 shell: boot the engine, open the window
 ├── web/                 React UI (Vite); web/dist is committed
+├── extension/           Manifest V3 browser bridge (Chrome/Edge/Firefox)
 ├── build/               app icon source (png/ico)
 └── .github/workflows/   CI: cargo test, cargo check on Linux + Windows, installers on tags
 ```
@@ -249,7 +283,7 @@ getwort/
 cargo test -p getwort-engine
 ```
 
-Unit tests cover filename sanitising, header parsing, segment planning and stealing, categories, state persistence and checksum helpers. End-to-end tests run a real axum source server and check the full pipeline: multi-connection downloads, pause/resume, checksum verification, mirror fallback, priority ordering, per-download limits and that the worker pool writes every byte exactly once. CI runs them on every push and pull request.
+Unit tests cover filename sanitising, header parsing, segment planning and stealing, categories, the clock window parser, aria2 input-file parsing, rate parsing, state persistence and checksum helpers. End-to-end tests run a real axum source server and check the full pipeline: multi-connection downloads, pause/resume, checksum verification, mirror fallback, priority ordering, per-download limits and that the worker pool writes every byte exactly once. CI runs them on every push and pull request.
 
 ### Security notes
 
@@ -261,7 +295,8 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 
 - FTP/FTPS and HLS/DASH segments
 - BitTorrent / magnet links
-- Browser extension + native messaging (like Prism's)
+- Native messaging host so the extension can run without a fixed port
+- Metalink, HLS/DASH and FTP
 - Scheduling windows (start/stop hours) per queue
 - Metalink / chunk checksums
 - Arabic / French interface, tray icon and mini-window
