@@ -131,25 +131,63 @@ The first worker to fail sets an `abort` flag; the others stop at their next
 chunk, all workers are joined, and only then does the job report `failed`. That
 ordering means no task can still hold the file when the state is written.
 
-### 2.5b Streams (HLS)
+### 2.5b Streams (HLS and DASH)
 
-A `.m3u8`/`.m3u` URL is not a file, so `run_inner` branches off to `run_hls`
-before probing:
+A `.m3u8`/`.m3u`/`.mpd` URL is not a file, so `run_inner` branches off to
+`run_hls` / `run_dash` before probing. Both end in the same place: a
+`StreamPlan { label, init, segments[], keys }` handed to `run_plan`.
+
+**HLS** (`job.rs::run_hls`):
 
 1. fetch the playlist; if it is a **master** playlist, parse every
    `#EXT-X-STREAM-INF` line, read its `BANDWIDTH` and pick the biggest variant;
-2. if the playlist carries `#EXT-X-KEY` with `METHOD=AES-128`, stop with a clear
-   error (decrypting needs a key fetch this build does not do);
-3. if `#EXT-X-MAP:URI="…"` is present, that init segment (the fMP4 header) is
-   written first;
-4. every segment URI is resolved against the playlist URL and fetched
-   sequentially through the same `reqwest` client, appending to
-   `<name>.getwort.part`; the record's `size` is estimated from the average
-   segment size × count so the progress bar is meaningful, and `speed`/`eta`/
-   `activeConnections` keep updating for the UI;
-5. `finish_download` renames the part file like any other download. The segments
-   are appended raw, which is exactly right for MPEG-TS and for fMP4 with an init
-   segment; there is no remux pass, so no ffmpeg is required.
+2. `parse_media_playlist` walks the media playlist once and returns, per segment,
+   the resolved URL, the key that covers it (`#EXT-X-KEY`, `METHOD=NONE` turns it
+   back off) and the media sequence number (`#EXT-X-MEDIA-SEQUENCE`, `+1` per
+   line). `#EXT-X-MAP:URI="…"` becomes the init segment. `SAMPLE-AES` and
+   `METHOD=…` anything else is refused with the method in the message;
+3. every distinct key URL is fetched **once**, before any segment, and must be 16
+   bytes;
+4. `#EXT-X-KEY` with an explicit `IV=0x…` uses it; otherwise the IV is the
+   segment's media sequence number as a 128-bit big-endian integer.
+
+**DASH** (`dash.rs`): a deliberately small `.mpd` reader — one Period, the
+highest-`bandwidth` `Representation`, `BaseURL` chaining (MPD → Period →
+Representation), and then one of:
+
+| Shape | Handling |
+|---|---|
+| `SegmentTemplate` + `SegmentTimeline` | `$Time$`/`$Number$` expanded per `<S d= r=>`, `r="-1"` filled up to the period duration |
+| `SegmentTemplate` + `duration` | count = `ceil(period / (duration / timescale))`, numbering from `startNumber` |
+| `SegmentList` | `SegmentURL@media` in order, `Initialization@sourceURL` as the init segment |
+| single file (`SegmentBase`, plain `BaseURL`) | that one URL is the whole download |
+
+`$RepresentationID$`, `$Bandwidth$`, `$Number%05d$` and `$$` are expanded;
+`ContentProtection` (DRM) and `SegmentURL` without `media` (byte ranges inside
+one file) fail with a sentence rather than a broken file.
+
+**Downloading** (`run_plan`, shared by both):
+
+- The window is `connections.clamp(1, MAX_HLS_WINDOW = 8)` segments in flight.
+  Each future takes a slot in the per-host budget (`shared.hosts.acquire`), so a
+  stream from one CDN obeys the same limit as a chunked download.
+- Segments land in a `BTreeMap<index, bytes>` reorder buffer and
+  `drain_in_order` writes only the contiguous prefix, so the part file is still a
+  plain append — which is what makes resume possible.
+- AES-128 segments are decrypted **inside the future** (in `aes.rs`, before the
+  bytes are buffered), so decryption overlaps the network instead of serialising
+  it.
+- Progress has no known total: `size` is `average × segment count`, recomputed on
+  every append, so the bar keeps moving forward without pretending to be exact.
+- **Checkpointing**: `checkpoint_path(part_path)` is `<part>.hls.json`, holding
+  `{playlist, sequence, next, written}` — the label identifies the rendition, and
+  `sequence` is the first media sequence of the playlist. On start, a checkpoint
+  whose label and sequence match lets the job `set_len(written)` and continue at
+  segment `next`; anything else truncates the part file and starts over (two
+  different renditions, or a live window that moved, must not be stitched
+  together). The file is rewritten after each append (tmp + rename) and deleted
+  on success, so a pause, a crash or a lost network leaves a resumable stream
+  behind.
 
 ### 2.5c Per-host connection limits
 
@@ -268,6 +306,33 @@ every `.txt`/`.url`/`.list`/`.m3u`/`.m3u8` in the inbox is read line by line,
 http(s) lines go through `Shared::add()`, and the file is renamed into
 `inbox/.done/` either way (so a bad line cannot be re-imported forever). It is
 disabled by default; `inboxDir` empty means `<downloadDir>/inbox`.
+
+### 2.5j Pairing the browser extension
+
+Port scanning alone cannot tell a GetWort engine from anything else listening on
+a loopback port, and pasting a 32-character token by hand is exactly the kind of
+step people skip. So:
+
+- `Settings::pairing_code` is 8 characters from an unambiguous alphabet
+  (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789` — no `0/O/1/I`), generated on first start
+  and editable in *Settings → Browser integration* (`PATCH /api/settings
+  {"pairingCode": …}`, accepted only when 8 characters survive normalisation).
+- `POST /api/pair {code}` normalises the input (case, dashes, spaces) and compares
+  it with the stored code. A mismatch is `403` plus a warning log line; a match
+  returns the API token — and **creates** one (`uuid::simple()`, 32 hex) when the
+  engine did not have any, so pairing works on a freshly installed app.
+- `GET /api/health` is unauthenticated (it is how a client finds the engine) and
+  answers `{ok, app:"getwort", name, version, engine, desktop, tokenRequired,
+  pairing}`. The **code itself is never in that response**: LAN mode binds
+  `0.0.0.0`, so anything that could read the code could pair itself.
+- The `require_token` middleware exempts `/api/health` and `/api/pair` and
+  otherwise demands `Authorization: Bearer <token>` or `?token=`.
+- In the extension, `probe()` only adopts a port whose health payload says
+  `app === "getwort"` (older engines: `name`), `discoverPort()` caches
+  `engineVersion`/`tokenRequired`, `pair(code)` stores `pairingToken`, and
+  `engineFetch()` attaches it to every request. A `401` sets `unauthorized` in
+  storage and throws "This engine needs pairing", which the popup and the options
+  page both surface.
 
 ### 2.6 Automation
 
@@ -441,6 +506,10 @@ API. Two flows:
    re-adds the URL, but only when the option is on *and* `GET /api/health`
    answers, so a closed engine never costs you a file.
 
+Pairing (§2.5j) sits on top of both: the options page trades the pairing code for
+the API token once, and every later call carries it as a bearer token, so the
+extension keeps working when the engine is locked down or listening on the LAN.
+
 Because a normal web page must not be able to drive the engine, the API only
 adds CORS headers for `chrome-extension://`, `moz-extension://` and
 `safari-web-extension://` origins (plus a `OPTIONS` preflight short-circuit).
@@ -574,9 +643,17 @@ comment, so the failure is readable from the PR instead of only in the logs.
   it never merges two slow ranges back together, and stealing stops at 512 KiB.
 - Mirrors must serve the same bytes (no per-chunk checksums yet), so a mirror
   that returns a different file is only caught by the final checksum.
-- No FTP, no DASH (`.mpd`), no BitTorrent yet. HLS is single-variant and
-  unencrypted-only: no AES-128, no `#EXT-X-BYTERANGE`, no remux — fine for the
-  usual MPEG-TS / fMP4 stream, explicit about what it cannot do.
+- No FTP, no BitTorrent yet. DASH is one Period and one Representation (no
+  multi-period switching, no `SegmentURL@mediaRange`), `SAMPLE-AES` and DRM are
+  refused by name, and `#EXT-X-BYTERANGE` is not supported. There is no remux
+  pass, so the output stays whatever the segments are (MPEG-TS or fMP4 with an
+  init segment).
+- A live playlist is finished as it was found: the job does not follow the
+  window forward or wait for `#EXT-X-ENDLIST`, and a resume after the window
+  moved starts the stream over rather than stitching two windows.
+- Hand-rolled AES-128-CBC is decryption-only, constant-time nowhere, and tested
+  against FIPS-197 vectors rather than audited; it exists so that a common
+  stream shape works, not to protect a secret.
 - Adaptive connections only ever shrink a job's socket count; they never raise it
   above what the download was configured with.
 - Watchers remember at most a few thousand links per watcher, do not follow

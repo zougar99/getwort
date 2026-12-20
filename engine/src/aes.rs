@@ -114,6 +114,7 @@ impl Schedule {
         }
     }
 
+    #[cfg(test)]
     fn sub_bytes(&self, block: &mut [u8; 16]) {
         let tables = tables();
         for byte in block.iter_mut() {
@@ -129,6 +130,7 @@ impl Schedule {
     }
 
     /// State bytes are laid out column by column: index = row + 4 * column.
+    #[cfg(test)]
     fn shift_rows(&self, block: &mut [u8; 16]) {
         let old = *block;
         for row in 0..4 {
@@ -147,6 +149,7 @@ impl Schedule {
         }
     }
 
+    #[cfg(test)]
     fn mix_columns(&self, block: &mut [u8; 16]) {
         for column in 0..4 {
             let a0 = block[4 * column];
@@ -173,6 +176,8 @@ impl Schedule {
         }
     }
 
+    /// Only the tests encrypt, so this half of the cipher is test-only.
+    #[cfg(test)]
     fn encrypt_block(&self, block: &mut [u8; 16]) {
         self.add_round_key(block, 0);
         for round in 1..10 {

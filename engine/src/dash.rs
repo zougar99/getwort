@@ -516,7 +516,7 @@ mod tests {
     const TIMELINE_MPD: &str = r#"<MPD mediaPresentationDuration="PT20S">
   <Period>
     <AdaptationSet><Representation id="v1" bandwidth="900000">
-      <BaseURL>https://cdn.example/v1/</BaseURL>
+      <BaseURL>v1/</BaseURL>
       <SegmentTemplate timescale="90000" media="seg-$Time$.m4s" initialization="init.mp4">
         <SegmentTimeline>
           <S t="0" d="180000" r="2" />

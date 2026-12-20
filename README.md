@@ -84,10 +84,11 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 🔁 **Retry ذكي** | backoff + jitter، و كيكمل من نفس الـ offset. |
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
 | 🔗 **Drag & Drop** | شد أي لينك و طيحو فوق النافذة، ولا Ctrl+V. |
-| 🎬 **HLS streams** | ملفات `.m3u8` كتقرا playlist، كتختار أحسن variant، و كتحمل الـ segments و كتلصقهم ف ملف واحد. |
+| 🎬 **HLS + DASH** | `.m3u8` و `.mpd`: كتختار أحسن variant، الـ segments كيتحملو بالتوازي، **AES-128** كيتفك تشفيرو ف الطريق، و إلا وقف التحميل كيكمل من فين وقف. |
 | 📡 **Watchers (RSS)** | عطي لينك ديال feed ولا صفحة + pattern (`.mp3`، `.iso`…)، و كل 10 دقايق كيزيد اللينكات الجديدة بوحدو. |
 | 🖥️ **Tray + mini widget** | من الـ tray: Pause all / Resume all / نافذة صغيرة كتعرض السرعة و التقدّم فوق كلشي. |
 | 🔒 **API token + LAN** | تقدر تحمي الـ API بـ token و تخلي التطبيق يبان ف الشبكة (مثلا من التيليفون)، و تصيفط الملفات لـ WebDAV من بعد ما تكمل. |
+| 🔗 **Pairing code** | الـ extension كيربط مع التطبيق بكود ديال 8 حروف (Settings → Browser integration) بلا ما تنسخ الـ token بيدك. |
 
 ---
 
@@ -146,7 +147,9 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
 - **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge, take-over rules by size and extension, a popup with speed and queue, and a floating **“GetWort · video”** button on pages that actually play something (with a per-site block list); works in Chrome, Edge and Firefox.
-- **HLS playlists** (`.m3u8` / `.m3u`): the master playlist is parsed, the variant with the highest `BANDWIDTH` is chosen, the `#EXT-X-MAP` init segment is written first and the segments are fetched one after another into a single file — the usual "this is a stream, not a file" case finally works. AES-128 encrypted playlists are rejected with a clear message instead of a broken file.
+- **HLS and DASH streams** (`.m3u8` / `.m3u` / `.mpd`): the master playlist or manifest is parsed, the rendition with the highest `BANDWIDTH` (HLS) or `bandwidth` (DASH) is chosen, and the segments are fetched **in parallel** — `connections` at a time, capped at 8, each holding a slot in the per-host budget — then appended in playlist order through a small reorder buffer, so the part file stays a plain append. DASH supports `SegmentTemplate` (with `SegmentTimeline` or a fixed duration), `SegmentList` and single-file `SegmentBase`.
+- **AES-128 HLS is decrypted on the fly**: `#EXT-X-KEY` is parsed (explicit `IV=` or the media-sequence IV), the key is fetched once, and each segment is decrypted with an in-tree AES-128-CBC before it touches the disk. `SAMPLE-AES`, DRM (`ContentProtection`) and byte-range segment lists are refused with a sentence that says why, instead of a broken file.
+- **Streams resume**: a `….part.hls.json` checkpoint remembers which segments a stream already appended (and which playlist they came from), so pausing, losing the network or restarting the app continues at the next segment — and a live playlist that shifted under it starts over instead of mixing two windows.
 - **Per-host connection budget**: every worker takes a slot for the server it talks to, so three files running with 8 connections each will not open 24 sockets to the same host. A server that answers 503/429 (or resets a connection) while several sockets are open teaches GetWort a lower number *for that host* for half an hour, instead of being hammered again on the next attempt. `Settings → Speed & queues → Connections per server`, 0 turns it off.
 - **Servers in use**: *Settings → Speed & queues* lists every host the engine has talked to — sockets open right now, the limit in force and anything the server taught us — and a *Forget* button drops a learned cap. `GET /api/hosts` is the same data.
 - **A Finished page** (sidebar): the last 500 completed files with size, duration, average speed, checksum state and where they came from — filterable, with *show in folder* and *copy link*, and a *Clear list* that keeps the daily totals. The engine keeps it in `history.json`, so it survives a restart.
@@ -159,6 +162,7 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Adaptive connections**: when throughput falls under half of what the same download already reached, GetWort trims its parallel connections (down to one) instead of hammering a struggling origin; the count grows back when the speed recovers.
 - **Watchers (RSS / page crawler)**: point one at a feed or a listing page plus a pattern (`.mp3`, `.iso`, `1080p`), and every ten minutes the engine extracts the links, skips the ones it has already queued and adds the rest to the queue in the folder you chose. Up to 30 watchers; *Check now* polls immediately.
 - **Tray icon and mini widget** (desktop app): show / hide, a small always-on-top speed widget, pause all, resume all and quit from the tray menu, without opening the main window.
+- **Pairing instead of copy-pasting tokens**: *Settings → Browser integration* shows an 8-character code (readable out loud, no `0/O/1/I`). Type it in the extension's options page once: the extension trades it for the API token over `POST /api/pair`, keeps the token in browser storage and sends `Authorization: Bearer …` from then on. A wrong code is a `403` and nothing else happens. `/api/health` introduces the engine (`app`, `desktop`, `tokenRequired`, `pairing`) so the extension never adopts a stranger on a loopback port — the code itself never leaves the app.
 - **API token and LAN mode**: require `Authorization: Bearer <token>` (or `?token=`) on every `/api` call, and optionally bind `0.0.0.0` so a phone or another machine on your network can open the UI. The UI asks for the token once and remembers it; the CLI reads `GETWORT_TOKEN`.
 - **Upload after finishing**: files can be PUT to a WebDAV folder (Nextcloud, ownCloud, a NAS) as soon as they finish, with optional basic authentication.
 - **Proxy and custom User-Agent** applied to every request (rebuilt from settings, no restart).
@@ -323,7 +327,8 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 
 | Method & path | Purpose |
 |---|---|
-| `GET /api/health` | Liveness + version |
+| `GET /api/health` | Liveness + version, and who we are: `{app, name, version, engine, desktop, tokenRequired, pairing}` |
+| `POST /api/pair` | `{code}` → `{token, version}` — the extension trades the pairing code for the API token (`403` on a wrong code) |
 | `GET /api/state` | Downloads, settings, system info, stats |
 | `POST /api/downloads` | Add one URL or a batch (`urls[]`, `dir`, `fileName`, `connections`, `checksum`, `start`, `mirrors[]`, `priority`, `limit`, `maxRetries`) |
 | `POST /api/downloads/:id/action` | `pause`, `resume`, `retry`, `start`, `cancel`, `open`, `reveal`, `priority` (`{value: 0-2}`), `limit` (`{value: bytes/s}`, 0 = global) |
@@ -383,7 +388,7 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 ### Security notes
 
 - The API binds to `127.0.0.1` by default and has no authentication: it is meant for your machine only.
-- If you need it from another device, turn on **Settings → Connection → API access**: set a token (every `/api` call then needs `Authorization: Bearer <token>` or `?token=`, except `/api/health`), and only then switch **Listen on the local network** on. The token and the WebDAV password live in `state.json` in clear text — it is a LAN convenience, not a vault.
+- If you need it from another device, turn on **Settings → Connection → API access**: set a token (every `/api` call then needs `Authorization: Bearer <token>` or `?token=`, except `/api/health` and `/api/pair`), and only then switch **Listen on the local network** on. The token and the WebDAV password live in `state.json` in clear text — it is a LAN convenience, not a vault.
 - Downloads only use `http(s)`; filenames are sanitised, nothing is executed after download.
 - The Tauri window has no IPC surface: the UI talks to the local engine over HTTP only.
 
@@ -396,13 +401,9 @@ The short list below is the public version of [`docs/IDEAS.md`](docs/IDEAS.md), 
 - Auto-extract archives (zip/tar) into a sibling folder after a successful download
 - "Tell me when this one is done": pin a download so only it raises a notification in a long queue
 - A *Test* button per host in *Servers in use* (latency, range support) instead of only the counter
-- A usage calendar in Statistics: bytes per day and per host, not just the session total
 - Custom cue files: drop a short WAV next to the four built-in sets
-- A webhook that POSTs JSON when a download finishes, next to the shell command
 - A QR code in *Settings → Connection* so a phone can open LAN mode without typing the address
-- FTP/FTPS, and DASH (`.mpd`) on top of the HLS support
 - BitTorrent / magnet links
-- Native messaging host so the extension can run without a fixed port
 - Scheduling windows (start/stop hours) per queue
 - Per-chunk checksums inside metalink files
 - S3 / object-storage uploads next to WebDAV

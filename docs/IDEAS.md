@@ -8,15 +8,17 @@ and how big the rock is. Effort is **S** (an afternoon), **M** (a round of its o
 Nothing here is started unless it is picked; the roadmap in `README.md` stays the
 short public version of this file.
 
-**Shipped so far:** 1.5 `Retry-After` + parked hosts · 2.1 finished history and the
-*Finished* page · 2.2 usage calendar and per-host totals · 3.1 signed webhook ·
-3.2 inbox folder. Everything else below is still open.
+**Shipped so far:** 1.1 DASH · 1.2 parallel stream segments · 1.5 `Retry-After` +
+parked hosts · 1.8 stream checkpointing · 2.1 finished history and the *Finished*
+page · 2.2 usage calendar and per-host totals · 3.1 signed webhook · 3.2 inbox
+folder · 3.5 pairing code (+ AES-128 HLS, which came with 1.1/1.2). Everything
+else below is still open.
 
 ---
 
 ## 1. Download core
 
-### 1.1 DASH (`.mpd`) next to HLS — M
+### 1.1 DASH (`.mpd`) next to HLS — M · **shipped**
 **What:** `SegmentTemplate`/`SegmentList` manifests play through the same path as
 `.m3u8` today.
 
@@ -40,7 +42,7 @@ addressing mode.
 
 **Risk:** low. The writer already accepts "one init blob, then N byte runs".
 
-### 1.2 Parallel HLS/DASH segments with a sliding window — S/M
+### 1.2 Parallel HLS/DASH segments with a sliding window — S/M · **shipped**
 **What:** streaming downloads stop being net-bound at one segment per round trip.
 
 **How:** `fetch_hls_into_file` currently loops over segments. Instead:
@@ -123,7 +125,7 @@ TTL 10 min, written by `probe.rs` and read by `probe` before the network call. O
 resume, send `If-Range` with the cached validator and fall back to a full probe when the
 server answers `200`.
 
-### 1.8 Stream checkpointing — M
+### 1.8 Stream checkpointing — M · **shipped**
 **What:** a paused/restarted HLS or DASH download resumes at the next missing segment
 instead of from zero.
 
@@ -188,7 +190,21 @@ minute; add `scan_inbox()`: read each new file, run the existing import path
 (`import_downloads`: getwort JSON, aria2 input, metalink), then move it. Settings:
 `inboxEnabled`, `inboxDir` (defaults to `<downloadDir>/inbox`).
 
-### 3.3 Native messaging host instead of port probing — L
+### 3.5 Pairing code and engine identity — S · **shipped**
+**What:** the extension proves it found *our* engine and trades a short code for the
+API token, instead of trusting the first port that answers and making the user paste
+32 hex characters.
+
+**How (as built):** `Settings::pairing_code`, 8 chars from
+`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; `POST /api/pair` normalises case/dashes and
+returns the token (creating one if the engine had none); `/api/health` carries
+`app`/`desktop`/`tokenRequired`/`pairing` but never the code; the extension's
+`probe()` refuses unknown engines and `engineFetch()` sends the bearer token, flagging
+a `401` as "needs pairing" in the popup and options page.
+
+**Left for 3.3:** a native messaging pipe would still remove the port scan entirely.
+
+### 3.3 Native messaging host instead of port probing — L · **open** (3.5 covers the identity half)
 **What:** the extension stops scanning 5178-5197 and talks to the engine over a pipe.
 
 **How:**
@@ -287,10 +303,13 @@ metalink reader; they eat attacker-controlled text today.
 
 ## Recommended next round
 
-0. ~~1.5, 2.1, 2.2, 3.1, 3.2~~ — done in 1.1.0.
-1. **1.2 parallel stream segments** + **1.8 stream checkpointing** — one visible win
-   ("HLS downloads finish 3-4× faster and resume") built entirely on the per-host
-   budget that already exists.
-2. **2.1 Finished page** + **2.2 usage calendar** — the data is already in the engine;
-   this turns the last two rounds' work into something you can look at.
-3. **3.1 webhook** + **1.5 Retry-After policy** — the two smallest "production" gaps.
+0. ~~1.5, 2.1, 2.2, 3.1, 3.2~~ — done in 1.1.0. ~~1.1, 1.2, 1.8, 3.5~~ — done in 1.2.0.
+1. **4.1 sniff the playlist in the page** — the engine now plays HLS/DASH well; the
+   missing half is knowing *which* manifest the tab is playing. This is what makes
+   "download this video" work with one click.
+2. **1.3 AIMD per host** — every worker already takes a per-host slot, so the
+   feedback loop has a place to live; the current peak-trimming only ever shrinks.
+3. **3.3 native messaging host** — pairing solved identity, a pipe would solve the
+   port scan and make the extension work with the engine on any port, first try.
+4. **6.1 property tests for the planners** — the segment planners (byte ranges and
+   stream segments) are now the busiest code with the least invariant testing.
