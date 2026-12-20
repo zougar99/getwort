@@ -324,6 +324,9 @@ pub struct Settings {
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
     pub pairing_code: String,
+    /// AutoPilot pipelines: what happens to a file after it finishes.
+    #[serde(default)]
+    pub pipelines: Vec<crate::pilot::Pipeline>,
     /// Bind on every interface instead of loopback (pair it with a token).
     #[serde(default)]
     pub allow_lan: bool,
@@ -387,6 +390,7 @@ impl Default for Settings {
             watchers: Vec::new(),
             api_token: String::new(),
             pairing_code: String::new(),
+            pipelines: Vec::new(),
             allow_lan: false,
             close_to_tray: true,
             upload_url: String::new(),

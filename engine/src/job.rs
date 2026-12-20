@@ -679,6 +679,15 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     shared.record_finished(&finished);
     shared.deliver_webhook("finished", &finished);
 
+    // File DNA: remember what this file *is*, then let the AutoPilot pipelines
+    // take over (each on its own thread, so a slow step cannot hold the queue).
+    {
+        let mut dna = shared.dna.lock().unwrap();
+        dna.record(&finished, now_ms());
+        dna.save(&shared.data_dir);
+    }
+    crate::pilot::dispatch(shared, &finished);
+
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
         crate::manager::run_completion_command(&settings.on_complete_command, &finished);

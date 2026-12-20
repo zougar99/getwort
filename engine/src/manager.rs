@@ -70,6 +70,10 @@ pub struct Shared {
     pub hosts: Arc<crate::hosts::HostLimits>,
     /// Finished downloads, the calendar and the per-host totals (history.json).
     pub finished: Mutex<crate::history::History>,
+    /// File DNA: the identity of every finished file (dna.json).
+    pub dna: Mutex<crate::dna::Dna>,
+    /// The last AutoPilot runs, newest first (in memory: it is a feed, not a log).
+    pub pilot_runs: Mutex<std::collections::VecDeque<crate::pilot::Run>>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -320,6 +324,41 @@ impl Shared {
             self.toast(&format!("Turbo for {minutes} min — limit off"), "success");
         }
         self.emit(json!({ "type": "turbo", "until": until }));
+    }
+
+    /// Record one AutoPilot run in the in-memory feed.
+    pub fn push_pilot_run(&self, run: crate::pilot::Run) {
+        {
+            let mut runs = self.pilot_runs.lock().unwrap();
+            runs.push_front(run.clone());
+            while runs.len() > crate::pilot::RUN_CAP {
+                runs.pop_back();
+            }
+        }
+        self.emit(json!({ "type": "pilot", "run": run }));
+    }
+
+    /// A pipeline moved or renamed a finished file: keep the record (and its
+    /// DNA entry) pointing at the real path.
+    pub fn relocate_download(&self, id: &str, dir: &std::path::Path, file_name: &str) {
+        let dir_string = dir.to_string_lossy().to_string();
+        let path = dir.join(file_name).to_string_lossy().to_string();
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if let Some(record) = downloads.iter_mut().find(|record| record.id == id) {
+                record.dir = dir_string.clone();
+                record.file_name = file_name.to_string();
+                record.file_path = path.clone();
+                record.part_path = format!("{path}.getwort.part");
+            }
+        }
+        {
+            let mut dna = self.dna.lock().unwrap();
+            dna.relocate(id, &dir_string, file_name, &path);
+            dna.save(&self.data_dir);
+        }
+        self.mark_dirty();
+        self.emit_download(id, "relocated");
     }
 
     pub fn toast(&self, message: &str, level: &str) {
@@ -939,6 +978,23 @@ impl Shared {
             let code = normalise_pairing_code(value);
             if code.len() == 8 {
                 settings.pairing_code = code;
+            }
+        }
+        // AutoPilot pipelines: the UI sends the whole list, so replacing it is
+        // the only operation. Invalid entries are dropped instead of failing the
+        // whole save.
+        if let Some(value) = patch.get("pipelines") {
+            if let Some(list) = value.as_array() {
+                let mut pipelines: Vec<crate::pilot::Pipeline> = Vec::new();
+                for item in list {
+                    if let Ok(pipeline) = serde_json::from_value::<crate::pilot::Pipeline>(item.clone()) {
+                        if !pipeline.name.trim().is_empty() {
+                            pipelines.push(pipeline);
+                        }
+                    }
+                }
+                pipelines.truncate(40);
+                settings.pipelines = pipelines;
             }
         }
         if let Some(value) = patch.get("uploadUrl").and_then(|value| value.as_str()) {

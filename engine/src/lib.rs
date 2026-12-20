@@ -11,12 +11,14 @@ pub mod aes;
 pub mod api;
 pub mod config;
 pub mod dash;
+pub mod dna;
 pub mod history;
 pub mod hosts;
 pub mod job;
 pub mod manager;
 pub mod native;
 pub mod net;
+pub mod pilot;
 pub mod probe;
 pub mod ratelimit;
 pub mod store;
@@ -108,6 +110,8 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         watchers_checked_at: AtomicU64::new(0),
         hosts: crate::hosts::HostLimits::new(settings.max_per_host),
         finished: Mutex::new(crate::history::load(&data_dir)),
+        dna: Mutex::new(crate::dna::load(&data_dir)),
+        pilot_runs: Mutex::new(VecDeque::new()),
         inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
