@@ -163,6 +163,9 @@ pub async fn run_job(shared: Arc<Shared>, id: String, mut stop: watch::Receiver<
                 shared.log("error", format!("{id} failed: {message}"));
                 shared.emit_download(&id, "status");
                 shared.toast(&format!("Download failed: {message}"), "error");
+                if let Some(record) = shared.get(&id) {
+                    shared.deliver_webhook("failed", &record);
+                }
             }
         }
     }
@@ -461,6 +464,19 @@ async fn fetch_segment(
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
     ) {
         shared.hosts.record_refusal(&host);
+        // `Retry-After` is the server telling us exactly when to come back.
+        if let Some(seconds) = retry_after_seconds(&response) {
+            let parked = shared.hosts.park(&host, Duration::from_secs(seconds));
+            shared.log(
+                "warn",
+                format!(
+                    "{} asked for {}s — that host is parked for {}s",
+                    host,
+                    seconds,
+                    parked.as_secs()
+                ),
+            );
+        }
     }
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE && segment.end > 0 && segment.pos >= segment.end
@@ -649,9 +665,13 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
         format!("{} finished ({} bytes)", record.file_name, record.size),
     );
 
+    // One fresh copy for the history, the webhook and the command hook.
+    let finished = shared.get(id).unwrap_or_else(|| record.clone());
+    shared.record_finished(&finished);
+    shared.deliver_webhook("finished", &finished);
+
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
-        let finished = shared.get(id).unwrap_or(record.clone());
         crate::manager::run_completion_command(&settings.on_complete_command, &finished);
     }
 
@@ -685,6 +705,18 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// `Retry-After` in seconds. The HTTP-date form is ignored: it is rare, and the
+/// five-minute cap makes guessing safe.
+fn retry_after_seconds(response: &reqwest::Response) -> Option<u64> {
+    let raw = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    let seconds: u64 = raw.trim().parse().ok()?;
+    Some(seconds.clamp(1, 300))
+}
 
 /// True for an m3u8 playlist URL — the only thing we need to branch on.
 fn looks_like_hls(download: &Download) -> bool {

@@ -24,6 +24,9 @@ use tokio::sync::Notify;
 /// How long a learned limit stays in force.
 pub const LEARNED_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// A `Retry-After` longer than this is clamped: five minutes is already a lot.
+pub const MAX_PARK: Duration = Duration::from_secs(300);
+
 /// `usize::MAX` means "no cap".
 const UNLIMITED: usize = usize::MAX;
 
@@ -33,6 +36,8 @@ struct Entry {
     learned: Option<(usize, Instant)>,
     /// Permits currently handed out for this host.
     active: usize,
+    /// The host asked us to come back later (`Retry-After`).
+    parked_until: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -58,6 +63,8 @@ pub struct HostBudget {
     /// Limit learned from this host, if any, and how old it is in seconds.
     pub learned: Option<usize>,
     pub learned_seconds: Option<u64>,
+    /// Seconds left before the host accepts connections again (`Retry-After`).
+    pub parked_seconds: Option<u64>,
 }
 
 /// One connection slot for a host; released on drop.
@@ -132,13 +139,23 @@ impl HostLimits {
             notified.as_mut().enable();
 
             let mut granted = false;
+            let mut parked_for: Option<Duration> = None;
             {
                 let mut table = self.inner.lock().expect("host limit lock");
                 let entry = table.entry(host.to_string()).or_default();
                 let limit = self.effective_limit(entry);
-                if entry.active < limit {
-                    entry.active += 1;
-                    granted = true;
+                let parked = entry
+                    .parked_until
+                    .and_then(|until| until.checked_duration_since(Instant::now()));
+                match parked {
+                    // `Retry-After` wins over an empty slot: the host said no.
+                    Some(left) => parked_for = Some(left),
+                    None => {
+                        if entry.active < limit {
+                            entry.active += 1;
+                            granted = true;
+                        }
+                    }
                 }
             }
             if granted {
@@ -150,7 +167,17 @@ impl HostLimits {
             }
 
             self.waits.fetch_add(1, Ordering::Relaxed);
-            notified.await;
+            match parked_for {
+                Some(left) => {
+                    // Wake up when the parking expires, but a release can also
+                    // shorten the wait: whichever comes first.
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = tokio::time::sleep(left.max(Duration::from_millis(50))) => {}
+                    }
+                }
+                None => notified.await,
+            }
         }
     }
 
@@ -166,6 +193,33 @@ impl HostLimits {
             return;
         }
         self.learn(host, active - 1);
+    }
+
+    /// The host answered `429`/`503` with a `Retry-After`: nobody talks to it
+    /// until the deadline. Returns how long it was parked for.
+    pub fn park(&self, host: &str, wait: Duration) -> Duration {
+        let wait = wait.min(MAX_PARK);
+        {
+            let mut table = self.inner.lock().expect("host limit lock");
+            let entry = table.entry(host.to_string()).or_default();
+            let until = Instant::now() + wait;
+            // Never shorten an existing deadline.
+            if entry.parked_until.map_or(true, |current| current < until) {
+                entry.parked_until = Some(until);
+            }
+        }
+        self.changed.notify_waiters();
+        wait
+    }
+
+    /// Seconds left on a host's parking, if any.
+    pub fn parked_for(&self, host: &str) -> Option<u64> {
+        let table = self.inner.lock().expect("host limit lock");
+        table
+            .get(host)
+            .and_then(|entry| entry.parked_until)
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .map(|left| left.as_secs())
     }
 
     /// Force a learned limit (used by tests and by an explicit override).
@@ -214,12 +268,17 @@ impl HostLimits {
                     .map(|(connections, _)| connections)
                     .unwrap_or(cap)
                     .min(cap);
+                let parked = entry
+                    .parked_until
+                    .and_then(|until| until.checked_duration_since(Instant::now()))
+                    .map(|left| left.as_secs());
                 HostBudget {
                     host: host.clone(),
                     active: entry.active,
                     limit: (limit != UNLIMITED).then_some(limit),
                     learned: learned.map(|(connections, _)| connections),
                     learned_seconds: learned.map(|(_, seconds)| seconds),
+                    parked_seconds: parked,
                 }
             })
             .collect();
@@ -383,6 +442,31 @@ mod tests {
         assert!(!limits.forget("nobody.example"));
         assert_eq!(limits.forget_all(), 0);
         assert!(limits.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_parked_host_hands_out_nothing_until_the_deadline() {
+        let limits = HostLimits::new(4);
+        let wait = limits.park("busy.example", Duration::from_millis(150));
+        assert_eq!(wait, Duration::from_millis(150));
+        assert!(limits.parked_for("busy.example").is_some());
+        assert_eq!(limits.list()[0].parked_seconds, Some(0));
+
+        let started = Instant::now();
+        let _permit = limits.acquire("busy.example").await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "a parked host must not hand out a slot straight away"
+        );
+        assert!(limits.parked_for("busy.example").is_none());
+    }
+
+    #[test]
+    fn parking_is_clamped_and_never_shortened() {
+        let limits = HostLimits::new(4);
+        assert_eq!(limits.park("x.example", Duration::from_secs(9_000)), MAX_PARK);
+        limits.park("x.example", Duration::from_secs(1));
+        assert!(limits.parked_for("x.example").unwrap_or(0) >= 299);
     }
 
     #[test]

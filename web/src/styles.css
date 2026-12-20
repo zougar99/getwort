@@ -3410,3 +3410,135 @@ input[type='range']::-moz-range-thumb {
   padding: 0 8px;
   font-size: 11px;
 }
+
+/* ------------------------------------------------------------ finished page */
+.finished-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 2px 24px;
+}
+
+.finished-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.finished-tiles {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.finished-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.finished-actions .input {
+  min-width: 220px;
+}
+
+.finished-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.finished-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px 84px 96px 96px 74px;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--stroke);
+}
+
+.finished-row:last-child {
+  border-bottom: none;
+}
+
+.finished-row.head {
+  background: var(--surface-hover);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.finished-row:not(.head):hover {
+  background: var(--surface-hover);
+}
+
+.finished-file {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.finished-file b {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.finished-file small {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.finished-tools {
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.calendar {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 92px;
+  padding-top: 4px;
+}
+
+.cal-cell {
+  flex: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  gap: 4px;
+  position: relative;
+}
+
+.cal-fill {
+  background: linear-gradient(180deg, var(--accent-bright), var(--accent));
+  border-radius: 3px 3px 0 0;
+  min-height: 0;
+  opacity: 0.85;
+}
+
+.cal-cell:hover .cal-fill {
+  opacity: 1;
+}
+
+.cal-label {
+  font-size: 9px;
+  color: var(--muted);
+  text-align: center;
+  height: 11px;
+  white-space: nowrap;
+}

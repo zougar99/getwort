@@ -8,6 +8,7 @@ import { DetailsPanel } from './components/DetailsPanel';
 import { DownloadList } from './components/DownloadList';
 import { SettingsModal } from './components/SettingsModal';
 import { StatsPage } from './components/StatsPage';
+import { FinishedPage } from './components/FinishedPage';
 import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
 import { Toasts } from './components/Toasts';
@@ -47,7 +48,7 @@ export default function App() {
   const t = useT();
   const [filter, setFilter] = useState<Filter>('all');
   const [category, setCategory] = useState<FileKind | null>(null);
-  const [view, setView] = useState<'list' | 'stats'>('list');
+  const [view, setView] = useState<'list' | 'stats' | 'finished'>('list');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortKey>('newest');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -322,6 +323,7 @@ export default function App() {
     const list: Command[] = [
       { id: 'add', group: 'Go', label: 'New download', hint: 'Ctrl N', icon: <DownloadIcon size={15} />, run: () => openAdd() },
       { id: 'settings', group: 'Go', label: 'Open settings', icon: <CommandIcon size={15} />, run: () => setSettingsOpen(true) },
+      { id: 'finished', group: 'Go', label: 'Finished downloads', run: () => { setView('finished'); setSelectedId(null); } },
       { id: 'stats', group: 'Go', label: 'Statistics', run: () => { setView('stats'); setSelectedId(null); } },
       { id: 'all', group: 'Go', label: 'All downloads', run: () => { setView('list'); setFilter('all'); setCategory(null); } },
       { id: 'f-active', group: 'Filter', label: 'Downloading', run: () => { setView('list'); setFilter('active'); } },
@@ -398,7 +400,20 @@ export default function App() {
         />
 
         <main className="main">
-          {view === 'stats' ? (
+          {view === 'finished' ? (
+            <>
+              <header className="topbar">
+                <div className="page-head">
+                  <h1 className="page-title">Finished</h1>
+                  <span className="page-sub">Everything that landed, with its real numbers</span>
+                </div>
+                <span className="spacer" />
+              </header>
+              <div className="list-scroll">
+                <FinishedPage />
+              </div>
+            </>
+          ) : view === 'stats' ? (
             <>
               <header className="topbar">
                 <div className="page-head">

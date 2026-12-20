@@ -1,5 +1,7 @@
 import type {
+  DailyReport,
   Download,
+  HistoryReport,
   HostsReport,
   LinkCheck,
   LogLine,
@@ -8,6 +10,7 @@ import type {
   StatsReport,
   SystemInfo,
   UpdateReport,
+  WebhookResult,
 } from './types';
 
 const TOKEN_KEY = 'getwort.token';
@@ -155,6 +158,14 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
+  history: () => request<HistoryReport>('/api/history'),
+
+  clearHistory: () => request<{ ok: true }>('/api/history', { method: 'DELETE' }),
+
+  daily: () => request<DailyReport>('/api/stats/daily'),
+
+  testWebhook: () => request<WebhookResult>('/api/webhook/test', { method: 'POST', body: '{}' }),
+
   hosts: () => request<HostsReport>('/api/hosts'),
 
   forgetHost: (host?: string) =>
@@ -169,7 +180,7 @@ export const api = {
   open: (path: string, reveal = false) =>
     request<{ ok: true }>('/api/open', { method: 'POST', body: JSON.stringify({ path, reveal }) }),
 
-  openTarget: (target: 'downloads' | 'data' | 'url', path?: string) =>
+  openTarget: (target: 'downloads' | 'data' | 'url' | 'folder', path?: string) =>
     request<{ ok: true }>('/api/open', {
       method: 'POST',
       body: JSON.stringify({ target, path }),

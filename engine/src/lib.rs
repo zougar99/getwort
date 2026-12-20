@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod config;
+pub mod history;
 pub mod hosts;
 pub mod job;
 pub mod manager;
@@ -16,6 +17,7 @@ pub mod net;
 pub mod probe;
 pub mod ratelimit;
 pub mod store;
+pub mod webhook;
 pub mod types;
 pub mod util;
 
@@ -97,6 +99,8 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         peaks: Mutex::new(HashMap::new()),
         watchers_checked_at: AtomicU64::new(0),
         hosts: crate::hosts::HostLimits::new(settings.max_per_host),
+        finished: Mutex::new(crate::history::History::load(&data_dir)),
+        inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
         dirty: AtomicBool::new(false),

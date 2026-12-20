@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Download, StatsReport } from '../types';
+import type { DailyReport, Download, StatsReport } from '../types';
 import { api } from '../api';
 import { CATEGORY_LABELS, fileKind, formatBytes, formatSpeed, type FileKind } from '../format';
 import { Clock, HardDrive, Server, Wifi, Zap } from './Icons';
@@ -53,8 +53,13 @@ function formatUptime(seconds: number): string {
   return `${hours}h ${Math.round((seconds % 3600) / 60)}m`;
 }
 
+function dayKey(offsetDays: number): string {
+  return new Date(Date.now() - offsetDays * 86_400_000).toISOString().slice(0, 10);
+}
+
 export function StatsPage({ downloads, currentSpeed, connected }: Props) {
   const [report, setReport] = useState<StatsReport | null>(null);
+  const [daily, setDaily] = useState<DailyReport | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -68,9 +73,23 @@ export function StatsPage({ downloads, currentSpeed, connected }: Props) {
     };
     void load();
     const timer = window.setInterval(() => void load(), 2500);
+
+    // The calendar and the host totals move slowly: once every ten seconds.
+    const loadDaily = async () => {
+      try {
+        const next = await api.daily();
+        if (alive) setDaily(next);
+      } catch {
+        /* keep the previous numbers */
+      }
+    };
+    void loadDaily();
+    const dailyTimer = window.setInterval(() => void loadDaily(), 10_000);
+
     return () => {
       alive = false;
       window.clearInterval(timer);
+      window.clearInterval(dailyTimer);
     };
   }, []);
 
@@ -90,6 +109,18 @@ export function StatsPage({ downloads, currentSpeed, connected }: Props) {
 
   const totalBytes = categories.reduce((sum, entry) => sum + entry.bytes, 0) || 1;
   const stats = report?.stats;
+
+  const calendar = useMemo(() => {
+    const byDay = new Map((daily?.days ?? []).map((entry) => [entry.day, entry.bytes]));
+    return Array.from({ length: 30 }, (_, index) => {
+      const day = dayKey(29 - index);
+      return { day, bytes: byDay.get(day) ?? 0 };
+    });
+  }, [daily]);
+  const peakDay = Math.max(...calendar.map((entry) => entry.bytes), 1);
+  const monthBytes = calendar.reduce((sum, entry) => sum + entry.bytes, 0);
+  const hostRows = (daily?.hosts ?? []).slice().sort((a, b) => b.bytes - a.bytes).slice(0, 8);
+  const hostPeak = Math.max(...hostRows.map((row) => row.bytes), 1);
 
   return (
     <div className="stats-page">
@@ -158,6 +189,50 @@ export function StatsPage({ downloads, currentSpeed, connected }: Props) {
             ))
           )}
         </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-title">
+          <span>Last 30 days</span>
+          <span className="value">{formatBytes(monthBytes)}</span>
+        </div>
+        <div className="calendar">
+          {calendar.map((entry, index) => (
+            <div className="cal-cell" key={entry.day} title={`${entry.day} · ${formatBytes(entry.bytes)}`}>
+              <div
+                className="cal-fill"
+                style={{ height: `${Math.max(entry.bytes > 0 ? 6 : 0, (entry.bytes / peakDay) * 100)}%` }}
+              />
+              <span className="cal-label">{index % 5 === 0 ? entry.day.slice(5) : ''}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-title">
+          <span>Hosts</span>
+          <span className="value">{daily?.hosts.length ?? 0}</span>
+        </div>
+        {hostRows.length === 0 ? (
+          <span className="hint-text">No finished download yet.</span>
+        ) : (
+          <div className="category-bars">
+            {hostRows.map((row) => (
+              <div className="category-row" key={row.host}>
+                <span className="category-name mono" title={row.host}>
+                  {row.host || 'local'}
+                </span>
+                <div className="category-bar">
+                  <div className="category-fill" style={{ width: `${Math.max(2, (row.bytes / hostPeak) * 100)}%` }} />
+                </div>
+                <span className="category-value">
+                  {row.files} · {formatBytes(row.bytes)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="panel">

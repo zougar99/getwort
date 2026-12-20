@@ -64,8 +64,12 @@ pub struct Shared {
     pub peaks: Mutex<HashMap<String, f64>>,
     /// Last time the watchers were polled (unix ms).
     pub watchers_checked_at: AtomicU64,
+    /// Last time the inbox folder was scanned (unix ms).
+    pub inbox_checked_at: AtomicU64,
     /// Per-host connection accounting shared by every download.
     pub hosts: Arc<crate::hosts::HostLimits>,
+    /// Finished downloads, the calendar and the per-host totals (history.json).
+    pub finished: Mutex<crate::history::History>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -112,6 +116,75 @@ impl Shared {
         self.all_time.fetch_add(bytes, Ordering::Relaxed);
         self.session.fetch_add(bytes, Ordering::Relaxed);
         self.mark_dirty();
+    }
+
+    /// One finished download → history entry, day bucket, host totals.
+    pub fn record_finished(&self, record: &Download) {
+        let completed_at = record.completed_at.unwrap_or_else(now_ms);
+        let average = match record.started_at {
+            Some(started) if completed_at > started => {
+                record.size as f64 / ((completed_at - started) as f64 / 1000.0)
+            }
+            _ => 0.0,
+        };
+        let entry = crate::history::HistoryEntry {
+            id: record.id.clone(),
+            file_name: record.file_name.clone(),
+            dir: record.dir.clone(),
+            url: record.url.clone(),
+            host: host_of(&record.url),
+            size: record.size,
+            started_at: record.started_at,
+            completed_at,
+            average,
+            checksum: record.checksum.clone(),
+            verified: record.verified,
+        };
+        let mut finished = self.finished.lock().unwrap();
+        finished.record(entry);
+        finished.save(&self.data_dir);
+    }
+
+    /// POST the configured webhook for `event`, if one is set. Detached: a slow
+    /// receiver must never hold up a finished download.
+    pub fn deliver_webhook(self: &Arc<Self>, event: &str, record: &Download) {
+        let settings = self.settings();
+        let url = settings.webhook_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let secret = settings.webhook_secret.clone();
+        let payload = json!({
+            "event": event,
+            "file": {
+                "name": record.file_name,
+                "path": record.file_path,
+                "dir": record.dir,
+                "size": record.size,
+                "url": record.url,
+            },
+            "download": {
+                "id": record.id,
+                "checksum": record.checksum,
+                "verified": record.verified,
+                "error": record.error,
+            },
+            "at": now_ms(),
+        });
+        let shared = self.clone();
+        let event = event.to_string();
+        tokio::spawn(async move {
+            let delivery = crate::webhook::deliver(&shared.client(), &url, &secret, payload).await;
+            let message = if delivery.ok {
+                format!("webhook {event} → {url} ok ({} attempt(s))", delivery.attempts)
+            } else {
+                format!(
+                    "webhook {event} → {url} failed (status {}, {} attempt(s))",
+                    delivery.status, delivery.attempts
+                )
+            };
+            shared.log(if delivery.ok { "info" } else { "warn" }, message);
+        });
     }
 
     /// Speed history, newest last.
@@ -827,6 +900,18 @@ impl Shared {
         if let Some(value) = patch.get("openFolderOnComplete").and_then(|value| value.as_bool()) {
             settings.open_folder_on_complete = value;
         }
+        if let Some(value) = patch.get("inboxEnabled").and_then(|value| value.as_bool()) {
+            settings.inbox_enabled = value;
+        }
+        if let Some(value) = patch.get("inboxDir").and_then(|value| value.as_str()) {
+            settings.inbox_dir = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("webhookUrl").and_then(|value| value.as_str()) {
+            settings.webhook_url = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("webhookSecret").and_then(|value| value.as_str()) {
+            settings.webhook_secret = value.trim().to_string();
+        }
         if let Some(value) = patch.get("soundPack").and_then(|value| value.as_str()) {
             if matches!(value, "chime" | "soft" | "blip" | "arcade") {
                 settings.sound_pack = value.to_string();
@@ -955,6 +1040,91 @@ impl Shared {
 
     /// Poll watched feeds/pages at most once a minute; each watcher has its own
     /// 10-minute interval. Called from `tick`, so the UI never has to.
+    /// Drop a link list (`links.txt`, a `.url`, an `.m3u8`) into the inbox folder
+    /// and the ticker queues it, then archives the file to `inbox/.done/`.
+    /// Only plain text lists are read here; JSON/metalink go through
+    /// `POST /api/downloads/import` so one parser stays authoritative.
+    fn check_inbox(self: &Arc<Self>) {
+        let now = now_ms();
+        {
+            let last = self.inbox_checked_at.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < 60_000 {
+                return;
+            }
+            self.inbox_checked_at.store(now, Ordering::Relaxed);
+        }
+        let settings = self.settings();
+        if !settings.inbox_enabled {
+            return;
+        }
+        let dir = if settings.inbox_dir.trim().is_empty() {
+            std::path::PathBuf::from(&settings.download_dir).join("inbox")
+        } else {
+            std::path::PathBuf::from(settings.inbox_dir.trim())
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !matches!(extension.as_str(), "txt" | "url" | "list" | "m3u" | "m3u8") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut added = 0;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !(line.starts_with("http://") || line.starts_with("https://")) {
+                    continue;
+                }
+                let input = AddInput {
+                    url: line.to_string(),
+                    mirrors: Vec::new(),
+                    priority: None,
+                    limit: None,
+                    max_retries: None,
+                    dir: None,
+                    file_name: None,
+                    connections: None,
+                    checksum: None,
+                    checksum_type: None,
+                    headers: None,
+                    start: true,
+                };
+                if self.add(input).is_ok() {
+                    added += 1;
+                }
+            }
+            let done = dir.join(".done");
+            let _ = std::fs::create_dir_all(&done);
+            if let Some(name) = path.file_name() {
+                let _ = std::fs::rename(&path, done.join(name));
+            }
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("?")
+                .to_string();
+            self.log(
+                "info",
+                format!("inbox: {added} link(s) queued from {name}"),
+            );
+        }
+    }
+
     pub fn check_watchers(self: &Arc<Self>) {
         let settings = self.settings();
         if settings.watchers.is_empty() {
@@ -1214,6 +1384,7 @@ impl Shared {
         self.measure_speeds();
         self.record_history();
         self.check_watchers();
+        self.check_inbox();
         self.maybe_save();
     }
 
@@ -1478,6 +1649,14 @@ fn launch(candidates: Vec<(String, Vec<String>)>) {
 
 /// Run the user's post-download command with the file in the environment
 /// (the per-download completion hook).
+/// Host part of a URL, or an empty string when the URL is unusable.
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
 pub fn run_completion_command(command: &str, download: &Download) {
     let command = command.trim().to_string();
     if command.is_empty() {

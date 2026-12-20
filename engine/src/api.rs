@@ -31,6 +31,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/downloads/import", post(import_downloads))
         .route("/api/stats", get(stats))
         .route("/api/logs", get(logs))
+        .route("/api/history", get(list_history).delete(clear_history))
+        .route("/api/stats/daily", get(daily_stats))
+        .route("/api/webhook/test", post(test_webhook))
         .route("/api/hosts", get(list_hosts))
         .route("/api/hosts/forget", post(forget_host))
         .route("/api/update", get(check_update))
@@ -178,6 +181,78 @@ async fn get_download(
 
 async fn logs(State(shared): State<Arc<Shared>>) -> Json<Value> {
     Json(json!({ "logs": shared.logs() }))
+}
+
+/// Finished downloads (newest first), the calendar buckets and the per-host totals.
+async fn list_history(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let history = shared.finished.lock().unwrap();
+    Json(json!({
+        "entries": history.entries.clone(),
+        "days": history.daily.clone(),
+        "hosts": history.hosts.clone(),
+        "today": history.today(crate::util::now_ms()),
+    }))
+}
+
+/// Clear the list. The calendar and the host totals stay: they are byte counters,
+/// not a log the user asked to delete.
+async fn clear_history(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    {
+        let mut history = shared.finished.lock().unwrap();
+        history.clear();
+        history.save(&shared.data_dir);
+    }
+    Json(json!({ "ok": true }))
+}
+
+/// `{days: [{day, bytes}], hosts: [{host, bytes, files}]}` for the Statistics page.
+async fn daily_stats(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let history = shared.finished.lock().unwrap();
+    let days: Vec<Value> = history
+        .daily
+        .iter()
+        .map(|(day, bytes)| json!({ "day": day, "bytes": bytes }))
+        .collect();
+    let hosts: Vec<Value> = history
+        .hosts
+        .iter()
+        .map(|(host, totals)| json!({ "host": host, "bytes": totals.bytes, "files": totals.files }))
+        .collect();
+    Json(json!({ "days": days, "hosts": hosts }))
+}
+
+/// Send one test payload so the user can see the receiver answer.
+async fn test_webhook(State(shared): State<Arc<Shared>>) -> Result<Json<Value>, ApiError> {
+    let settings = shared.settings();
+    let url = settings.webhook_url.trim().to_string();
+    if url.is_empty() {
+        return Err(ApiError::bad_request("Set a webhook URL first"));
+    }
+    let payload = json!({
+        "event": "test",
+        "file": {
+            "name": "getwort-test.txt",
+            "path": "",
+            "dir": settings.download_dir,
+            "size": 0,
+            "url": "https://example.com/getwort-test.txt",
+        },
+        "download": { "id": "test", "checksum": null, "verified": null, "error": null },
+        "at": crate::util::now_ms(),
+    });
+    let delivery = crate::webhook::deliver(&shared.client(), &url, &settings.webhook_secret, payload).await;
+    shared.log(
+        if delivery.ok { "info" } else { "warn" },
+        format!(
+            "webhook test → {url} (status {}, {} attempt(s))",
+            delivery.status, delivery.attempts
+        ),
+    );
+    Ok(Json(json!({
+        "ok": delivery.ok,
+        "status": delivery.status,
+        "attempts": delivery.attempts,
+    })))
 }
 
 /// Sockets held per host right now and the limit in force (`hosts.rs`), so the

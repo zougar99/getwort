@@ -288,6 +288,18 @@ pub struct Settings {
     /// Desktop shell/UI: reveal the file in its folder the moment it finishes.
     #[serde(default)]
     pub open_folder_on_complete: bool,
+    /// Queue every link list dropped into the inbox folder.
+    #[serde(default)]
+    pub inbox_enabled: bool,
+    /// Inbox folder; empty means `<downloadDir>/inbox`.
+    #[serde(default)]
+    pub inbox_dir: String,
+    /// POST a JSON body here when a download ends (empty = off).
+    #[serde(default)]
+    pub webhook_url: String,
+    /// HMAC key for `X-GetWort-Signature` (empty = unsigned).
+    #[serde(default)]
+    pub webhook_secret: String,
     #[serde(default = "default_sound_pack")]
     pub sound_pack: String,
     /// 0-100; the UI slider writes it directly.
@@ -358,6 +370,10 @@ impl Default for Settings {
             max_per_host: default_per_host(),
             sound_enabled: true,
             open_folder_on_complete: false,
+            inbox_enabled: false,
+            inbox_dir: String::new(),
+            webhook_url: String::new(),
+            webhook_secret: String::new(),
             sound_pack: default_sound_pack(),
             sound_volume: default_sound_volume(),
             sound_on_complete: true,

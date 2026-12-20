@@ -264,6 +264,8 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
   const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
   const [uploadDraft, setUploadDraft] = useState(settings.uploadUrl ?? '');
+  const [webhookDraft, setWebhookDraft] = useState(settings.webhookUrl ?? '');
+  const [webhookTesting, setWebhookTesting] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirty = useRef(false);
@@ -1597,6 +1599,87 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       Runs through <code>sh -c</code> (<code>cmd /C</code> on Windows) with GETWORT_FILE, GETWORT_NAME,
                       GETWORT_DIR, GETWORT_URL and GETWORT_SIZE in the environment.
                     </small>
+                  </div>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Webhook</div>
+                  <Row
+                    title="POST a JSON body when a download ends"
+                    description="One request on finish and on failure, retried twice. The body is signed with HMAC-SHA256 so the receiver can trust it (X-GetWort-Signature: sha256=…)."
+                  >
+                    <span className="hint-text">{settings.webhookUrl ? 'on' : 'off'}</span>
+                  </Row>
+                  <div className="card-field">
+                    <input
+                      className="input mono"
+                      placeholder="https://hooks.example.com/getwort"
+                      spellCheck={false}
+                      value={webhookDraft}
+                      aria-label="Webhook URL"
+                      onChange={(event) => setWebhookDraft(event.target.value)}
+                      onBlur={() => change({ webhookUrl: webhookDraft.trim() })}
+                    />
+                  </div>
+                  <div className="card-field" style={{ marginTop: 8 }}>
+                    <span className="field-label">Signing secret (optional)</span>
+                    <input
+                      className="input mono"
+                      type="password"
+                      placeholder="••••••••"
+                      autoComplete="new-password"
+                      value={settings.webhookSecret}
+                      aria-label="Webhook secret"
+                      onChange={(event) => change({ webhookSecret: event.target.value })}
+                    />
+                  </div>
+                  <Row title="Test it" description="Sends one payload with event: “test” and reports what came back.">
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      disabled={webhookTesting || !settings.webhookUrl}
+                      onClick={() => {
+                        setWebhookTesting(true);
+                        void api
+                          .testWebhook()
+                          .then((result) =>
+                            pushToast(
+                              result.ok
+                                ? `Webhook answered ${result.status} on attempt ${result.attempts}`
+                                : `Webhook failed (status ${result.status || 'none'})`,
+                              result.ok ? 'success' : 'error',
+                            ),
+                          )
+                          .catch((err: Error) => pushToast(err.message, 'error'))
+                          .finally(() => setWebhookTesting(false));
+                      }}
+                    >
+                      {webhookTesting ? 'Sending…' : 'Send test'}
+                    </button>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Inbox folder</div>
+                  <Row
+                    title="Queue every link list dropped in a folder"
+                    description="Put a .txt, .url or .m3u8 file with one link per line in the inbox; the ticker queues it within a minute and files it under .done/. JSON and metalink files still go through the import dialog."
+                  >
+                    <Switch
+                      checked={settings.inboxEnabled}
+                      onChange={(value) => change({ inboxEnabled: value })}
+                      label="Watch the inbox folder"
+                    />
+                  </Row>
+                  <div className="card-field">
+                    <input
+                      className="input mono"
+                      placeholder="Leave empty for <downloads>/inbox"
+                      spellCheck={false}
+                      value={settings.inboxDir}
+                      aria-label="Inbox folder"
+                      onChange={(event) => change({ inboxDir: event.target.value })}
+                    />
                   </div>
                 </div>
 

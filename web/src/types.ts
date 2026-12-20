@@ -97,6 +97,10 @@ export interface Settings {
   soundOnAllDone: boolean;
   soundOnAdd: boolean;
   openFolderOnComplete: boolean;
+  inboxEnabled: boolean;
+  inboxDir: string;
+  webhookUrl: string;
+  webhookSecret: string;
   closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
@@ -115,6 +119,41 @@ export interface HostBudget {
   /** Limit the server taught us, `null` when nothing was learned. */
   learned: number | null;
   learnedSeconds: number | null;
+  /** Seconds left before a `Retry-After` parking expires. */
+  parkedSeconds: number | null;
+}
+
+export interface HistoryEntry {
+  id: string;
+  fileName: string;
+  dir: string;
+  url: string;
+  host: string;
+  size: number;
+  startedAt: number | null;
+  completedAt: number;
+  average: number;
+  checksum: string | null;
+  verified: boolean | null;
+}
+
+export interface HistoryReport {
+  entries: HistoryEntry[];
+  /** `YYYY-MM-DD` → bytes finished that day (UTC). */
+  days: Record<string, number>;
+  hosts: Record<string, { bytes: number; files: number }>;
+  today: number;
+}
+
+export interface DailyReport {
+  days: { day: string; bytes: number }[];
+  hosts: { host: string; bytes: number; files: number }[];
+}
+
+export interface WebhookResult {
+  ok: boolean;
+  status: number;
+  attempts: number;
 }
 
 export interface HostsReport {

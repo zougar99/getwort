@@ -307,7 +307,7 @@ export const actions = {
       return result;
     }),
 
-  openTarget: (target: 'downloads' | 'data' | 'url', path?: string) =>
+  openTarget: (target: 'downloads' | 'data' | 'url' | 'folder', path?: string) =>
     guard(() => api.openTarget(target, path)),
 
   cleanup: () =>
