@@ -3544,8 +3544,15 @@ input[type='range']::-moz-range-thumb {
 }
 
 /* Host names are long: keep them out of the bars. */
+/* Hosts are longer than categories: give the label its own wider track and
+   truncate inside it, so text can never run over the bars. */
+.category-row.host-row {
+  grid-template-columns: minmax(0, 156px) 1fr auto;
+}
+
 .category-name.host-name {
-  max-width: 168px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -104,6 +104,8 @@ export interface Settings {
   closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
+  /** Short code the browser extension trades for the API token. */
+  pairingCode: string;
   allowLan: boolean;
   uploadUrl: string;
   uploadUser: string;

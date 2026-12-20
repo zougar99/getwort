@@ -31,6 +31,12 @@ async function refresh() {
     status('engine not found — open the GetWort app', false);
     return false;
   }
+  if (result.unauthorized) {
+    // Paired engines answer every call with 401 until the code is entered.
+    status(`engine :${result.port} — needs pairing`, false);
+    say('Open the options page → Pairing and paste the code from Settings → Browser integration.');
+    return false;
+  }
   status(`engine :${result.port}`, true);
   const summary = result.summary || {};
   const active = summary.active || 0;

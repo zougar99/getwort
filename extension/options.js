@@ -71,6 +71,43 @@ $('find').addEventListener('click', async () => {
   }
 });
 
+function send(message) {
+  return new Promise((resolve) => chrome.runtime.sendMessage(message, resolve));
+}
+
+async function refreshPairing() {
+  const state = await send({ type: 'pairing-state' });
+  const paired = Boolean(state && state.paired);
+  $('pair-dot').classList.toggle('on', paired);
+  $('pair-status').textContent = paired
+    ? `paired${state.engineVersion ? ` · engine ${state.engineVersion}` : ''}`
+    : 'not paired — only needed when the engine has an API token';
+  $('unpair').disabled = !paired;
+}
+
+$('pair').addEventListener('click', async () => {
+  const code = $('pairCode').value.trim();
+  if (!code) {
+    $('pair-status').textContent = 'type the code shown in the app first';
+    return;
+  }
+  $('pair-status').textContent = 'pairing…';
+  const result = await send({ type: 'pair', code });
+  if (result && result.ok) {
+    $('pairCode').value = '';
+    await refreshPairing();
+    $('status').textContent = 'paired — the engine will accept this browser now';
+  } else {
+    $('pair-status').textContent = (result && result.error) || 'pairing failed';
+  }
+});
+
+$('unpair').addEventListener('click', async () => {
+  await send({ type: 'unpair' });
+  await refreshPairing();
+  $('status').textContent = 'this browser is no longer paired';
+});
+
 $('save').addEventListener('click', async () => {
   await chrome.storage.local.set({
     port: Number($('port').value) || 5178,
@@ -92,4 +129,4 @@ $('save').addEventListener('click', async () => {
   void check();
 });
 
-void load().then(check);
+void load().then(check).then(refreshPairing);

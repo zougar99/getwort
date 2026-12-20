@@ -219,7 +219,7 @@ export function StatsPage({ downloads, currentSpeed, connected }: Props) {
         ) : (
           <div className="category-bars">
             {hostRows.map((row) => (
-              <div className="category-row" key={row.host}>
+              <div className="category-row host-row" key={row.host}>
                 <span className="category-name mono host-name" title={row.host}>
                   {row.host || 'local'}
                 </span>

@@ -204,6 +204,14 @@ function Row({
   );
 }
 
+/** Same alphabet as the engine: no 0/O/1/I so it survives being read out loud. */
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function randomPairingCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(bytes, (byte) => PAIR_ALPHABET[byte % PAIR_ALPHABET.length]).join('');
+}
+
 function formatAgo(at: number): string {
   const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
   if (seconds < 90) return 'just now';
@@ -263,6 +271,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [rules, setRules] = useState<Rule[]>(settings.rules ?? []);
   const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
   const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
+  const [pairCopied, setPairCopied] = useState(false);
   const [uploadDraft, setUploadDraft] = useState(settings.uploadUrl ?? '');
   const [webhookDraft, setWebhookDraft] = useState(settings.webhookUrl ?? '');
   const [webhookTesting, setWebhookTesting] = useState(false);
@@ -1713,6 +1722,50 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <Row title="Firefox" description="about:debugging → Load Temporary Add-on → extension/manifest.json.">
                     <span className="hint-text">temporary</span>
                   </Row>
+                </div>
+                <div className="settings-card">
+                  <div className="card-title">Pairing</div>
+                  <div className="card-note">
+                    Type this code into <b>extension options → Pairing</b> once. The extension trades
+                    it for the API token, so the token itself never leaves the app unless you paste it.
+                  </div>
+                  <Row
+                    title="Pairing code"
+                    description="Readable out loud over the phone to another machine on your loopback. Regenerating signs every paired browser out."
+                  >
+                    <span className="hint-text mono">{settings.pairingCode || '—'}</span>
+                  </Row>
+                  <div className="card-field">
+                    <div className="btn-row token-row">
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        disabled={!settings.pairingCode}
+                        onClick={() => {
+                          if (!settings.pairingCode) return;
+                          void navigator.clipboard?.writeText(settings.pairingCode).then(
+                            () => setPairCopied(true),
+                            () => setPairCopied(false),
+                          );
+                          window.setTimeout(() => setPairCopied(false), 1500);
+                        }}
+                      >
+                        {pairCopied ? 'Copied' : 'Copy code'}
+                      </button>
+                      <button
+                        className="btn btn-sm ghost"
+                        type="button"
+                        onClick={() => change({ pairingCode: randomPairingCode() })}
+                      >
+                        New code
+                      </button>
+                    </div>
+                    <small className="hint-text">
+                      {settings.apiToken
+                        ? 'A token is set — the extension must pair (or carry the token) before it can add downloads.'
+                        : 'No token set yet: the browser can add downloads without pairing, but pairing still works.'}
+                    </small>
+                  </div>
                 </div>
                 <div className="settings-card">
                   <div className="card-title">Engine address</div>

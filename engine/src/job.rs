@@ -18,7 +18,7 @@ use reqwest::header::{ACCEPT, ACCEPT_ENCODING, IF_RANGE, RANGE, USER_AGENT as UA
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sha2::Digest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -197,6 +197,12 @@ async fn run_inner(
     // dedicated path (variant picking, segment loop, then the usual finish).
     if looks_like_hls(&download) {
         return run_hls(shared, id, stop).await;
+    }
+
+    // DASH manifests are planned into the same URL list, then downloaded the
+    // same way: parallel segments, per-host limits, resume.
+    if crate::dash::looks_like_dash(&download.url) {
+        return run_dash(shared, id, stop).await;
     }
 
     // 1. Probe once: size, range support and the real filename. Mirrors are
@@ -759,13 +765,184 @@ fn best_variant(text: &str) -> Option<String> {
     best.map(|(_, uri)| uri)
 }
 
+/// How many HLS segments may be in flight at once, whatever the settings say.
+const MAX_HLS_WINDOW: u32 = 8;
+
+/// Write every buffered segment that is now contiguous, in playlist order.
+/// Returns how many bytes were written.
+fn drain_in_order<W: std::io::Write>(
+    buffer: &mut std::collections::BTreeMap<usize, Vec<u8>>,
+    next: &mut usize,
+    writer: &mut W,
+) -> std::io::Result<u64> {
+    let mut written = 0u64;
+    while let Some(chunk) = buffer.remove(next) {
+        writer.write_all(&chunk)?;
+        written += chunk.len() as u64;
+        *next += 1;
+    }
+    Ok(written)
+}
+
+/// Host of a URL, or an empty string when it cannot be parsed.
+fn host_of_url(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// One entry of a media playlist, together with whatever encrypts it.
+#[derive(Clone, Debug, PartialEq)]
+struct HlsSegment {
+    uri: String,
+    /// The AES-128 key that covers this segment, `None` while it is clear.
+    key: Option<String>,
+    /// IV spelled out in `#EXT-X-KEY`, when the playlist bothers to send one.
+    iv: Option<[u8; 16]>,
+    /// Media sequence number — the implicit IV, and how a resume notices a
+    /// playlist that has shifted under it.
+    sequence: u64,
+}
+
+#[derive(Debug, Default)]
+struct MediaPlaylist {
+    init: Option<String>,
+    segments: Vec<HlsSegment>,
+}
+
+/// Read one attribute out of a comma-separated `#EXT-X-…` attribute list.
+/// Quoted values may contain commas (`CODECS="avc1.4d401f,mp4a.40.2"`).
+fn attr(list: &str, name: &str) -> Option<String> {
+    let bytes = list.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b',' || bytes[index] == b' ') {
+            index += 1;
+        }
+        let key_start = index;
+        while index < bytes.len() && bytes[index] != b'=' {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        let key = list[key_start..index].trim();
+        index += 1;
+        let value = if index < bytes.len() && bytes[index] == b'"' {
+            index += 1;
+            let value_start = index;
+            while index < bytes.len() && bytes[index] != b'"' {
+                index += 1;
+            }
+            let value = list[value_start..index].to_string();
+            index += 1;
+            value
+        } else {
+            let value_start = index;
+            while index < bytes.len() && bytes[index] != b',' {
+                index += 1;
+            }
+            list[value_start..index].trim().to_string()
+        };
+        if key == name {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Turn a media playlist into URLs, resolving keys and the init section.
+fn parse_media_playlist(text: &str, playlist: &reqwest::Url) -> anyhow::Result<MediaPlaylist> {
+    let mut parsed = MediaPlaylist::default();
+    let mut sequence: u64 = 0;
+    let mut key: Option<(String, Option<[u8; 16]>)> = None;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            sequence = rest.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri) = attr(rest, "URI") {
+                parsed.init = Some(join(playlist, &uri)?);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            let method = attr(rest, "METHOD")
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            match method.as_str() {
+                "NONE" | "" => key = None,
+                "AES-128" => {
+                    let uri = attr(rest, "URI")
+                        .ok_or_else(|| anyhow!("AES-128 key declared without a URI"))?;
+                    let iv = attr(rest, "IV").as_deref().and_then(crate::aes::parse_iv);
+                    key = Some((join(playlist, &uri)?, iv));
+                }
+                other => anyhow::bail!(
+                    "This stream uses {other} encryption, not AES-128 — GetWort cannot decrypt it"
+                ),
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        parsed.segments.push(HlsSegment {
+            uri: join(playlist, line)?,
+            key: key.as_ref().map(|(uri, _)| uri.clone()),
+            iv: key.as_ref().and_then(|(_, iv)| *iv),
+            sequence,
+        });
+        sequence += 1;
+    }
+
+    Ok(parsed)
+}
+
+/// Where a part file remembers how far it got (`file.mp4.part.hls.json`).
+fn checkpoint_path(part_path: &str) -> String {
+    format!("{part_path}.hls.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HlsCheckpoint {
+    /// The resolved media playlist, so a different rendition starts over.
+    playlist: String,
+    /// First media sequence of that playlist; a live window that moved starts over.
+    sequence: u64,
+    /// Segments already appended (index into the parsed list).
+    next: usize,
+    /// Bytes in the part file that they occupy.
+    written: u64,
+}
+
+fn save_checkpoint(path: &str, checkpoint: &HlsCheckpoint) {
+    let Ok(text) = serde_json::to_string(checkpoint) else {
+        return;
+    };
+    let temp = format!("{path}.tmp");
+    if std::fs::write(&temp, text).is_ok() {
+        let _ = std::fs::rename(&temp, path);
+    }
+}
+
+fn read_checkpoint(path: &str) -> Option<HlsCheckpoint> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 async fn run_hls(
     shared: &Arc<Shared>,
     id: &str,
     stop: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    use std::io::Write;
-
     shared.update(id, |record| {
         record.status = Status::Probing;
         record.error = None;
@@ -797,65 +974,21 @@ async fn run_hls(
         shared.update(id, |record| record.final_url = Some(playlist.to_string()));
     }
 
-    if text.contains("#EXT-X-KEY") && text.contains("AES-128") {
-        anyhow::bail!("Encrypted HLS streams (AES-128) are not supported yet");
-    }
-
-    let mut init: Option<String> = None;
-    let mut segments: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            if let Some(uri) = rest
-                .split(',')
-                .find_map(|attribute| attribute.trim().strip_prefix("URI=\""))
-            {
-                if let Some(end) = uri.find('"') {
-                    init = Some(join(&playlist, &uri[..end])?);
-                }
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        segments.push(join(&playlist, line)?);
-    }
+    let parsed = parse_media_playlist(&text, &playlist)?;
+    let MediaPlaylist { init, segments } = parsed;
     if segments.is_empty() {
         anyhow::bail!("That playlist has no segments");
     }
 
-    std::fs::create_dir_all(&download.dir)?;
-    let mut file = File::create(&download.part_path)?;
-    let total_segments = segments.len() as u64;
-    let mut written: u64 = 0;
-    let mut fetched: u64 = 0;
-
-    shared.update(id, |record| {
-        record.status = Status::Downloading;
-        record.segments.clear();
-        record.size = 0;
-        record.downloaded = 0;
-        record.active_connections = 1;
-    });
-    shared.emit_download(id, "status");
-    shared.log(
-        "info",
-        format!("HLS: {} segment(s) from {}", total_segments, playlist),
-    );
-
-    if let Some(init_uri) = init.as_ref() {
-        let bytes = client.get(init_uri.clone()).send().await?.error_for_status()?.bytes().await?;
-        file.write_all(&bytes)?;
-        written += bytes.len() as u64;
-    }
-
-    for (index, uri) in segments.iter().enumerate() {
-        if *stop.borrow() {
-            break;
+    // Every distinct key is fetched once, before the segment race starts, so the
+    // download itself stays a plain data path.
+    let mut keys: HashMap<String, Vec<u8>> = HashMap::new();
+    for segment in &segments {
+        let Some(uri) = segment.key.as_ref() else {
+            continue;
+        };
+        if keys.contains_key(uri) {
+            continue;
         }
         let bytes = client
             .get(uri.clone())
@@ -864,18 +997,274 @@ async fn run_hls(
             .error_for_status()?
             .bytes()
             .await?;
-        file.write_all(&bytes)?;
-        written += bytes.len() as u64;
-        fetched += 1;
+        if bytes.len() != 16 {
+            anyhow::bail!(
+                "The AES-128 key is {} bytes, not 16 — is the key URL right?",
+                bytes.len()
+            );
+        }
+        keys.insert(uri.clone(), bytes.to_vec());
+    }
+    let plan = StreamPlan {
+        label: playlist.to_string(),
+        init,
+        segments,
+        keys,
+    };
+    run_plan(shared, id, stop, &download, client, plan).await
+}
+
+/// Read a `.mpd`, pick a rendition and hand the URLs to the segment pipeline.
+async fn run_dash(
+    shared: &Arc<Shared>,
+    id: &str,
+    stop: &mut watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    shared.update(id, |record| {
+        record.status = Status::Probing;
+        record.error = None;
+    });
+    shared.emit_download(id, "status");
+
+    let download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
+    let client = shared.client();
+    let text = client
+        .get(download.url.clone())
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let plan = crate::dash::plan(&text, &download.url)?;
+
+    shared.log(
+        "info",
+        format!(
+            "DASH: {} segment(s) from {}",
+            plan.segments.len(),
+            plan.label
+        ),
+    );
+
+    let segments = plan
+        .segments
+        .into_iter()
+        .enumerate()
+        .map(|(index, uri)| HlsSegment {
+            uri,
+            key: None,
+            iv: None,
+            sequence: index as u64,
+        })
+        .collect();
+
+    run_plan(
+        shared,
+        id,
+        stop,
+        &download,
+        client,
+        StreamPlan {
+            label: plan.label,
+            init: plan.init,
+            segments,
+            keys: HashMap::new(),
+        },
+    )
+    .await
+}
+
+/// Everything one streaming download needs once the manifest has been read.
+struct StreamPlan {
+    /// Identifies the manifest in the checkpoint (a different rendition starts over).
+    label: String,
+    init: Option<String>,
+    segments: Vec<HlsSegment>,
+    /// Fetched AES-128 keys, by URL. Empty for clear streams.
+    keys: HashMap<String, Vec<u8>>,
+}
+
+async fn run_plan(
+    shared: &Arc<Shared>,
+    id: &str,
+    stop: &mut watch::Receiver<bool>,
+    download: &Download,
+    client: Client,
+    plan: StreamPlan,
+) -> anyhow::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let StreamPlan {
+        label,
+        init,
+        segments,
+        keys,
+    } = plan;
+    let playlist = label;
+    let encrypted = !keys.is_empty();
+    std::fs::create_dir_all(&download.dir)?;
+    let state_path = checkpoint_path(&download.part_path);
+    let first_sequence = segments.first().map(|segment| segment.sequence).unwrap_or(0);
+
+    // The part file is an append log of whole segments, so a checkpoint is just
+    // "these bytes cover the first N segments".
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&download.part_path)?;
+    let mut written: u64 = 0;
+    let mut next_write: usize = 0;
+    let mut resumed = false;
+    if let Some(saved) = read_checkpoint(&state_path) {
+        if saved.playlist == playlist.to_string()
+            && saved.sequence == first_sequence
+            && saved.next > 0
+            && saved.next <= segments.len()
+        {
+            file.set_len(saved.written)?;
+            written = saved.written;
+            next_write = saved.next;
+            resumed = true;
+        }
+    }
+    if !resumed {
+        file.set_len(0)?;
+        let _ = std::fs::remove_file(&state_path);
+    }
+    file.seek(SeekFrom::Start(written))?;
+
+    let total_segments = segments.len() as u64;
+    shared.update(id, |record| {
+        record.status = Status::Downloading;
+        record.segments.clear();
+        record.size = written;
+        record.downloaded = written;
+        record.active_connections = 1;
+    });
+    shared.emit_download(id, "status");
+    shared.log(
+        "info",
+        format!(
+            "HLS: {} segment(s) from {}{}{}",
+            total_segments,
+            playlist,
+            if encrypted { " (AES-128)" } else { "" },
+            if resumed {
+                format!(", resuming at {}", next_write + 1)
+            } else {
+                String::new()
+            }
+        ),
+    );
+
+    if !resumed {
+        if let Some(init_uri) = init.as_ref() {
+            let mut bytes = client
+                .get(init_uri.clone())
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+                .to_vec();
+            if let Some(segment) = segments.first() {
+                if let Some(key_uri) = segment.key.as_ref() {
+                    if let Some(key) = keys.get(key_uri) {
+                        let iv = segment.iv.unwrap_or_else(|| crate::aes::sequence_iv(segment.sequence));
+                        bytes = crate::aes::decrypt_cbc(key, &iv, &bytes)?;
+                    }
+                }
+            }
+            file.write_all(&bytes)?;
+            written += bytes.len() as u64;
+            save_checkpoint(
+                &state_path,
+                &HlsCheckpoint {
+                    playlist: playlist.to_string(),
+                    sequence: first_sequence,
+                    next: 0,
+                    written,
+                },
+            );
+        }
+    }
+
+    // Segments are fetched several at a time but always written in playlist
+    // order: a small reorder buffer holds the ones that finished early, and the
+    // part file stays a plain append (which is what makes a resume possible).
+    let window = download.connections.clamp(1, MAX_HLS_WINDOW) as usize;
+    let mut in_flight = futures_util::stream::FuturesUnordered::new();
+    let mut buffer: std::collections::BTreeMap<usize, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut next_fetch = next_write;
+
+    loop {
+        while next_fetch < segments.len() && in_flight.len() < window {
+            let index = next_fetch;
+            let segment = segments[index].clone();
+            let client = client.clone();
+            let shared = shared.clone();
+            let host = host_of_url(&segment.uri);
+            let key = segment
+                .key
+                .as_ref()
+                .and_then(|uri| keys.get(uri).cloned());
+            in_flight.push(async move {
+                // One slot per host, exactly like a chunked download.
+                let _permit = shared.hosts.acquire(&host).await;
+                let response = client.get(segment.uri).send().await?.error_for_status()?;
+                let mut bytes = response.bytes().await?.to_vec();
+                if let Some(key) = key {
+                    let iv = segment
+                        .iv
+                        .unwrap_or_else(|| crate::aes::sequence_iv(segment.sequence));
+                    bytes = crate::aes::decrypt_cbc(&key, &iv, &bytes)?;
+                }
+                Ok::<(usize, Vec<u8>), anyhow::Error>((index, bytes))
+            });
+            next_fetch += 1;
+        }
+
+        if in_flight.is_empty() {
+            break;
+        }
+
+        let Some(finished) = in_flight.next().await else {
+            break;
+        };
+        let (index, bytes) = finished?;
+        buffer.insert(index, bytes);
+
+        let before = next_write;
+        let appended = drain_in_order(&mut buffer, &mut next_write, &mut file)?;
+        written += appended;
+        if next_write != before {
+            save_checkpoint(
+                &state_path,
+                &HlsCheckpoint {
+                    playlist: playlist.to_string(),
+                    sequence: first_sequence,
+                    next: next_write,
+                    written,
+                },
+            );
+        }
+
         // We do not know the total size up front, so estimate from the average
         // segment and keep the bar honest as the stream grows.
-        let estimate = written / (index as u64 + 1) * total_segments;
+        let average = written / (next_write.max(1) as u64);
+        let estimate = average * total_segments;
         shared.update(id, |record| {
             record.downloaded = written;
             record.size = estimate.max(written);
         });
-        if index % 3 == 0 {
+        if next_write % 3 == 0 {
             shared.emit_download(id, "progress");
+        }
+
+        if *stop.borrow() {
+            break;
         }
     }
 
@@ -883,12 +1272,18 @@ async fn run_hls(
     drop(file);
 
     if *stop.borrow() {
+        // The checkpoint stays behind so play resumes where it stopped.
         return Ok(());
     }
-    if fetched < total_segments {
-        anyhow::bail!("{} of {} segments were not downloaded", total_segments - fetched, total_segments);
+    if next_write < segments.len() {
+        anyhow::bail!(
+            "{} of {} segments were not downloaded",
+            segments.len() - next_write,
+            segments.len()
+        );
     }
 
+    let _ = std::fs::remove_file(&state_path);
     shared.update(id, |record| {
         record.size = written;
         record.downloaded = written;
@@ -949,6 +1344,34 @@ fn to_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn segments_are_written_in_playlist_order() {
+        use std::collections::BTreeMap;
+
+        let mut buffer = BTreeMap::new();
+        buffer.insert(2usize, b"three".to_vec());
+        buffer.insert(0usize, b"one".to_vec());
+        buffer.insert(1usize, b"two".to_vec());
+
+        let mut next = 0usize;
+        let mut out: Vec<u8> = Vec::new();
+        let written = drain_in_order(&mut buffer, &mut next, &mut out).unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&out), "onetwothree");
+        assert_eq!(written, 11);
+        assert_eq!(next, 3);
+        assert!(buffer.is_empty());
+
+        // A gap stops the writer: out-of-order arrivals wait for their turn.
+        let mut buffer = BTreeMap::new();
+        buffer.insert(2usize, b"c".to_vec());
+        let mut next = 1usize;
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(drain_in_order(&mut buffer, &mut next, &mut out).unwrap(), 0);
+        assert_eq!(next, 1);
+        assert_eq!(buffer.len(), 1);
+    }
+
     use super::*;
     use crate::types::{
         default_category, default_priority, default_retries, Download, Status,
@@ -1091,5 +1514,92 @@ mod tests {
     #[test]
     fn hex_encoding_is_lowercase() {
         assert_eq!(to_hex(&[0x00, 0x1f, 0xab]), "001fab");
+    }
+
+    #[test]
+    fn playlist_attributes_survive_quoted_commas() {
+        let list = "METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090A0B0C0D0E0F";
+        assert_eq!(attr(list, "METHOD").as_deref(), Some("AES-128"));
+        assert_eq!(attr(list, "URI").as_deref(), Some("key.bin"));
+        assert_eq!(attr(list, "IV").as_deref(), Some("0x000102030405060708090A0B0C0D0E0F"));
+        assert_eq!(attr(list, "MISSING"), None);
+
+        let codecs = "BANDWIDTH=800000,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=640x360";
+        assert_eq!(attr(codecs, "CODECS").as_deref(), Some("avc1.4d401f,mp4a.40.2"));
+        assert_eq!(attr(codecs, "RESOLUTION").as_deref(), Some("640x360"));
+        assert_eq!(attr(codecs, "BANDWIDTH").as_deref(), Some("800000"));
+    }
+
+    #[test]
+    fn media_playlist_resolves_segments_keys_and_sequence() {
+        let playlist = reqwest::Url::parse("https://cdn.example/hls/index.m3u8").unwrap();
+        let text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:40\n\
+                    #EXT-X-KEY:METHOD=AES-128,URI=\"../k/key.bin\",IV=0x00000000000000000000000000000028\n\
+                    #EXTINF:6.0,\nseg40.ts\n#EXTINF:6.0,\nhttps://other.example/seg41.ts\n\
+                    #EXT-X-KEY:METHOD=NONE\n#EXTINF:6.0,\nseg42.ts\n#EXT-X-ENDLIST\n";
+        let parsed = parse_media_playlist(text, &playlist).unwrap();
+
+        assert_eq!(parsed.init, None);
+        assert_eq!(parsed.segments.len(), 3);
+        assert_eq!(
+            parsed.segments[0].uri,
+            "https://cdn.example/hls/seg40.ts".to_string()
+        );
+        assert_eq!(
+            parsed.segments[0].key.as_deref(),
+            Some("https://cdn.example/k/key.bin")
+        );
+        assert_eq!(parsed.segments[0].sequence, 40);
+        assert_eq!(
+            parsed.segments[0].iv,
+            crate::aes::parse_iv("0x00000000000000000000000000000028")
+        );
+        // Absolute segment URLs stay absolute, and the sequence keeps counting.
+        assert_eq!(parsed.segments[1].uri, "https://other.example/seg41.ts");
+        assert_eq!(parsed.segments[1].sequence, 41);
+        // METHOD=NONE turns encryption off again.
+        assert_eq!(parsed.segments[2].key, None);
+        assert_eq!(parsed.segments[2].sequence, 42);
+    }
+
+    #[test]
+    fn media_playlist_picks_up_the_init_section() {
+        let playlist = reqwest::Url::parse("https://cdn.example/hls/index.m3u8").unwrap();
+        let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg1.m4s\n";
+        let parsed = parse_media_playlist(text, &playlist).unwrap();
+        assert_eq!(parsed.init.as_deref(), Some("https://cdn.example/hls/init.mp4"));
+        assert_eq!(parsed.segments.len(), 1);
+    }
+
+    #[test]
+    fn unsupported_encryption_is_refused_with_a_useful_message() {
+        let playlist = reqwest::Url::parse("https://cdn.example/hls/index.m3u8").unwrap();
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\"\n#EXTINF:4,\nseg1.ts\n";
+        let error = parse_media_playlist(text, &playlist).unwrap_err().to_string();
+        assert!(error.contains("SAMPLE-AES"), "got: {error}");
+    }
+
+    #[test]
+    fn a_checkpoint_only_resumes_the_playlist_it_belongs_to() {
+        let dir = std::env::temp_dir().join(format!("getwort-hls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("movie.mp4.getwort.part");
+
+        let state = checkpoint_path(part.to_str().unwrap());
+        let checkpoint = HlsCheckpoint {
+            playlist: "https://cdn.example/hls/index.m3u8".to_string(),
+            sequence: 40,
+            next: 7,
+            written: 4096,
+        };
+        save_checkpoint(&state, &checkpoint);
+        let loaded = read_checkpoint(&state).unwrap();
+        assert_eq!(loaded.playlist, checkpoint.playlist);
+        assert_eq!(loaded.next, 7);
+        assert_eq!(loaded.written, 4096);
+
+        std::fs::remove_file(&state).unwrap();
+        assert!(read_checkpoint(&state).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

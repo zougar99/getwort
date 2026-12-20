@@ -26,13 +26,18 @@
       .card { border: 1px solid var(--stroke); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
       .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
       .card p { margin: 0; font-size: 12px; color: var(--muted); }
+      .pair-line { display: flex; align-items: center; gap: 8px; margin-bottom: 10px !important; color: var(--text); }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: #b45309; display: inline-block; }
+      .dot.on { background: #16a34a; }
+      .pair-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+      .pair-row input { flex: 1; text-transform: uppercase; letter-spacing: .12em; font-family: ui-monospace, monospace; }
       kbd { padding: 2px 6px; border-radius: 5px; border: 1px solid var(--stroke); background: #1b1b26; font: 11px/1.4 ui-monospace, monospace; }
     </style>
   </head>
   <body>
     <main>
       <h1>GetWort bridge</h1>
-      <p class="sub">The extension talks to the engine on loopback. The desktop app listens on 5178 and only walks upwards when that port is taken, so <b>Find my engine</b> below normally just works — the port is remembered once it answers.</p>
+      <p class="sub">The extension finds the engine on loopback (5178 and up) and only adopts a port whose <code>/api/health</code> introduces itself as GetWort. When the app is protected by an API token, paste the <b>pairing code</b> from <i>Settings → Browser integration</i> below instead of copying the token by hand.</p>
 
       <div class="card">
         <h2>Capture</h2>
@@ -56,6 +61,20 @@
           <span>Sites to leave alone (one per line or comma separated)</span>
           <input id="excludedSites" type="text" placeholder="bank.com, webmail.example" />
         </label>
+      </div>
+
+      <div class="card">
+        <h2>Pairing</h2>
+        <p class="pair-line">
+          <span class="dot" id="pair-dot"></span>
+          <span id="pair-status">not paired</span>
+        </p>
+        <div class="pair-row">
+          <input id="pairCode" type="text" placeholder="A1B2-C3D4" autocomplete="off" spellcheck="false" maxlength="12" />
+          <button id="pair" type="button">Pair</button>
+          <button id="unpair" type="button" class="ghost">Forget</button>
+        </div>
+        <p class="sub">Pairing trades the code for the engine's API token; the token stays in this browser's storage and is sent with every request.</p>
       </div>
 
       <label>

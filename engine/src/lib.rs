@@ -7,8 +7,10 @@
 //!
 //! Run it standalone with `cargo run -p getwort-engine` (default port 5178).
 
+pub mod aes;
 pub mod api;
 pub mod config;
+pub mod dash;
 pub mod history;
 pub mod hosts;
 pub mod job;
@@ -59,7 +61,12 @@ pub struct RunningServer {
 pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
     let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
     let snapshot = store::load(&data_dir);
-    let settings = snapshot.settings;
+    let mut settings = snapshot.settings;
+    // A short code the browser extension can trade for the API token, so the
+    // extension never has to guess whether it found *our* engine.
+    if settings.pairing_code.trim().is_empty() {
+        settings.pairing_code = crate::manager::new_pairing_code();
+    }
     let mut downloads = snapshot.downloads;
     let all_time = snapshot.all_time_downloaded;
 

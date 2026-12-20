@@ -79,15 +79,26 @@ const PORT_WINDOW = 20;
 let cachedPort = 0;
 let warnedOffline = false;
 
+/**
+ * A port answering 200 is not enough: another local tool could be listening
+ * there. Only an engine that introduces itself as GetWort is adopted.
+ */
 async function probe(port) {
   try {
     const response = await fetch(`${apiBase(port)}/api/health`, {
       cache: 'no-store',
       signal: AbortSignal.timeout(900),
     });
-    return response.ok;
+    if (!response.ok) return null;
+    const data = await response.json().catch(() => null);
+    if (!data) return null;
+    const ours =
+      data.app === 'getwort' ||
+      // Older engines: no `app`, but they do send this name.
+      (typeof data.name === 'string' && data.name.toLowerCase() === 'getwort');
+    return ours ? data : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -104,16 +115,60 @@ async function discoverPort({ force = false } = {}) {
   for (let offset = 0; offset < PORT_WINDOW; offset += 1) candidates.add(DEFAULT_PORT + offset);
 
   const ports = [...candidates];
-  const results = await Promise.all(ports.map(async (port) => ((await probe(port)) ? port : 0)));
-  const found = results.find((port) => port > 0) || 0;
+  const results = await Promise.all(ports.map(async (port) => ({ port, health: await probe(port) })));
+  const hit = results.find((result) => result.health);
+  const found = hit ? hit.port : 0;
 
   if (found) {
     cachedPort = found;
-    if (found !== saved) await chrome.storage.local.set({ port: found });
+    const patch = { port: found };
+    if (hit && hit.health.version) patch.engineVersion = hit.health.version;
+    // Remember whether the engine wants a token, so the options page can say so
+    // before any call fails.
+    if (hit) patch.tokenRequired = Boolean(hit.health.tokenRequired);
+    if (found !== saved || (hit && hit.health.version)) await chrome.storage.local.set(patch);
   } else {
     cachedPort = 0;
   }
   return found;
+}
+
+/** The bearer token obtained by pairing, if the user paired this browser. */
+async function pairedToken() {
+  const { pairingToken } = await chrome.storage.local.get({ pairingToken: '' });
+  return typeof pairingToken === 'string' ? pairingToken.trim() : '';
+}
+
+/** Headers for every engine call: the token rides along when there is one. */
+async function engineHeaders(extra = {}) {
+  const token = await pairedToken();
+  return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
+}
+
+/**
+ * Trade the pairing code for an API token. The code is shown in the app under
+ * Settings → Browser integration.
+ */
+async function pair(code) {
+  const port = await discoverPort({ force: true });
+  if (!port) throw new Error('GetWort engine not found — start the app first');
+  const response = await fetch(`${apiBase(port)}/api/pair`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: String(code || '').trim() }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'That pairing code was refused');
+  const token = String(data.token || '').trim();
+  if (!token) throw new Error('The engine did not return a token');
+  await chrome.storage.local.set({ pairingToken: token, tokenRequired: true });
+  await chrome.storage.local.set({ port });
+  return token;
+}
+
+async function unpair() {
+  await chrome.storage.local.set({ pairingToken: '' });
 }
 
 async function engineOnline() {
@@ -127,8 +182,23 @@ async function engineOnline() {
  */
 async function engineFetch(config, path, init) {
   let port = (await discoverPort()) || Number(config.port) || DEFAULT_PORT;
+  const request = async (target) => {
+    const headers = await engineHeaders((init && init.headers) || {});
+    const response = await fetch(`${apiBase(target)}${path}`, {
+      cache: 'no-store',
+      ...init,
+      headers,
+    });
+    if (response.status === 401) {
+      // The engine wants a token (or a different one): the options page is where
+      // the pairing code goes, so flag it instead of failing silently.
+      await chrome.storage.local.set({ unauthorized: true });
+      throw new Error('This engine needs pairing — open the GetWort options page');
+    }
+    return response;
+  };
   try {
-    return await fetch(`${apiBase(port)}${path}`, { cache: 'no-store', ...init });
+    return await request(port);
   } catch (first) {
     const retry = await discoverPort({ force: true });
     if (!retry) {
@@ -141,7 +211,7 @@ async function engineFetch(config, path, init) {
       }
       throw new Error('GetWort engine not found on 127.0.0.1 — is the app running?');
     }
-    return fetch(`${apiBase(retry)}${path}`, { cache: 'no-store', ...init });
+    return await request(retry);
   }
 }
 
@@ -554,7 +624,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             summary = null;
           }
         }
-        sendResponse({ ok: port > 0, port, summary });
+        const { unauthorized } = await chrome.storage.local.get({ unauthorized: false });
+        sendResponse({ ok: port > 0, port, summary, unauthorized: Boolean(unauthorized) });
+        return;
+      }
+      if (message.type === 'pair') {
+        try {
+          const token = await pair(message.code);
+          await chrome.storage.local.set({ unauthorized: false });
+          sendResponse({ ok: true, token });
+        } catch (error) {
+          sendResponse({ ok: false, error: String(error.message || error) });
+        }
+        return;
+      }
+      if (message.type === 'unpair') {
+        await unpair();
+        await chrome.storage.local.set({ unauthorized: false });
+        sendResponse({ ok: true });
+        return;
+      }
+      if (message.type === 'pairing-state') {
+        const token = await pairedToken();
+        const { engineVersion } = await chrome.storage.local.get({ engineVersion: '' });
+        sendResponse({ ok: true, paired: Boolean(token), engineVersion });
         return;
       }
       if (message.type === 'discover') {

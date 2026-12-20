@@ -23,6 +23,7 @@ pub static WEB: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/pair", post(pair))
         .route("/api/state", get(state))
         .route("/api/system", get(system))
         .route("/api/downloads", get(list_downloads).post(create_download))
@@ -142,13 +143,62 @@ impl IntoResponse for ApiError {
 
 // ------------------------------------------------------------------- handlers
 
-async fn health() -> Json<Value> {
+async fn health(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let settings = shared.settings();
     Json(json!({
         "ok": true,
+        "app": "getwort",
         "name": "GetWort",
         "version": env!("CARGO_PKG_VERSION"),
         "engine": "rust",
+        "desktop": shared.desktop,
+        // Lets the extension tell a paired engine from a locked one.
+        "tokenRequired": !settings.api_token.trim().is_empty(),
+        // Whether POST /api/pair is worth trying. The code itself never leaves the
+        // app: an unauthenticated caller could otherwise pair from the LAN.
+        "pairing": !settings.pairing_code.trim().is_empty(),
     }))
+}
+
+/// Trade the pairing code for the API token.
+///
+/// The extension finds the engine by scanning ports; this is what proves it is
+/// *our* engine and not something else listening on a loopback port. When no
+/// token exists yet, pairing creates one — from then on the engine expects it.
+async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    let offered = body
+        .get("code")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let offered = crate::manager::normalise_pairing_code(offered);
+    if offered.is_empty() {
+        return Err(ApiError::bad_request("Send the pairing code"));
+    }
+
+    let expected = shared.settings().pairing_code;
+    if offered != crate::manager::normalise_pairing_code(&expected) {
+        shared.log("warn", "pairing rejected: wrong code".to_string());
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "That pairing code does not match this engine",
+        ));
+    }
+
+    let token = {
+        let current = shared.settings().api_token;
+        if current.trim().is_empty() {
+            let fresh = crate::manager::new_api_token();
+            shared.update_settings(&json!({ "apiToken": fresh })).api_token
+        } else {
+            current
+        }
+    };
+    shared.log("info", "browser extension paired".to_string());
+    Ok(Json(json!({
+        "ok": true,
+        "token": token,
+        "version": env!("CARGO_PKG_VERSION"),
+    })))
 }
 
 async fn state(State(shared): State<Arc<Shared>>) -> Json<Value> {
@@ -383,7 +433,9 @@ async fn require_token(
         return next.run(request).await;
     }
     let path = request.uri().path().to_string();
-    if !path.starts_with("/api/") || path == "/api/health" {
+    // Health is how a client discovers the engine, and pairing is how it gets a
+    // token in the first place: both have to stay reachable without one.
+    if !path.starts_with("/api/") || path == "/api/health" || path == "/api/pair" {
         return next.run(request).await;
     }
 

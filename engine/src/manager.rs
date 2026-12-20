@@ -935,6 +935,12 @@ impl Shared {
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
             settings.api_token = value.trim().to_string();
         }
+        if let Some(value) = patch.get("pairingCode").and_then(|value| value.as_str()) {
+            let code = normalise_pairing_code(value);
+            if code.len() == 8 {
+                settings.pairing_code = code;
+            }
+        }
         if let Some(value) = patch.get("uploadUrl").and_then(|value| value.as_str()) {
             settings.upload_url = value.trim().to_string();
         }
@@ -1647,8 +1653,32 @@ fn launch(candidates: Vec<(String, Vec<String>)>) {
     });
 }
 
-/// Run the user's post-download command with the file in the environment
-/// (the per-download completion hook).
+/// Eight characters from an unambiguous alphabet (`A1B2C3D4`); the extension
+/// compares the normalised form, so `a1b2-c3d4` works too.
+pub fn new_pairing_code() -> String {
+    // No 0/O/1/I: the code is meant to be read out loud or typed on a phone.
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    bytes
+        .iter()
+        .take(8)
+        .map(|byte| ALPHABET[(*byte as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// Strip the dashes and spaces a human types along with the code.
+pub fn normalise_pairing_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// A 32-character bearer token for the extension (only generated while pairing).
+pub fn new_api_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 /// Host part of a URL, or an empty string when the URL is unusable.
 fn host_of(url: &str) -> String {
     reqwest::Url::parse(url)
