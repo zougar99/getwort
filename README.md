@@ -248,10 +248,11 @@ If the icon is not visible on Windows 11, it is in the tray overflow: Windows hi
 
 ### Browser extension
 
-`extension/` is a Manifest V3 add-on with no build step:
+`extension/` is a Manifest V3 add-on with no build step for development:
 
 1. **Chrome / Edge** — `chrome://extensions` → *Developer mode* → *Load unpacked* → pick `extension/`.
 2. **Firefox** — `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `extension/manifest.json`.
+3. **Store packages** — `./extension/build.sh` writes `extension/dist/GetWort-1.3.0-chrome.zip` and `…-firefox.zip` (the Firefox one swaps `background.service_worker` for the event-page `background.scripts`, which is what AMO accepts). The `extension` workflow signs and uploads to addons.mozilla.org with the `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets; see [`extension/README.md`](extension/README.md).
 3. Open the extension options and set the engine port (default `5178`; the desktop app picks a random port, so run `GETWORT_PORT=5178 cargo run -p getwort-engine` if you want the browser bridge next to the window).
 
 What it does:

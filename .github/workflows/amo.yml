@@ -1,0 +1,68 @@
+name: extension
+
+# Build the two store packages and, when the AMO credentials are configured,
+# sign/upload the Firefox one to addons.mozilla.org.
+#
+# One-time setup: https://addons.mozilla.org/developers/addon/api/key/ →
+# "Generate new credentials" gives an issuer (JWT issuer) and a secret. Add them
+# to the repository as AMO_JWT_ISSUER and AMO_JWT_SECRET (Settings → Secrets and
+# variables → Actions). Then run this workflow from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'listed = public update on AMO, unlisted = self-hosted .xpi'
+        type: choice
+        options: [listed, unlisted]
+        default: listed
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package + sign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build the Chrome and Firefox archives
+        run: ./extension/build.sh
+
+      - name: Lint the Firefox build
+        run: npx --yes web-ext@8 lint --source-dir extension/dist/firefox
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: getwort-extension
+          path: extension/dist/*.zip
+          if-no-files-found: error
+
+      - name: Sign and upload to addons.mozilla.org
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "${WEB_EXT_API_KEY}" ] || [ -z "${WEB_EXT_API_SECRET}" ]; then
+            echo "::notice::AMO_JWT_ISSUER / AMO_JWT_SECRET are not set — the zip is uploaded as a workflow artifact only."
+            exit 0
+          fi
+          channel="${{ inputs.channel }}"
+          if [ -z "$channel" ]; then channel="listed"; fi
+          npx --yes web-ext@8 sign \
+            --source-dir extension/dist/firefox \
+            --artifacts-dir extension/dist/signed \
+            --channel "$channel"
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: getwort-extension-signed
+          path: extension/dist/signed/**
+          if-no-files-found: ignore

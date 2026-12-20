@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Package the extension for the two stores.
+#
+# Chrome/Edge take `background.service_worker` (MV3); Firefox does not implement
+# MV3 service workers — it runs an event page from `background.scripts` — and AMO
+# validation rejects the service_worker key outright. So every store gets its own
+# manifest, generated here from the single source of truth in this folder.
+#
+# Usage: ./build.sh       → extension/dist/GetWort-<version>-{chrome,firefox}.zip
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here"
+
+command -v node >/dev/null || { echo "node is required to read and rewrite the manifest" >&2; exit 1; }
+command -v zip  >/dev/null || { echo "zip is required to build the archives" >&2; exit 1; }
+
+version="$(node -p "require('./manifest.json').version")"
+dist="$here/dist"
+
+rm -rf "$dist"
+mkdir -p "$dist/chrome" "$dist/firefox"
+
+# Everything in the folder is part of the add-on except the build output itself.
+find . -mindepth 1 -maxdepth 1 \
+  ! -name dist ! -name build.sh ! -name README.md ! -name node_modules ! -name .DS_Store \
+  -exec cp -r {} "$dist/chrome/" \; \
+  -exec cp -r {} "$dist/firefox/" \;
+
+# ---------------------------------------------------------------- Chrome/Edge
+# Unchanged: MV3 service worker, as shipped.
+
+# ---------------------------------------------------------------------- Firefox
+node - "$dist/firefox/manifest.json" <<'NODE'
+const path = process.argv[2];
+const fs = require('fs');
+const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));
+manifest.background = { scripts: ['background.js'] };
+fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+NODE
+
+# ------------------------------------------------------------------------- zip
+(cd "$dist/chrome"  && zip -qr "../GetWort-$version-chrome.zip"  .)
+(cd "$dist/firefox" && zip -qr "../GetWort-$version-firefox.zip" .)
+# dist/chrome and dist/firefox are left in place: CI signs the firefox folder
+# with web-ext, and both are git-ignored (only the zips are committed).
+
+echo "built:"
+ls -l "$dist"

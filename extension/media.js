@@ -41,16 +41,28 @@
   button.className = 'pill';
   button.type = 'button';
   button.title = media.url;
-  button.innerHTML = `<span class="dot">↓</span><span>GetWort · ${media.label}</span>`;
+
+  const mark = document.createElement('span');
+  mark.className = 'dot';
+  const text = document.createElement('span');
+  // textContent, never innerHTML: the label comes from the page and the error
+  // from the engine, and neither may be able to inject markup here.
+  const setPill = (symbol, label) => {
+    mark.textContent = symbol;
+    text.textContent = label;
+    button.replaceChildren(mark, text);
+  };
+
+  setPill('↓', `GetWort \u00b7 ${media.label}`);
   button.addEventListener('click', () => {
-    button.innerHTML = '<span class="dot">…</span><span>sending…</span>';
+    setPill('\u2026', 'sending\u2026');
     chrome.runtime.sendMessage({ type: 'add', url: media.url }, (response) => {
       if (response && response.ok) {
         button.classList.add('done');
-        button.innerHTML = '<span class="dot">✓</span><span>sent to GetWort</span>';
+        setPill('\u2713', 'sent to GetWort');
         window.setTimeout(() => host_el.remove(), 4000);
       } else {
-        button.innerHTML = `<span class="dot">!</span><span>${(response && response.error) || 'engine offline'}</span>`;
+        setPill('!', (response && response.error) || 'engine offline');
       }
     });
   });

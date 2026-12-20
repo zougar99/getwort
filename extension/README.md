@@ -1,6 +1,42 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
+Current version: **1.3.0**.
+
+## Build the store packages
+
+```bash
+./extension/build.sh
+```
+
+`extension/dist/` then holds two archives, because the stores disagree about
+background pages:
+
+| File | For | Background |
+|---|---|---|
+| `GetWort-1.3.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.3.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+
+`web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
+
+## Publish to addons.mozilla.org
+
+**From GitHub (no local tooling):**
+
+1. Get credentials at <https://addons.mozilla.org/developers/addon/api/key/>
+   ("Generate new credentials" → JWT issuer + secret).
+2. Add them to the repository as `AMO_JWT_ISSUER` and `AMO_JWT_SECRET`
+   (Settings → Secrets and variables → Actions).
+3. Actions → **extension** → *Run workflow* → channel `listed` (public update) or
+   `unlisted` (self-hosted `.xpi`). The job builds both archives, lints the
+   Firefox one and calls `web-ext sign`, which uploads it to your AMO listing.
+
+**By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
+open the add-on → **Upload New Version** → pick
+`extension/dist/GetWort-1.3.0-firefox.zip`. AMO runs its own validation; the zip
+has to keep the same `browser_specific_settings.gecko.id`
+(`getwort@local`) as the published version, otherwise AMO treats it as a new
+add-on.
 
 ## Install
 

@@ -12,3 +12,6 @@ data/
 src-tauri/gen/
 comment.md
 build.log
+extension/dist/chrome/
+extension/dist/firefox/
+extension/dist/signed/
