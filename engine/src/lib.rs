@@ -93,6 +93,8 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         disk_ok: AtomicU64::new(1),
         disk_checked_at: AtomicU64::new(0),
         disk_warned_at: AtomicU64::new(0),
+        peaks: Mutex::new(HashMap::new()),
+        watchers_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
         dirty: AtomicBool::new(false),
@@ -106,7 +108,13 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     });
 
     let app = api::router(shared.clone());
-    let address = format!("{}:{}", options.host, options.port);
+    // LAN mode: the engine listens on every interface, not just loopback.
+    let host = if shared.settings().allow_lan && options.host == "127.0.0.1" {
+        "0.0.0.0".to_string()
+    } else {
+        options.host.clone()
+    };
+    let address = format!("{}:{}", host, options.port);
     let listener = tokio::net::TcpListener::bind(address.as_str()).await?;
     let addr = listener.local_addr()?;
 

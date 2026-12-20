@@ -36,6 +36,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/tools/check", post(tool_check))
         .route("/api/tools/cleanup", post(tool_cleanup))
         .route("/api/turbo", post(set_turbo))
+        .route("/api/watchers/check", post(check_watchers))
         .route("/api/downloads/:id", get(get_download).delete(delete_download))
         .route("/api/downloads/:id/action", post(download_action))
         .route("/api/settings", get(get_settings).patch(patch_settings))
@@ -43,9 +44,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/open", post(open_path))
         .route("/api/events", get(events))
         .fallback(get(static_file))
-        .with_state(shared)
+        .with_state(shared.clone())
+        // Optional bearer token (Settings → Security). Off by default; when it
+        // is on, `/api/health` and the static UI stay reachable.
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            require_token,
+        ))
         // Browser-extension origins only: a normal web page still cannot poke
-        // the API (the engine has no authentication).
+        // the API.
         .layer(axum::middleware::from_fn(allow_extensions))
 }
 
@@ -249,6 +256,56 @@ fn version_is_newer(candidate: &str, current: &str) -> bool {
         }
     }
     false
+}
+
+async fn check_watchers(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    shared.check_watchers_now();
+    Json(json!({ "ok": true }))
+}
+
+/// Optional API token. The UI sends it as `Authorization: Bearer …` (or
+/// `?token=` for EventSource, which cannot set headers).
+async fn require_token(
+    State(shared): State<Arc<Shared>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let token = shared.settings().api_token;
+    if token.trim().is_empty() {
+        return next.run(request).await;
+    }
+    let path = request.uri().path().to_string();
+    if !path.starts_with("/api/") || path == "/api/health" {
+        return next.run(request).await;
+    }
+
+    let header_ok = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .map(|rest| rest.trim() == token.trim())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let query_ok = request.uri().query().map(|query| {
+        query.split('&').any(|pair| {
+            matches!(
+                pair.split_once('='),
+                Some(("token", value)) if value == token.trim()
+            )
+        })
+    }).unwrap_or(false);
+
+    if header_ok || query_ok {
+        return next.run(request).await;
+    }
+
+    let mut response = Json(json!({ "error": "Missing or wrong API token" })).into_response();
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response
 }
 
 async fn set_turbo(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Json<Value> {

@@ -84,6 +84,30 @@ pub fn default_language() -> String {
     "en".to_string()
 }
 
+/// A watched page or feed: new matching links are added automatically.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Watcher {
+    #[serde(default)]
+    pub name: String,
+    /// RSS/Atom feed or a plain HTML page.
+    #[serde(default)]
+    pub url: String,
+    /// Substring or `*`-glob the link must match (empty = everything).
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub enabled: bool,
+    /// Links already queued or skipped; capped so state.json stays small.
+    #[serde(default)]
+    pub seen: Vec<String>,
+    /// Unix ms of the last successful check.
+    #[serde(default)]
+    pub last_check: u64,
+}
+
 /// One "packagizer" rule: when the URL or the file name matches, override the
 /// folder, priority, limit or connection count for that download.
 ///
@@ -236,6 +260,25 @@ pub struct Settings {
     /// UI language: `en`, `ar` (right-to-left) or `fr`.
     #[serde(default = "default_language")]
     pub language: String,
+    /// Trim connections when the throughput collapses (per download).
+    #[serde(default = "default_true")]
+    pub adaptive_connections: bool,
+    /// Watched feeds/pages, polled by the engine.
+    #[serde(default)]
+    pub watchers: Vec<Watcher>,
+    /// When set, every /api call needs `Authorization: Bearer <token>`.
+    #[serde(default)]
+    pub api_token: String,
+    /// Bind on every interface instead of loopback (pair it with a token).
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// WebDAV collection to upload finished files to (empty = off).
+    #[serde(default)]
+    pub upload_url: String,
+    #[serde(default)]
+    pub upload_user: String,
+    #[serde(default)]
+    pub upload_password: String,
 }
 
 impl Default for Settings {
@@ -269,6 +312,13 @@ impl Default for Settings {
             rules: Vec::new(),
             min_free_disk: 0,
             language: default_language(),
+            adaptive_connections: true,
+            watchers: Vec::new(),
+            api_token: String::new(),
+            allow_lan: false,
+            upload_url: String::new(),
+            upload_user: String::new(),
+            upload_password: String::new(),
         }
     }
 }

@@ -190,6 +190,12 @@ async fn run_inner(
 ) -> anyhow::Result<()> {
     let download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
 
+    // HLS playlists are a list of small files, not a byte range: take the
+    // dedicated path (variant picking, segment loop, then the usual finish).
+    if looks_like_hls(&download) {
+        return run_hls(shared, id, stop).await;
+    }
+
     // 1. Probe once: size, range support and the real filename. Mirrors are
     //    tried in order, so a dead first source still downloads.
     if download.final_url.is_none() {
@@ -569,6 +575,17 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
     file.sync_all()?;
     drop(file);
 
+    finish_download(shared, id)?;
+    Ok(())
+}
+
+
+/// Shared tail of every successful download: checksum, rename, status,
+/// hooks, notification and the optional power-off.
+fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
+    let record = shared
+        .get(id)
+        .ok_or_else(|| anyhow!("Download not found"))?;
     if let Some(expected) = record.checksum.clone() {
         let path = record.part_path.clone();
         let algorithm = record
@@ -641,7 +658,188 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
         }
     }
 
+    shared.upload_after_finish(&record);
     Ok(())
+}
+
+
+/// True for an m3u8 playlist URL — the only thing we need to branch on.
+fn looks_like_hls(download: &Download) -> bool {
+    let path = download
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+fn join(base: &reqwest::Url, uri: &str) -> anyhow::Result<String> {
+    Ok(base.join(uri)?.to_string())
+}
+
+/// Walk a master playlist to its highest-bandwidth variant.
+fn best_variant(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut best: Option<(u64, String)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let Some(rest) = line.trim().strip_prefix("#EXT-X-STREAM-INF:") else {
+            continue;
+        };
+        let bandwidth = rest
+            .split(',')
+            .find_map(|attribute| attribute.trim().strip_prefix("BANDWIDTH="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let Some(uri) = lines.get(index + 1).map(|value| value.trim()) else {
+            continue;
+        };
+        if uri.is_empty() || uri.starts_with('#') {
+            continue;
+        }
+        if best.as_ref().map(|(current, _)| bandwidth > *current).unwrap_or(true) {
+            best = Some((bandwidth, uri.to_string()));
+        }
+    }
+    best.map(|(_, uri)| uri)
+}
+
+async fn run_hls(
+    shared: &Arc<Shared>,
+    id: &str,
+    stop: &mut watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    shared.update(id, |record| {
+        record.status = Status::Probing;
+        record.error = None;
+    });
+    shared.emit_download(id, "status");
+
+    let download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
+    let client = shared.client();
+    let base = reqwest::Url::parse(&download.url)?;
+    let mut playlist = base.clone();
+    let mut text = client
+        .get(playlist.clone())
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    if text.contains("#EXT-X-STREAM-INF") {
+        let variant = best_variant(&text).ok_or_else(|| anyhow!("Master playlist has no variants"))?;
+        playlist = base.join(&variant.clone())?;
+        text = client
+            .get(playlist.clone())
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        shared.update(id, |record| record.final_url = Some(playlist.to_string()));
+    }
+
+    if text.contains("#EXT-X-KEY") && text.contains("AES-128") {
+        anyhow::bail!("Encrypted HLS streams (AES-128) are not supported yet");
+    }
+
+    let mut init: Option<String> = None;
+    let mut segments: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri) = rest
+                .split(',')
+                .find_map(|attribute| attribute.trim().strip_prefix("URI=\""))
+            {
+                if let Some(end) = uri.find('"') {
+                    init = Some(join(&playlist, &uri[..end])?);
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        segments.push(join(&playlist, line)?);
+    }
+    if segments.is_empty() {
+        anyhow::bail!("That playlist has no segments");
+    }
+
+    std::fs::create_dir_all(&download.dir)?;
+    let mut file = File::create(&download.part_path)?;
+    let total_segments = segments.len() as u64;
+    let mut written: u64 = 0;
+    let mut fetched: u64 = 0;
+
+    shared.update(id, |record| {
+        record.status = Status::Downloading;
+        record.segments.clear();
+        record.size = 0;
+        record.downloaded = 0;
+        record.active_connections = 1;
+    });
+    shared.emit_download(id, "status");
+    shared.log(
+        "info",
+        format!("HLS: {} segment(s) from {}", total_segments, playlist),
+    );
+
+    if let Some(init_uri) = init.as_ref() {
+        let bytes = client.get(init_uri.clone()).send().await?.error_for_status()?.bytes().await?;
+        file.write_all(&bytes)?;
+        written += bytes.len() as u64;
+    }
+
+    for (index, uri) in segments.iter().enumerate() {
+        if *stop.borrow() {
+            break;
+        }
+        let bytes = client
+            .get(uri.clone())
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        file.write_all(&bytes)?;
+        written += bytes.len() as u64;
+        fetched += 1;
+        // We do not know the total size up front, so estimate from the average
+        // segment and keep the bar honest as the stream grows.
+        let estimate = written / (index as u64 + 1) * total_segments;
+        shared.update(id, |record| {
+            record.downloaded = written;
+            record.size = estimate.max(written);
+        });
+        if index % 3 == 0 {
+            shared.emit_download(id, "progress");
+        }
+    }
+
+    file.sync_all()?;
+    drop(file);
+
+    if *stop.borrow() {
+        return Ok(());
+    }
+    if fetched < total_segments {
+        anyhow::bail!("{} of {} segments were not downloaded", total_segments - fetched, total_segments);
+    }
+
+    shared.update(id, |record| {
+        record.size = written;
+        record.downloaded = written;
+        record.active_connections = 0;
+    });
+    finish_download(shared, id)
 }
 
 pub fn hash_file(path: &str, algorithm: &str) -> anyhow::Result<String> {

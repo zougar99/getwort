@@ -60,6 +60,10 @@ pub struct Shared {
     pub disk_ok: AtomicU64,
     pub disk_checked_at: AtomicU64,
     pub disk_warned_at: AtomicU64,
+    /// Best speed ever seen per download, for the adaptive connection trimmer.
+    pub peaks: Mutex<HashMap<String, f64>>,
+    /// Last time the watchers were polled (unix ms).
+    pub watchers_checked_at: AtomicU64,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -802,6 +806,29 @@ impl Shared {
         if let Some(value) = patch.get("turboMinutes").and_then(|value| value.as_u64()) {
             self.set_turbo(value);
         }
+        if let Some(value) = patch.get("adaptiveConnections").and_then(|value| value.as_bool()) {
+            settings.adaptive_connections = value;
+        }
+        if let Some(value) = patch.get("allowLan").and_then(|value| value.as_bool()) {
+            settings.allow_lan = value;
+        }
+        if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
+            settings.api_token = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("uploadUrl").and_then(|value| value.as_str()) {
+            settings.upload_url = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("uploadUser").and_then(|value| value.as_str()) {
+            settings.upload_user = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("uploadPassword").and_then(|value| value.as_str()) {
+            settings.upload_password = value.to_string();
+        }
+        if let Some(value) = patch.get("watchers") {
+            if let Ok(watchers) = serde_json::from_value::<Vec<crate::types::Watcher>>(value.clone()) {
+                settings.watchers = watchers.into_iter().take(30).collect();
+            }
+        }
         if let Some(value) = patch.get("language").and_then(|value| value.as_str()) {
             if matches!(value, "en" | "ar" | "fr") {
                 settings.language = value.to_string();
@@ -888,6 +915,197 @@ impl Shared {
         self.get(id).ok_or_else(|| "Download not found".to_string())
     }
 
+
+    // ------------------------------------------------------------- watchers
+
+    /// Poll watched feeds/pages at most once a minute; each watcher has its own
+    /// 10-minute interval. Called from `tick`, so the UI never has to.
+    pub fn check_watchers(self: &Arc<Self>) {
+        let settings = self.settings();
+        if settings.watchers.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.watchers_checked_at.load(Ordering::Relaxed)) < 60_000 {
+            return;
+        }
+        self.watchers_checked_at.store(now, Ordering::Relaxed);
+
+        let due: Vec<usize> = settings
+            .watchers
+            .iter()
+            .enumerate()
+            .filter(|(_, watcher)| {
+                watcher.enabled
+                    && !watcher.url.trim().is_empty()
+                    && now.saturating_sub(watcher.last_check) > 10 * 60_000
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        for index in due {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared.poll_watcher(index).await;
+            });
+        }
+    }
+
+    /// Force every watcher to run now (Settings → “Check now”).
+    pub fn check_watchers_now(self: &Arc<Self>) {
+        let count = self.settings().watchers.len();
+        for index in 0..count {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared.poll_watcher(index).await;
+            });
+        }
+    }
+
+    async fn poll_watcher(self: Arc<Self>, index: usize) {
+        let settings = self.settings();
+        let Some(watcher) = settings.watchers.get(index).cloned() else {
+            return;
+        };
+        let label = if watcher.name.trim().is_empty() {
+            watcher.url.clone()
+        } else {
+            watcher.name.clone()
+        };
+
+        let client = self.client();
+        let text = match client.get(&watcher.url).send().await {
+            Ok(response) => match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    self.log("warn", format!("Watcher {label}: {error}"));
+                    return;
+                }
+            },
+            Err(error) => {
+                self.log("warn", format!("Watcher {label}: cannot fetch ({error})"));
+                return;
+            }
+        };
+
+        let needle = watcher.pattern.trim().trim_matches('*').to_lowercase();
+        let mut seen = watcher.seen.clone();
+        let mut added = 0usize;
+
+        for url in extract_links(&text) {
+            if !needle.is_empty() && !url.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if seen.iter().any(|known| known == &url) {
+                continue;
+            }
+            let input = AddInput {
+                url: url.clone(),
+                mirrors: Vec::new(),
+                priority: None,
+                limit: None,
+                max_retries: None,
+                dir: if watcher.dir.trim().is_empty() {
+                    None
+                } else {
+                    Some(watcher.dir.clone())
+                },
+                file_name: None,
+                connections: None,
+                checksum: None,
+                checksum_type: None,
+                headers: None,
+                start: true,
+            };
+            match self.add(input) {
+                Ok(download) => {
+                    added += 1;
+                    seen.push(url);
+                    self.log("success", format!("Watcher {label} → {}", download.file_name));
+                }
+                Err(_) => {
+                    // Duplicate or invalid: remember it so we stop trying.
+                    seen.push(url);
+                }
+            }
+            if added >= 20 {
+                break;
+            }
+        }
+
+        let mut current = self.settings();
+        if let Some(entry) = current.watchers.get_mut(index) {
+            entry.last_check = now_ms();
+            if seen.len() > 200 {
+                let excess = seen.len() - 200;
+                seen.drain(0..excess);
+            }
+            entry.seen = seen;
+        }
+        *self.settings.lock().unwrap() = current.clone();
+        self.save();
+        self.emit(json!({ "type": "settings", "settings": current }));
+        if added == 0 {
+            self.log("info", format!("Watcher {label}: nothing new"));
+        }
+    }
+
+    // --------------------------------------------------------------- upload
+
+    /// Optional WebDAV upload once a file is complete (Nextcloud, ownCloud, a
+    /// NAS…). Failures are logged, never fatal for the download.
+    pub fn upload_after_finish(self: &Arc<Self>, record: &Download) {
+        let settings = self.settings();
+        if settings.upload_url.trim().is_empty() {
+            return;
+        }
+        let shared = self.clone();
+        let record = record.clone();
+        let base = settings.upload_url.trim().trim_end_matches('/').to_string();
+        let file_name = record.file_name.clone();
+        let file_path = record.file_path.clone();
+        let user = settings.upload_user.clone();
+        let password = settings.upload_password.clone();
+
+        tokio::spawn(async move {
+            let target = format!(
+                "{}/{}",
+                base,
+                file_name.replace(' ', "%20").replace('#', "%23")
+            );
+            let bytes = match tokio::fs::read(&file_path).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    shared.log("warn", format!("Upload {file_name}: cannot read file ({error})"));
+                    return;
+                }
+            };
+            let size = bytes.len() as u64;
+            let mut request = shared.client().put(&target).body(bytes);
+            if !user.is_empty() {
+                request = request.basic_auth(&user, Some(&password));
+            }
+            match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    shared.log(
+                        "success",
+                        format!(
+                            "Uploaded {} ({}) to {}",
+                            file_name,
+                            crate::util::format_bytes(size),
+                            base
+                        ),
+                    );
+                }
+                Ok(response) => shared.log(
+                    "warn",
+                    format!("Upload {file_name}: server said {}", response.status()),
+                ),
+                Err(error) => shared.log("warn", format!("Upload {file_name}: {error}")),
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- queue
 
     /// `false` when the configured free-space floor is not met. Cheap: the
@@ -960,6 +1178,7 @@ impl Shared {
         }
         self.measure_speeds();
         self.record_history();
+        self.check_watchers();
         self.maybe_save();
     }
 
@@ -1080,6 +1299,64 @@ impl Shared {
         }
 
         self.guard_low_speed();
+        self.adapt_connections(&self.settings());
+    }
+
+    /// Trim connections when a download's throughput collapses against its own
+    /// peak — a busy origin often rewards fewer, fatter streams.
+    fn adapt_connections(&self, settings: &crate::types::Settings) {
+        if !settings.adaptive_connections {
+            return;
+        }
+        let mut trims: Vec<(String, u32, f64, f64)> = Vec::new();
+        {
+            let mut peaks = self.peaks.lock().unwrap();
+            let mut items = self.downloads.lock().unwrap();
+            for download in items.iter_mut() {
+                if !download.status.is_active() {
+                    continue;
+                }
+                let peak = peaks
+                    .entry(download.id.clone())
+                    .or_insert_with(|| download.speed);
+                if download.speed > *peak {
+                    *peak = download.speed;
+                }
+                if download.connections > 2
+                    && *peak > 1_500_000.0
+                    && download.speed > 0.0
+                    && download.speed < *peak * 0.45
+                {
+                    download.connections -= 2;
+                    trims.push((
+                        download.id.clone(),
+                        download.connections,
+                        download.speed,
+                        *peak,
+                    ));
+                }
+            }
+            let live: Vec<String> = items.iter().map(|download| download.id.clone()).collect();
+            peaks.retain(|id, _| live.contains(id));
+        }
+        for (id, connections, speed, peak) in trims {
+            let name = self
+                .get(&id)
+                .map(|download| download.file_name)
+                .unwrap_or_else(|| id.clone());
+            self.log(
+                "info",
+                format!(
+                    "Adaptive: {} dropped to {} connections ({:.1} MB/s vs {:.1} MB/s peak)",
+                    name,
+                    connections,
+                    speed / 1_048_576.0,
+                    peak / 1_048_576.0
+                ),
+            );
+            self.emit_download(&id, "status");
+            self.save();
+        }
     }
 
     /// Watchdog (IDM/aria2 style): a download that stays under the configured
@@ -1242,4 +1519,54 @@ pub fn reveal_in_folder(path: &str) {
         ]
     };
     launch(candidates);
+}
+
+
+/// Pull http(s) links out of an RSS/Atom feed or an HTML page. Deliberately
+/// tiny: `<link>`, `<enclosure url>`, `href=` and `url=` attributes.
+pub fn extract_links(text: &str) -> Vec<String> {
+    fn push(list: &mut Vec<String>, value: &str) {
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if (value.starts_with("http://") || value.starts_with("https://"))
+            && !list.iter().any(|known| known == value)
+        {
+            list.push(value.to_string());
+        }
+    }
+
+    let mut links: Vec<String> = Vec::new();
+
+    // <link href="…"> (Atom) and <link>…</link> (RSS)
+    let mut rest = text;
+    while let Some(open) = rest.find("<link") {
+        let after = &rest[open..];
+        let Some(tag_end) = after.find('>') else { break };
+        let tag = &after[..tag_end];
+        if let Some(start) = tag.find("href=\"") {
+            let value = &tag[start + 6..];
+            if let Some(end) = value.find('"') {
+                push(&mut links, &value[..end]);
+            }
+        } else {
+            let body = &after[tag_end + 1..];
+            if let Some(close) = body.find("</link>") {
+                push(&mut links, &body[..close]);
+            }
+        }
+        rest = &after[tag_end + 1..];
+    }
+
+    // <enclosure url="…"> and every href= on the page.
+    for marker in ["url=\"", "href=\""] {
+        let mut cursor = 0;
+        while let Some(found) = text[cursor..].find(marker) {
+            let start = cursor + found + marker.len();
+            let tail = &text[start..];
+            let Some(end) = tail.find('"') else { break };
+            push(&mut links, &tail[..end]);
+            cursor = start + end + 1;
+        }
+    }
+
+    links
 }
