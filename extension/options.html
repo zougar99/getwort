@@ -34,6 +34,30 @@
       <h1>GetWort bridge</h1>
       <p class="sub">The extension talks to the engine on loopback. The desktop app listens on 5178 and only walks upwards when that port is taken, so <b>Find my engine</b> below normally just works — the port is remembered once it answers.</p>
 
+      <div class="card">
+        <h2>Capture</h2>
+        <div class="check">
+          <input id="paused" type="checkbox" />
+          <span>
+            <b>Pause capture</b>
+            <small>Leave every download to the browser until you switch this off again.</small>
+          </span>
+        </div>
+        <label>
+          <span>Bypass key (hand this click back to the browser)</span>
+          <select id="bypassKey">
+            <option value="alt">Hold Alt</option>
+            <option value="shift">Hold Shift</option>
+            <option value="ctrl">Hold Ctrl</option>
+            <option value="none">No bypass</option>
+          </select>
+        </label>
+        <label>
+          <span>Sites to leave alone (one per line or comma separated)</span>
+          <input id="excludedSites" type="text" placeholder="bank.com, webmail.example" />
+        </label>
+      </div>
+
       <label>
         <span>Engine port</span>
         <input id="port" type="number" min="1" max="65535" />

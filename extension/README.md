@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.4.0**.
+Current version: **1.5.0**.
 
 ## Build the store packages
 
@@ -14,8 +14,8 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.4.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.4.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.5.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.5.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
 
@@ -39,7 +39,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.4.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.5.0-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.
@@ -97,7 +97,7 @@ already handled is never offered twice.
 | Badge | The toolbar icon shows how many downloads are running, refreshed every minute and after every action. |
 | Keyboard | `Alt+Shift+D` sends the current page, `Alt+Shift+L` grabs every link on it. Rebind under `chrome://extensions/shortcuts`. |
 | Take-over | Optional: GetWort takes the download instead of the browser — see *How a download is captured* below. Per-download rules: only while the engine answers, only above a size floor, only for the extensions you list. |
-| Options | Engine port, default folder, priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension allow-list. |
+| Options | Engine port (*Find my engine*), default folder, priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension allow-list, **pause capture**, **sites to leave alone**, and the **bypass key**. |
 
 The extension calls the same REST API the app uses (`POST /api/downloads`,
 `GET /api/health`, `GET /api/downloads`, `GET /api/stats`,

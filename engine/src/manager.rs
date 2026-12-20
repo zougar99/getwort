@@ -64,6 +64,8 @@ pub struct Shared {
     pub peaks: Mutex<HashMap<String, f64>>,
     /// Last time the watchers were polled (unix ms).
     pub watchers_checked_at: AtomicU64,
+    /// Per-host connection accounting shared by every download.
+    pub hosts: Arc<crate::hosts::HostLimits>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -814,6 +816,10 @@ impl Shared {
         }
         if let Some(value) = patch.get("closeToTray").and_then(|value| value.as_bool()) {
             settings.close_to_tray = value;
+        }
+        if let Some(value) = patch.get("maxPerHost").and_then(|value| value.as_u64()) {
+            settings.max_per_host = value.min(64) as u32;
+            self.hosts.set_cap(settings.max_per_host);
         }
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
             settings.api_token = value.trim().to_string();

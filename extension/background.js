@@ -13,6 +13,12 @@ const SETTING_DEFAULTS = {
   extensions: '',
   notify: true,
   batchLimit: LINK_LIMIT,
+  /** Master switch: stop taking downloads over without changing anything else. */
+  paused: false,
+  /** Hosts the extension leaves alone, one substring per line (`bank.com`). */
+  excludedSites: '',
+  /** Modifier that hands a click back to the browser. */
+  bypassKey: 'alt',
 };
 
 /**
@@ -340,11 +346,29 @@ function alreadyDecided(id) {
   return decided.has(id);
 }
 
+/** `host` contains one of the listed fragments (blank lines and `#` ignored). */
+function isExcluded(url, list) {
+  if (!list) return false;
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return String(list)
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry && !entry.startsWith('#'))
+    .some((entry) => host === entry || host.endsWith(`.${entry}`) || host.includes(entry));
+}
+
 /** Rules that do not need the network — everything the cached settings can answer. */
 function captureRules(url, size) {
   const config = cachedSettings;
+  if (config.paused) return false;
   if (!config.takeover) return false;
   if (!/^https?:/i.test(url)) return false;
+  if (isExcluded(url, config.excludedSites)) return false;
   const minSize = Number(config.minSizeMb) || 0;
   if (minSize > 0 && size > 0 && size < minSize * 1024 * 1024) return false;
   if (config.extensions) {

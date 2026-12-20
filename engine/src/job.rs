@@ -436,9 +436,32 @@ async fn fetch_segment(
     let url = mirror_url(&record, mirror);
 
     let limiter = shared.limiter_for(id, record.limit);
+
+    // One connection slot per host, shared by every download: a server gets at
+    // most `maxPerHost` sockets no matter how many files are running.
+    let host = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let _permit = shared.hosts.acquire(&host).await;
+
     let request = build_request(&shared.client(), &url, &record, &segment);
-    let response = request.send().await?;
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            // A host that refuses a connection while several are open is telling
+            // us something; remember it so the next worker starts lower.
+            shared.hosts.record_refusal(&host);
+            return Err(anyhow!("{}", describe_error(&error)));
+        }
+    };
     let status = response.status();
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        shared.hosts.record_refusal(&host);
+    }
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE && segment.end > 0 && segment.pos >= segment.end
     {

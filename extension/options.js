@@ -13,6 +13,9 @@ async function load() {
     batchLimit: 50,
     mediaButton: true,
     blockedSites: '',
+    paused: false,
+    excludedSites: '',
+    bypassKey: 'alt',
   });
   $('port').value = stored.port;
   $('dir').value = stored.dir;
@@ -25,6 +28,9 @@ async function load() {
   $('mediaButton').checked = stored.mediaButton;
   $('blockedSites').value = stored.blockedSites;
   $('batchLimit').value = stored.batchLimit;
+  $('paused').checked = stored.paused;
+  $('excludedSites').value = stored.excludedSites || '';
+  $('bypassKey').value = stored.bypassKey || 'alt';
 }
 
 async function check() {
@@ -78,6 +84,9 @@ $('save').addEventListener('click', async () => {
     mediaButton: $('mediaButton').checked,
     blockedSites: $('blockedSites').value.trim(),
     batchLimit: Math.max(1, Number($('batchLimit').value) || 50),
+    paused: $('paused').checked,
+    excludedSites: $('excludedSites').value.trim(),
+    bypassKey: $('bypassKey').value,
   });
   $('status').textContent = 'saved';
   void check();

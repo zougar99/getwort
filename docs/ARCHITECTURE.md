@@ -151,6 +151,30 @@ before probing:
    are appended raw, which is exactly right for MPEG-TS and for fMP4 with an init
    segment; there is no remux pass, so no ffmpeg is required.
 
+### 2.5c Per-host connection limits
+
+A 32-connection file is only useful if the server tolerates 32 sockets, and three
+such files must not add up to 96. `engine/src/hosts.rs` keeps one table for the
+whole process:
+
+```text
+acquire(host) ─▶ entry.active < limit ? active += 1 → HostPermit
+                                     └ otherwise wait on a Notify
+HostPermit::drop ─▶ active -= 1, notify_waiters()
+```
+
+`limit` is the **minimum** of the configured `maxPerHost` (default 8, `0` = no
+cap) and a **learned** limit. A request that fails at the transport level, or that
+comes back `429`/`503`, while `N > 1` sockets are open records `N - 1` for that
+host, and the learned value wins for 30 minutes (`LEARNED_TTL`) — a server that
+quietly tolerates four connections teaches it once instead of on every retry. A
+single refusal is treated as a dead host, not as crowding, so nothing is learned
+from it.
+
+The permit is held for exactly one chunk request in `fetch_segment`, so it also
+covers HLS segment fetches, and it is released by `Drop` — a cancelled job cannot
+leak a slot.
+
 ### 2.6 Automation
 
 Everything here is optional and off by default:

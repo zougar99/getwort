@@ -3309,3 +3309,21 @@ input[type='range']::-moz-range-thumb {
     grid-template-columns: 1fr;
   }
 }
+
+/* ------------------------------------------------ slider + value, side by side */
+.inline-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-control input[type='range'] {
+  width: 150px;
+}
+
+.inline-control b {
+  min-width: 34px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-dim);
+}

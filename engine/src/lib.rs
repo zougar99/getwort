@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod config;
+pub mod hosts;
 pub mod job;
 pub mod manager;
 pub mod net;
@@ -95,6 +96,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         disk_warned_at: AtomicU64::new(0),
         peaks: Mutex::new(HashMap::new()),
         watchers_checked_at: AtomicU64::new(0),
+        hosts: crate::hosts::HostLimits::new(settings.max_per_host),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
         dirty: AtomicBool::new(false),

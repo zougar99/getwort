@@ -80,6 +80,12 @@ pub fn default_true() -> bool {
     true
 }
 
+/// Eight sockets to one server is enough to saturate most links without looking
+/// like an attack; 0 in the settings turns the per-host cap off.
+pub fn default_per_host() -> u32 {
+    8
+}
+
 pub fn default_language() -> String {
     "en".to_string()
 }
@@ -263,6 +269,9 @@ pub struct Settings {
     /// Trim connections when the throughput collapses (per download).
     #[serde(default = "default_true")]
     pub adaptive_connections: bool,
+    /// Sockets allowed to one host, shared by every download (0 = unlimited).
+    #[serde(default = "default_per_host")]
+    pub max_per_host: u32,
     /// Watched feeds/pages, polled by the engine.
     #[serde(default)]
     pub watchers: Vec<Watcher>,
@@ -316,6 +325,7 @@ impl Default for Settings {
             min_free_disk: 0,
             language: default_language(),
             adaptive_connections: true,
+            max_per_host: default_per_host(),
             watchers: Vec::new(),
             api_token: String::new(),
             allow_lan: false,

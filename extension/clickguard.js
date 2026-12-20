@@ -12,9 +12,34 @@
     /\.(zip|rar|7z|tar|gz|bz2|xz|zst|iso|img|exe|msi|msix|dmg|pkg|deb|rpm|apk|jar|bin|torrent|pdf|epub|mobi|docx?|xlsx?|pptx?|odt|ods|mp3|m4a|flac|wav|ogg|opus|mp4|mkv|avi|mov|webm|m4v|m3u8|ts|csv|json|xml|srt)([?#].*)?$/i;
 
   // Held modifier = "let the browser do it", the same escape hatch a native
-  // bridge offers: Alt / Ctrl / Shift / Cmd clicks are never intercepted.
+  // bridge offers. Which modifier is configurable (Alt by default); Ctrl, Shift
+  // and Cmd are always left alone so tabs and windows keep working.
   const BYPASS_MS = 1500;
   let bypassUntil = 0;
+  let bypassKey = 'alt';
+
+  try {
+    chrome.storage.local.get({ bypassKey: 'alt', paused: false }, (stored) => {
+      bypassKey = stored.bypassKey || 'alt';
+      if (stored.paused) bypassKey = 'none';
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (changes.bypassKey) bypassKey = changes.bypassKey.newValue || 'alt';
+      if (changes.paused && changes.paused.newValue) bypassKey = 'none';
+    });
+  } catch {
+    /* storage is optional: Alt stays the bypass */
+  }
+
+  function bypassHeld(event) {
+    if (event.ctrlKey || event.shiftKey || event.metaKey) return true;
+    if (bypassKey === 'none') return true;
+    if (bypassKey === 'alt') return event.altKey;
+    if (bypassKey === 'shift') return event.shiftKey;
+    if (bypassKey === 'ctrl') return event.ctrlKey;
+    return event.altKey;
+  }
 
   function anchorFrom(event) {
     for (const node of event.composedPath()) {
@@ -42,7 +67,7 @@
     'click',
     (event) => {
       if (event.defaultPrevented || event.button !== 0) return;
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (bypassHeld(event)) return;
       if (Date.now() < bypassUntil) return;
 
       const anchor = anchorFrom(event);

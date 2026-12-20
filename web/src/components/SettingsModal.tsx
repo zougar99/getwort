@@ -1124,6 +1124,29 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       label="Adapt connections to the server"
                     />
                   </Row>
+                  <Row
+                    title="Connections per server"
+                    description="Sockets allowed to one host, shared by every download. Servers that answer 503/429 with many sockets teach GetWort a lower number for that host for half an hour. 0 = no cap."
+                  >
+                    <div className="inline-control">
+                      <input
+                        type="range"
+                        min={0}
+                        max={32}
+                        step={1}
+                        value={settings.maxPerHost ?? 8}
+                        aria-label="Connections per server"
+                        onChange={(event) => change({ maxPerHost: Number(event.target.value) })}
+                      />
+                      <b className="mono">
+                        {settings.maxPerHost === 0 ? 'off' : `${settings.maxPerHost ?? 8}×`}
+                      </b>
+                    </div>
+                  </Row>
+                  <div className="card-note">
+                    Sixteen connections to one file are pointless if the server also serves three
+                    other files — this cap is what keeps the total honest.
+                  </div>
                 </div>
 
                 <div className="settings-card">
