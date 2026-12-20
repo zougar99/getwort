@@ -1113,7 +1113,7 @@ fn load_report(path: &str) -> Result<Value, String> {
     let value: Value =
         serde_json::from_str(&text).map_err(|error| format!("{path}: not JSON ({error})"))?;
     match value.get("schema").and_then(Value::as_u64) {
-        Some(SCHEMA as u64) => Ok(value),
+        Some(schema) if schema == SCHEMA as u64 => Ok(value),
         Some(other) => Err(format!(
             "{path} was written by schema {other}, this build speaks {SCHEMA}"
         )),
