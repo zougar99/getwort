@@ -83,6 +83,10 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 🔁 **Retry ذكي** | backoff + jitter، و كيكمل من نفس الـ offset. |
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
 | 🔗 **Drag & Drop** | شد أي لينك و طيحو فوق النافذة، ولا Ctrl+V. |
+| 🎬 **HLS streams** | ملفات `.m3u8` كتقرا playlist، كتختار أحسن variant، و كتحمل الـ segments و كتلصقهم ف ملف واحد. |
+| 📡 **Watchers (RSS)** | عطي لينك ديال feed ولا صفحة + pattern (`.mp3`، `.iso`…)، و كل 10 دقايق كيزيد اللينكات الجديدة بوحدو. |
+| 🖥️ **Tray + mini widget** | من الـ tray: Pause all / Resume all / نافذة صغيرة كتعرض السرعة و التقدّم فوق كلشي. |
+| 🔒 **API token + LAN** | تقدر تحمي الـ API بـ token و تخلي التطبيق يبان ف الشبكة (مثلا من التيليفون)، و تصيفط الملفات لـ WebDAV من بعد ما تكمل. |
 
 ---
 
