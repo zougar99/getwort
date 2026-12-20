@@ -31,6 +31,12 @@ background pages:
    `unlisted` (self-hosted `.xpi`). The job builds both archives, lints the
    Firefox one and calls `web-ext sign`, which uploads it to your AMO listing.
 
+**From your machine:** `./extension/sign.sh` (with `WEB_EXT_API_KEY` and
+`WEB_EXT_API_SECRET` exported) runs the same `web-ext sign` locally; `CHANNEL=unlisted`
+produces a self-hosted `.xpi` instead of a public version. The keys are read from
+the environment only — **never** paste them into the repository, a workflow file or
+a commit.
+
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
 `extension/dist/GetWort-1.3.0-firefox.zip`. AMO runs its own validation; the zip

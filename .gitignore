@@ -15,3 +15,5 @@ build.log
 extension/dist/chrome/
 extension/dist/firefox/
 extension/dist/signed/
+# AMO credentials live in the environment / Actions secrets, never here
+extension/.env
