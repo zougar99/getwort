@@ -131,7 +131,21 @@ The first worker to fail sets an `abort` flag; the others stop at their next
 chunk, all workers are joined, and only then does the job report `failed`. That
 ordering means no task can still hold the file when the state is written.
 
-### 2.6 Rate limiting
+### 2.6 Automation
+
+Everything here is optional and off by default:
+
+| Setting | Behaviour |
+|---|---|
+| `proxy`, `userAgent` | The shared `reqwest` client is rebuilt the moment either changes (`Shared::rebuild_client`), so no restart is needed. |
+| `maxRetries` | Default retry budget copied into new downloads. |
+| `autoSort` | `add()` writes into `<downloadDir>/<Category>/` when the user did not pick a folder. |
+| `duplicateCheck` | A URL already queued/probing/downloading/paused is refused with "Already in the list". |
+| `scheduleEnabled` + `scheduleStart/End/Limit` | `tick()` recomputes the effective limit every 400 ms: inside the window (compared in local minutes using `utcOffsetMinutes`, which the UI sends once) the scheduled limit is used, otherwise the global one. |
+| `onCompleteCommand` | After `finish()` the command runs through `sh -c` / `cmd /C` with `GETWORT_FILE`, `GETWORT_NAME`, `GETWORT_DIR`, `GETWORT_URL`, `GETWORT_SIZE` exported. |
+| `shutdownWhenDone` | When the last queued download finishes and nothing else is pending, the machine is asked to power off — and the flag resets itself so the next run is normal. |
+
+### 2.7 Rate limiting
 
 `SpeedLimiter` is a token bucket: capacity `max(rate/4, 64 KiB)`, refilled by
 elapsed time, and `consume(bytes)` sleeps the exact deficit when the bucket is
@@ -144,7 +158,7 @@ one **per download** created on demand by `limiter_for(id, limit)` when the reco
 carries its own `limit` (aria2's `--max-download-limit`). `0` disables a limiter;
 changing a limit resets its bucket.
 
-### 2.7 Finishing safely
+### 2.8 Finishing safely
 
 When every segment reaches `pos == end`:
 
@@ -157,7 +171,7 @@ When every segment reaches `pos == end`:
 If the checksum fails the part file is kept (`verified: false`) so the user can
 see what happened and retry; nothing is renamed.
 
-### 2.8 Crash safety
+### 2.9 Crash safety
 
 - `state.json` is written to `state.json.tmp` and renamed over the real file.
 - A corrupt `state.json` is moved aside as `state.json.broken-<timestamp>`.
@@ -177,6 +191,7 @@ Everything is bound to loopback and unauthenticated by design.
 |---|---|---|
 | `GET /api/health` | – | `{ok, name, version, engine}` |
 | `GET /api/state` | – | `{downloads, settings, system, stats}` |
+| `POST /api/downloads` mirrors | – | `mirrors[]` are extra sources, tried in order on retry |
 | `GET /api/downloads` | – | `{downloads, stats}` |
 | `POST /api/downloads` | `{url}` or `{urls: []}`, plus `dir`, `fileName`, `connections`, `checksum`, `checksumType`, `headers`, `start`, `mirrors[]`, `priority` (0-2), `limit` (bytes/s), `maxRetries` | `{added, errors, downloads}` |
 | `GET /api/downloads/:id` | – | one download |
@@ -187,6 +202,9 @@ Everything is bound to loopback and unauthenticated by design.
 | `GET /api/system` | – | system info |
 | `GET /api/browse?path=` | – | `{path, parent, dirs[]}` (drives on Windows) |
 | `POST /api/open` | `{target: "downloads" \| "data" \| "folder", path?}` | `{ok}` |
+| `GET /api/stats` | – | `{stats, history, uptime}` (counters + speed samples) |
+| `GET /api/downloads/export` | – | portable `{format: "getwort", downloads: []}` |
+| `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2", start}` | `{added, errors, downloads}` |
 | `GET /api/events` | – | SSE stream |
 | `GET /*` | – | the embedded React UI |
 
@@ -230,18 +248,37 @@ data: {"type":"toast","level":"success","message":"…"}
 data: {"type":"notify","title":"Download complete","body":"…"}
 ```
 
+### 3.3 Browser extension bridge
+
+`extension/` is a Manifest V3 add-on (no build step) that talks to the same REST
+API. Two flows:
+
+1. **Explicit** — context menu or popup → `POST /api/downloads`.
+2. **Take-over** — `chrome.downloads.onCreated` cancels the browser download and
+   re-adds the URL, but only when the option is on *and* `GET /api/health`
+   answers, so a closed engine never costs you a file.
+
+Because a normal web page must not be able to drive the engine, the API only
+adds CORS headers for `chrome-extension://`, `moz-extension://` and
+`safari-web-extension://` origins (plus a `OPTIONS` preflight short-circuit).
+
 ## 4. Frontend (`web/`)
 
 - `store.ts` — a tiny store: `fetch('/api/state')` once, then an `EventSource` on
   `/api/events` applies events to the state. `EventSource` reconnects on its own;
   the UI shows "Reconnecting…" when the engine goes away.
 - `App.tsx` — layout, drag & drop, paste, keyboard shortcuts.
-- `components/` — `Sidebar` (status filters, totals, file-type filters with live
-  counts), `Toolbar` (search, bulk actions), `DownloadList`/`DownloadRow`
+- `components/` — `Sidebar` (status filters, totals, file-type filters, statistics
+  entry), `Toolbar` (search, bulk actions), `DownloadList`/`DownloadRow`
   (progress, speed, priority/limit/mirror chips, actions), `DetailsPanel` (segment
   map, speed graph, queue & speed controls, metadata), `AddDownloadModal`
-  (batch URLs, priority, per-file limit, mirrors), `SettingsModal`, `FolderPicker`,
-  `Toast`.
+  (batch URLs, priority, per-file limit, mirrors), `StatsPage` (all-time and
+  session totals, speed graph from `/api/stats`, type breakdown),
+  `SettingsModal` (downloads, speed, network, automation, data import/export,
+  appearance, about), `FolderPicker`, `Toast`.
+- Two UI habits worth knowing: `App` sends `utcOffsetMinutes` once so the engine's
+  night schedule matches the local clock, and — when enabled — polls the
+  clipboard for links and opens the add dialog with the first URL it finds.
 - The UI is a static single-page app: no server-side rendering, no globals, and
   all URLs are relative (`/api/...`) so the same build works in a browser, behind
   the Tauri window, or behind the dev proxy.
