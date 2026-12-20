@@ -92,7 +92,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
 
     let app = api::router(shared.clone());
     let address = format!("{}:{}", options.host, options.port);
-    let listener = tokio::net::TcpListener::bind(&address).await?;
+    let listener = tokio::net::TcpListener::bind(address.as_str()).await?;
     let addr = listener.local_addr()?;
 
     tokio::spawn(async move {

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
 
 jobs:
@@ -19,8 +19,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
-      - run: cargo test -p getwort-engine --all-targets
+      - name: cargo test
+        run: cargo test -p getwort-engine --all-targets 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: Cargo.lock
           path: Cargo.lock
@@ -42,7 +51,17 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p getwort-app --all-targets
+      - name: cargo check
+        shell: bash
+        run: cargo check -p getwort-app --all-targets 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
 
   web:
     name: UI · typecheck + build
@@ -58,6 +77,13 @@ jobs:
       - run: npm run build
       - name: Committed web/dist is up to date
         run: git diff --exit-code --stat -- web/dist
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### UI build failed'; echo; echo '```'; npm run typecheck 2>&1 | tail -c 20000; git diff --stat -- web/dist; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
 
   release:
     name: Installers (${{ matrix.os }})

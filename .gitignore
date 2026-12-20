@@ -10,3 +10,5 @@ data/
 .env
 .env.local
 src-tauri/gen/
+comment.md
+build.log

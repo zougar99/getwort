@@ -2,7 +2,7 @@
 
 use crate::net::USER_AGENT;
 use crate::util::{file_name_from_url, http_status_message, parse_content_disposition, parse_content_range};
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, USER_AGENT as UA};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE, USER_AGENT as UA};
 use reqwest::Client;
 use std::collections::HashMap;
 
