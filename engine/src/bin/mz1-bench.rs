@@ -1403,7 +1403,7 @@ mod tests {
     }
 
     /// The case the whole document is about: a 20 Mbps origin on a 100 Mbps line,
-    /// with a VPS that gets 80 Mbps, finishes a 10 GiB file in a quarter of the
+    /// with a VPS that gets 120 Mbps, finishes a 10 GiB file in a fifth of the
     /// time — bounded by the PC's own link, not by the sum of the two.
     #[test]
     fn a_slow_origin_on_a_fat_link_is_the_only_real_win() {
@@ -1412,14 +1412,15 @@ mod tests {
             file_bytes: file,
             link: 12.5e6, // 100 Mbps
             pc: 2.5e6,    // 20 Mbps
-            vps: 10.0e6,  // 80 Mbps
+            vps: 15.0e6,  // 120 Mbps
             uplink: f64::INFINITY,
         };
         // Direct: 10 GiB through 2.5 MB/s ≈ 71 minutes.
         assert!((forecast.direct() - file / 2.5e6).abs() < 1.0);
-        // Hybrid ceiling: the link, not 2.5 + 10 MB/s.
+        // Hybrid ceiling: the link (12.5 MB/s), not the sum (17.5 MB/s), so the
+        // naive "20 + 120 = 140 Mbps" is exactly the number that never happens.
         assert!((forecast.hybrid() - file / 12.5e6).abs() < 1.0);
-        assert!(forecast.hybrid() > file / 12.4e6);
+        assert!(forecast.hybrid() > file / 17.5e6);
         // ~80% saved.
         assert!(forecast.gain() > 0.78 && forecast.gain() < 0.81);
     }
