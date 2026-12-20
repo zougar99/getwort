@@ -111,6 +111,12 @@ Ordered by cost, once the three shipped pieces have been used for a week:
 5. **Extension Universe** (large) — the honest version is a `providers/` folder
    with a manifest that declares its permissions, and a Settings card that shows
    them before enabling. Anything less is just a longer list of hooks.
-6. **Natural language control** (large, last) — parse into AutoPilot steps, show
+6. **Hybrid acceleration / multi-engine** (proposal, benchmarked first) —
+   `docs/HYBRID.md` audits the "PC + VPS workers, coordinator assembles the
+   segments" idea against this engine: the gain exists only when the origin — not
+   your last mile — is the bottleneck, a simple relay reaches the same speed for a
+   static file, and the per-host budget has to become a shared object. Gates G1–G6
+   in that document decide whether it is worth building. No code yet.
+7. **Natural language control** (large, last) — parse into AutoPilot steps, show
    the plan, require an explicit approval, then run it through the existing
    executor. Never a second codepath.

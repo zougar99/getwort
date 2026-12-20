@@ -348,8 +348,13 @@ metalink reader; they eat attacker-controlled text today.
 4. **Network Radar (MZ1 #5)** — the Link radar samples speed client-side today; the
    next step is to store a series in the engine and derive outages from it (worth it
    for the "adapt settings to link state" half of the idea).
-5. **1.4 hierarchical speed limits** — global / per-download / per-host buckets,
+5. **Hybrid acceleration (MZ1) — proposal only, `docs/HYBRID.md`.** A coordinator
+   that splits a file between this machine and a VPS agent. The audit is written
+   and gated on a benchmark (G1–G6): build nothing until a source-throttled origin
+   proves that `T_hybrid ≤ 0.75 × T_direct` there *and* that a link-bound origin
+   does not regress.
+6. **1.4 hierarchical speed limits** — global / per-download / per-host buckets,
    the limiter is already a tree of one.
-6. **6.3 fuzz the parsers** — `dash.rs`, the HLS playlist reader and
+7. **6.3 fuzz the parsers** — `dash.rs`, the HLS playlist reader and
    `import_downloads` now eat attacker-controlled text and only have hand-written
    cases.
