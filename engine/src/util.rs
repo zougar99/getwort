@@ -15,7 +15,7 @@ pub fn sanitize_file_name(name: &str, fallback: &str) -> String {
     let base = Path::new(name)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| base.to_string());
+        .unwrap_or_else(|| name.to_string());
 
     let mut clean: String = base
         .chars()
