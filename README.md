@@ -5,15 +5,15 @@
 <h1 align="center">GetWort</h1>
 
 <p align="center">
-  <b>Download manager for Windows and Linux — backend + frontend + desktop app.</b><br>
+  <b>Download manager for Windows and Linux — Rust engine + React UI + Tauri shell.</b><br>
   Multi-connection downloads, pause &amp; resume, a queue, speed limits and a glassy UI.
 </p>
 
 <p align="center">
   <img alt="platforms" src="https://img.shields.io/badge/Windows%20·%20Linux-555?style=flat-square">
-  <img alt="node" src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white">
+  <img alt="rust" src="https://img.shields.io/badge/Rust-1.77%2B-000?style=flat-square&logo=rust&logoColor=white">
+  <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ecc71?style=flat-square">
-  <img alt="dependencies" src="https://img.shields.io/badge/runtime%20deps-0-8b5cf6?style=flat-square">
 </p>
 
 <p align="center">
@@ -24,42 +24,56 @@
 
 ## 🇲🇦 بالدارجة
 
-سلام! هاد المشروع هو **مدير تحميل كامل** (بحال [Prism](https://github.com/FortoGraphy/prism-download-manager))، مبني على جوج طبقات:
+سلام! هاد المشروع هو **مدير تحميل كامل** (بحال [Prism](https://github.com/FortoGraphy/prism-download-manager))، و دابا كامل مكتوب بـ **Rust** — بلا Node.js فالتطبيق، و بلا Chromium داخل الباك.
 
-- **Backend** — محرك تحميل مكتوب بـ Node.js + TypeScript (بلا حتى مكتبة خارجية): كيقسم الملف على **حتى 32 اتصال**، كيدير Pause / Resume، Queue، تحديد السرعة، التحقق من الـ checksum، و إعادة المحاولة إلا طاحت الشبكة.
-- **Frontend** — واجهة React + TypeScript + Vite: قائمة التحميلات، البحث، الفلاتر، تفاصيل كل تحميل (سرعة، خريطة الاتصالات، graph ديال السرعة)، إعدادات، و themes.
-- **Desktop** — غلاف Electron كيخلي نفس التطبيق يخدم كنافذة عادية على **Windows** (installer `.exe` + portable) و **Linux** (AppImage + deb).
+| طبقة | التقنية | شنو كتدير |
+|---|---|---|
+| **Engine + API** (`engine/`) | Rust: `axum` + `tokio` + `reqwest` | تحميل متعدد الاتصالات، Queue، Resume، تحديد السرعة، Checksum، REST + SSE |
+| **UI** (`web/`) | React 19 + TypeScript + Vite | لائحة التحميلات، البحث، التفاصيل، الإعدادات، Themes |
+| **Desktop** (`src-tauri/`) | Tauri 2 (webview ديال النظام) | نافذة عادية + installers لـ Windows و Linux |
 
-### كيفاش تشغلو (3 دقايق)
+### علاش خفيف على الـ RAM
+
+- ماكاينش **Node runtime** و ماكاينش **Chromium** داخل الباك — الـ window كتستعمل webview ديال النظام (WebKitGTK فـ Linux، WebView2 فـ Windows).
+- الـ Engine هو **binaire Rust** واحد، الـ UI **مدموجة فيه** (`include_dir!`) — ماشي سيرفر Node + ملفات.
+- Segment buffers صغار، و الكتابة كتمشي نيشان فـ offsets فـ ملف `.part` — بلا ما نقراو الملف كامل فالذاكرة.
+
+### كيفاش تشغلو
 
 ```bash
 git clone https://github.com/zougar99/getwort.git
 cd getwort
-npm install
-npm run dev
+
+cargo run -p getwort-engine      # UI + API على http://127.0.0.1:5178
 ```
 
-من بعد حل **http://localhost:5173** فالمتصفح. هاد الوضع كيشغل الـ backend على `127.0.0.1:5178` و الـ frontend على Vite.
+> الـ UI ديال production مدموجة فـ الـ binary، donc ما محتاجش Node باش تبني التطبيق.
 
-### كيفاش تدير التطبيق ديال الديسكتوب
+باش تحل النافذة ديال الديسكتوب:
 
 ```bash
-npm run desktop   # كيحل نافذة Electron (أول مرة كيحمل Electron)
-npm run dist      # كيوجد الـ installers فـ release/
+cargo install tauri-cli --version "^2" --locked   # مرة وحدة
+cargo tauri dev                                   # نافذة فـ وضع التطوير
+cargo tauri build                                 # installers
 ```
 
-> `npm run dist` كيصنع **Linux** (AppImage, deb) فوق لينكس و **Windows** (NSIS + portable) فوق ويندوز. GitHub Actions كيصنع بجوج فكل push.
+إلا بغيت تطوير الواجهة بـ hot reload (Vite):
+
+```bash
+npm install
+npm run dev          # http://localhost:5173، كيدير proxy لـ /api على 5178
+```
 
 ### المميزات
 
 | | |
 |---|---|
-| ⚡ **حتى 32 اتصال** | كل ملف كيتقسم على segments و كل segment عندو اتصال بوحدو — أسرع بزاف من التحميل العادي. |
+| ⚡ **حتى 32 اتصال** | كل ملف كيتقسم على segments و كل segment عندو اتصال بوحدو. |
 | ⏸ **Pause / Resume** | كيتوقف و كيكمل من نفس البلاصة، حتى إلا طفيت الحاسوب. |
-| 📋 **Queue** | تحدد شحال من تحميل يكون خدام ف نفس الوقت، و الباقي كيتسنى. |
-| 🚦 **تحديد السرعة** | حد للسرعة العام (MB/s) باش ما تخلعش المكالمات و الألعاب. |
+| 📋 **Queue** | تحدد شحال من تحميل يكون خدام ف نفس الوقت. |
+| 🚦 **تحديد السرعة** | حد للسرعة العام (MB/s) بـ token bucket. |
 | ✅ **Checksum** | SHA-256 / SHA-1 / MD5 كيتأكد من الملف من بعد ما يكمل. |
-| 🔁 **Retry ذكي** | إلا طاحت الاتصالات، كيعاود بوحدو بلا ما يبدا من الصفر. |
+| 🔁 **Retry ذكي** | backoff + jitter، و كيكمل من نفس الـ offset. |
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
 | 🔗 **Drag & Drop** | شد أي لينك و طيحو فوق النافذة، ولا Ctrl+V. |
 
@@ -67,15 +81,26 @@ npm run dist      # كيوجد الـ installers فـ release/
 
 ## English
 
-**GetWort** is a clean-room download manager in the spirit of Prism / IDM, built as three cooperating layers:
+**GetWort** is a clean-room download manager in the spirit of Prism / IDM. The whole product is Rust on the backend and React on the frontend:
 
 | Layer | Stack | What it does |
 |---|---|---|
-| **Engine + API** (`server/`) | Node.js 20+, TypeScript, **zero runtime dependencies** | Multi-segment HTTP(S) engine, queue, scheduler, resume state, rate limiter, checksums, REST API + Server-Sent Events |
+| **Engine + API** (`engine/`) | Rust 1.77+, `axum`, `tokio`, `reqwest` (rustls) | Multi-segment HTTP(S) engine, queue, scheduler, resume state, token-bucket rate limiter, checksums, REST API + Server-Sent Events, **the built UI embedded in the binary** |
 | **UI** (`web/`) | React 19, TypeScript, Vite | Download list, search/filters, details (speed graph, segment map), add/settings modals, themes |
-| **Desktop shell** (`desktop/`) | Electron + electron-builder | Native window, notifications, clipboard watcher, autostart; installers for Windows and Linux |
+| **Desktop shell** (`src-tauri/`) | Tauri 2 | Native window backed by the OS webview, installers for Windows and Linux |
 
-The same code runs in three ways: in your browser during development, as a local web app from `npm start`, and as a packaged desktop application.
+There is no Node.js runtime and no Chromium in the shipped app: the engine is one Rust binary that serves the UI, the API and the downloads, and the window is the operating system's own webview.
+
+### Why it is light on RAM
+
+| | Electron (previous version) | GetWort (Rust + Tauri) |
+|---|---|---|
+| Download engine | Node.js process + V8 heap | one Rust binary, no GC |
+| UI renderer | bundled Chromium (~100 MB+ RSS) | system WebView2 / WebKitGTK |
+| Assets | served from disk by Node | embedded in the binary |
+| Processes | 3+ (main, renderer, GPU, engine) | 1 app process + 1 webview |
+
+Idle memory is dominated by the webview the OS already ships, not by a second browser.
 
 ### Screenshots
 
@@ -88,8 +113,8 @@ The same code runs in three ways: in your browser during development, as a local
 
 ### Features
 
-- **Up to 32 parallel connections** per file, split into balanced byte ranges.
-- **Pause / resume without losing bytes** — segment state is checkpointed to disk, `If-Range` protects against changed files.
+- **Up to 32 parallel connections** per file, split into balanced byte ranges (never smaller than 512 KiB).
+- **Pause / resume without losing bytes** — segment offsets are checkpointed to disk, `If-Range` protects against changed files.
 - **Queue with a concurrency limit**, pause-all / resume-all, retry failed downloads.
 - **Global speed limit** (token bucket) applied per chunk, so it stays honest.
 - **Atomic finish**: everything is written to `<name>.getwort.part` and renamed to the final name only when complete.
@@ -97,75 +122,81 @@ The same code runs in three ways: in your browser during development, as a local
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
-- **Desktop extras**: native notifications, "start at login", clipboard monitoring.
+- **One binary** for the API and the UI: `getwort-server` works on a headless box too.
 
 ### Requirements
 
-- **Node.js 20 or newer** (22 recommended).
-- **Windows 10/11** or **Linux** (any modern distro). macOS is not a target yet, but the code is platform-neutral.
-- No database, no native modules, no build step for the engine.
+- **Rust 1.77+** (`rustup` recommended). No OpenSSL needed — TLS is `rustls`.
+- **Linux**: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf` (Debian/Ubuntu names).
+- **Windows 10/11**: WebView2 (preinstalled on current Windows; the installer can bootstrap it) and the MSVC build tools.
+- **Node.js 20+** is only needed if you want to *develop* the UI; the built UI is committed under `web/dist/`.
 
-### Quick start (development)
+### Quick start
+
+Run the engine and open the UI it serves:
 
 ```bash
-git clone https://github.com/zougar99/getwort.git
-cd getwort
-npm install
-npm run dev
+cargo run -p getwort-engine        # http://127.0.0.1:5178
+cargo run -p getwort-engine --release
 ```
 
-Open **http://localhost:5173**. This starts:
+Run the tests:
 
-- the engine + API on `http://127.0.0.1:5178`,
-- Vite on `http://localhost:5173`, proxying `/api` (including the event stream) to the engine.
+```bash
+cargo test -p getwort-engine
+```
 
 ### Desktop app
 
 ```bash
-npm run desktop   # builds, then opens the Electron window
-npm run dist      # builds installers into release/
+cargo install tauri-cli --version "^2" --locked
+cargo tauri dev                    # window with the dev build
+cargo tauri build                  # installers into target/release/bundle/
 ```
 
-`npm run dist` produces, on the platform that runs it:
+`cargo tauri build` produces, on the platform that runs it:
 
 | Platform | Artifacts |
 |---|---|
-| Linux | `release/GetWort-1.0.0-linux-x86_64.AppImage`, `release/getwort_1.0.0_amd64.deb` |
-| Windows | `release/GetWort-1.0.0-setup.exe`, `release/GetWort-1.0.0-portable.exe` |
+| Linux | `target/release/bundle/appimage/GetWort_1.0.0_amd64.AppImage`, `target/release/bundle/deb/getwort_1.0.0_amd64.deb` |
+| Windows | `target/release/bundle/nsis/GetWort_1.0.0_x64-setup.exe` |
 
-Installers have to be built on their own OS (or in CI, which does exactly that — see `.github/workflows/ci.yml`). The first `npm run desktop` / `npm run dist` downloads Electron, so it needs internet once.
+Installers have to be built on their own OS — CI does exactly that on every `v*` tag (see `.github/workflows/ci.yml`).
 
-### Run it as a local server (no Electron)
+### Developing the UI
 
 ```bash
-npm run build
-npm start
+npm install
+npm run dev        # Vite on :5173, proxies /api (including SSE) to :5178
+npm run build      # rebuilds web/dist — commit it, the engine embeds it
 ```
 
-The engine serves the built UI and the API from one port (`http://127.0.0.1:5178` by default) — handy on a headless box or behind a reverse proxy.
+The engine embeds `web/dist` at compile time, so after changing the UI either rebuild it (`npm run build`) or run the Vite dev server next to the engine. CI fails if `web/dist` is out of date.
 
 ### Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GETWORT_PORT` (or `PORT`) | `5178` | API/UI port when running the server directly |
+| `GETWORT_PORT` (or `PORT`) | `5178` | API/UI port when running the engine directly |
 | `GETWORT_HOST` | `127.0.0.1` | Bind address. Keep it on loopback unless you really mean it |
 | `GETWORT_DATA_DIR` | OS config dir | Where `state.json` lives |
 | `GETWORT_DOWNLOAD_DIR` | `~/Downloads/GetWort` | Default download folder |
-| `GETWORT_WEB_DIR` | auto-detected | Folder containing the built `index.html` |
+
+The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
 ### How it works
 
 ```
-┌─────────────────────────────  Browser / Electron window  ─────────────────────────────┐
+┌────────────────────────  Webview window (Tauri) / Browser  ───────────────────────────┐
 │  React UI  ── REST (commands) ─┐                        ┌─ SSE (progress, toasts) ◀──  │
 └────────────────────────────────┼────────────────────────┼─────────────────────────────┘
                                  ▼                        │
-┌──────────────────────────────────────────  Node.js engine  ───────────────────────────┐
-│  http server ─→ Manager ─→ Queue / scheduler ─→ DownloadJob × N ─→ net + fs             │
+┌───────────────────────────────  Rust engine (one binary)  ────────────────────────────┐
+│  axum server ─→ Manager ─→ Queue / scheduler ─→ download jobs × N ─→ reqwest + fs      │
 │                    │              │                    │                                │
 │                    │              └── maxConcurrent    ├── segments {start, pos, end}    │
 │                    └── state.json (atomic writes)      └── <file>.getwort.part           │
+│  static files: the React build, embedded with include_dir!                             │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -175,7 +206,8 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 
 | Method & path | Purpose |
 |---|---|
-| `GET /api/state` | Downloads, settings, system info |
+| `GET /api/health` | Liveness + version |
+| `GET /api/state` | Downloads, settings, system info, stats |
 | `POST /api/downloads` | Add one URL or a batch (`urls[]`, `dir`, `fileName`, `connections`, `checksum`, `start`) |
 | `POST /api/downloads/:id/action` | `pause`, `resume`, `retry`, `start`, `cancel`, `open`, `reveal` |
 | `DELETE /api/downloads/:id?file=1` | Remove from the list, optionally delete the file |
@@ -189,40 +221,40 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 
 ```
 getwort/
-├── server/            engine + HTTP API (TypeScript, zero runtime deps)
-│   ├── src/
-│   │   ├── net.ts         redirect-following HTTP client, keep-alive agents
-│   │   ├── probe.ts       1-byte range probe → size, ranges, filename
-│   │   ├── job.ts         one download: workers, segments, retries, finishing
-│   │   ├── manager.ts     queue, scheduler, events, settings, OS integration
-│   │   ├── http.ts        REST + SSE + static file server
-│   │   ├── store.ts       crash-safe JSON persistence
-│   │   └── config.ts      paths, defaults, disk info
-│   └── test/          engine tests against a local flaky HTTP server
-├── web/               React UI (Vite)
-│   └── src/components/  Sidebar, Toolbar, DownloadRow, DetailsPanel, modals…
-├── desktop/           Electron main process + electron-builder config
-├── scripts/           dev runner, icon generation, desktop packaging
-├── build/             app icons
-└── .github/workflows/ CI: typecheck, tests, installers for Linux + Windows
+├── Cargo.toml           workspace: engine + src-tauri
+├── engine/              Rust crate: engine, queue, API, embedded UI
+│   └── src/
+│       ├── net.rs         shared reqwest client
+│       ├── probe.rs       1-byte range probe → size, ranges, filename
+│       ├── job.rs         one download: segments, retries, fsync + rename
+│       ├── manager.rs     queue, scheduler, events, settings, OS integration
+│       ├── api.rs         REST + SSE + embedded static files (axum)
+│       ├── store.rs       crash-safe JSON persistence
+│       ├── ratelimit.rs   token bucket
+│       └── config.rs      paths, defaults, disk info
+├── src-tauri/           Tauri 2 shell: boot the engine, open the window
+├── web/                 React UI (Vite); web/dist is committed
+├── build/               app icon source (png/ico)
+└── .github/workflows/   CI: cargo test, cargo check on Linux + Windows, installers on tags
 ```
 
 ### Tests
 
 ```bash
-npm test
+cargo test -p getwort-engine
 ```
 
-The suite spins up a local HTTP server that supports ranges, ignores ranges, throttles, drops a connection and returns 404 — then checks multi-segment downloads, checksums, pause/resume stability, retries and the queue.
+The suite covers filename sanitising, header parsing, segment planning, the token bucket, state persistence and checksum helpers. CI runs it on every push and pull request.
 
 ### Security notes
 
 - The API binds to `127.0.0.1` and has no authentication: it is meant for your machine only. Do not expose it to a network.
-- The UI is served with a strict Content-Security-Policy and no inline scripts.
-- Downloads only use `http(s)`, filenames are sanitised, and nothing is executed after download.
+- Downloads only use `http(s)`; filenames are sanitised, nothing is executed after download.
+- The Tauri window has no IPC surface: the UI talks to the local engine over HTTP only.
 
 ### Roadmap
 
+- Work-stealing dynamic segmentation (IDM-style mid-download splits)
 - FTP/FTPS and HLS/DASH segments
 - BitTorrent / magnet links
 - Browser extension + native messaging (like Prism's)
@@ -232,6 +264,6 @@ The suite spins up a local HTTP server that supports ranges, ignores ranges, thr
 
 ### Credits
 
-Design ideas and feature targets are inspired by [Prism](https://github.com/FortoGraphy/prism-download-manager) and the classic Internet Download Manager. The implementation here is original and much smaller: no Rust, no SQLite, no native modules.
+Design ideas and feature targets are inspired by [Prism](https://github.com/FortoGraphy/prism-download-manager) and the classic Internet Download Manager. This implementation is original: one Rust engine, one React UI, a thin Tauri shell.
 
 MIT licensed — see [LICENSE](LICENSE).

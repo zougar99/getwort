@@ -9,6 +9,10 @@ env:
   CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   engine:
     name: Engine · tests
@@ -26,8 +30,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log; echo '```'; } > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -60,8 +64,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log; echo '```'; } > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   web:
     name: UI · typecheck + build
@@ -83,7 +87,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           { echo '### UI build failed'; echo; echo '```'; npm run typecheck 2>&1 | tail -c 20000; git diff --stat -- web/dist; echo '```'; } > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   release:
     name: Installers (${{ matrix.os }})
