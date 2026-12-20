@@ -8,11 +8,12 @@ and how big the rock is. Effort is **S** (an afternoon), **M** (a round of its o
 Nothing here is started unless it is picked; the roadmap in `README.md` stays the
 short public version of this file.
 
-**Shipped so far:** 1.1 DASH · 1.2 parallel stream segments · 1.5 `Retry-After` +
-parked hosts · 1.8 stream checkpointing · 2.1 finished history and the *Finished*
-page · 2.2 usage calendar and per-host totals · 3.1 signed webhook · 3.2 inbox
-folder · 3.5 pairing code (+ AES-128 HLS, which came with 1.1/1.2). Everything
-else below is still open.
+**Shipped so far:** 1.1 DASH · 1.2 parallel stream segments · 1.3 AIMD per host ·
+1.5 `Retry-After` + parked hosts · 1.8 stream checkpointing · 2.1 finished history
+and the *Finished* page · 2.2 usage calendar and per-host totals · 3.1 signed
+webhook · 3.2 inbox folder · 3.3 native messaging host · 3.5 pairing code · 4.1
+stream detection in the popup · 6.1 property tests for the planners (+ AES-128 HLS,
+which came with 1.1/1.2). Everything else below is still open.
 
 ---
 
@@ -59,7 +60,7 @@ addressing mode.
 **Risk:** medium only on odd servers that stop serving out of order; keep a sequential
 fallback behind `settings.connections == 1`.
 
-### 1.3 Per-host congestion control (AIMD) instead of peak trimming — M
+### 1.3 Per-host congestion control (AIMD) instead of peak trimming — M · **shipped**
 **What:** `adaptiveConnections` compares a job's throughput with its own best sample.
 A real controller keeps a per-host window that grows while the host is happy and halves
 on loss, which also helps *other* downloads to that host.
@@ -204,7 +205,7 @@ a `401` as "needs pairing" in the popup and options page.
 
 **Left for 3.3:** a native messaging pipe would still remove the port scan entirely.
 
-### 3.3 Native messaging host instead of port probing — L · **open** (3.5 covers the identity half)
+### 3.3 Native messaging host instead of port probing — L · **shipped** (the identity half was 3.5)
 **What:** the extension stops scanning 5178-5197 and talks to the engine over a pipe.
 
 **How:**
@@ -233,7 +234,7 @@ path with the template's fields. The CLI gets `getwort apply <name> --url …`.
 
 ## 4. Browser extension
 
-### 4.1 Sniff the playlist in the page — M
+### 4.1 Sniff the playlist in the page — M · **shipped** (page-side: what the player already fetched)
 **What:** sites that play HLS through `blob:` URLs never expose a download link; the
 manifest URL does pass through the network.
 
@@ -283,7 +284,7 @@ Already needed to keep the per-host budget honest during boot storms.
 
 ## 6. Engineering hygiene
 
-### 6.1 Property tests for the planners — S
+### 6.1 Property tests for the planners — S · **shipped**
 `plan_segments(size, connections, resumable)` and the HLS/DASH parsers are pure
 functions with sharp edges (size 0, connections > size, tiny segments, odd manifests).
 Add `proptest` as a dev-dependency and assert invariants: segments are contiguous,
@@ -304,12 +305,14 @@ metalink reader; they eat attacker-controlled text today.
 ## Recommended next round
 
 0. ~~1.5, 2.1, 2.2, 3.1, 3.2~~ — done in 1.1.0. ~~1.1, 1.2, 1.8, 3.5~~ — done in 1.2.0.
-1. **4.1 sniff the playlist in the page** — the engine now plays HLS/DASH well; the
-   missing half is knowing *which* manifest the tab is playing. This is what makes
-   "download this video" work with one click.
-2. **1.3 AIMD per host** — every worker already takes a per-host slot, so the
-   feedback loop has a place to live; the current peak-trimming only ever shrinks.
-3. **3.3 native messaging host** — pairing solved identity, a pipe would solve the
-   port scan and make the extension work with the engine on any port, first try.
-4. **6.1 property tests for the planners** — the segment planners (byte ranges and
-   stream segments) are now the busiest code with the least invariant testing.
+   ~~1.3, 3.3, 4.1, 6.1~~ — done in 1.3.0.
+1. **4.2 per-site capture profiles** — the popup now knows which manifests a page
+   plays; a profile per site (folder, priority, quality) is the natural next step
+   and it is all UI plus one settings array.
+2. **2.3 content-duplicate detection** — `history.json` already has size and
+   checksum state per finished file, so an "already downloaded" warning is cheap.
+3. **1.4 hierarchical speed limits** — global / per-download / per-host buckets,
+   the limiter is already a tree of one.
+4. **6.3 fuzz the parsers** — `dash.rs`, the HLS playlist reader and
+   `import_downloads` now eat attacker-controlled text and only have hand-written
+   cases.

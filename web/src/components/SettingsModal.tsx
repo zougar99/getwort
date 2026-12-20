@@ -3,6 +3,7 @@ import type {
   HostsReport,
   LinkCheck,
   LogLine,
+  NativeStatus,
   Rule,
   Settings,
   SystemInfo,
@@ -272,6 +273,48 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
   const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
   const [pairCopied, setPairCopied] = useState(false);
+  const [native, setNative] = useState<NativeStatus | null>(null);
+  const [nativeId, setNativeId] = useState('');
+  const [nativeBusy, setNativeBusy] = useState(false);
+  const [nativeHint, setNativeHint] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    void api
+      .native()
+      .then((status) => {
+        if (!alive) return;
+        setNative(status);
+        setNativeHint(
+          status.installed.length
+            ? `Installed: ${status.installed.length} manifest(s). ${status.binary}`
+            : 'Not installed yet — the extension falls back to the port scan.',
+        );
+      })
+      .catch(() => {
+        if (alive) setNativeHint('Could not read the native host status from this engine.');
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const installNative = async () => {
+    setNativeBusy(true);
+    try {
+      const report = await api.installNative(nativeId.trim());
+      setNative(await api.native());
+      setNativeHint(
+        `${report.written.length} manifest(s) written${report.failed.length ? `, ${report.failed.length} failed` : ''} — restart the browser.`,
+      );
+      pushToast(`Native host installed for ${report.extensionId}`, 'success');
+    } catch (error) {
+      setNativeHint((error as Error).message);
+      pushToast((error as Error).message, 'error');
+    } finally {
+      setNativeBusy(false);
+    }
+  };
   const [uploadDraft, setUploadDraft] = useState(settings.uploadUrl ?? '');
   const [webhookDraft, setWebhookDraft] = useState(settings.webhookUrl ?? '');
   const [webhookTesting, setWebhookTesting] = useState(false);
@@ -1768,6 +1811,54 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   </div>
                 </div>
                 <div className="settings-card">
+                  <div className="card-title">Native messaging host</div>
+                  <div className="card-note">
+                    Optional. Instead of scanning ports, the extension can ask the browser to launch
+                    the engine itself and talk over a pipe. Paste the extension ID from{' '}
+                    <b>chrome://extensions</b> (Firefox always uses <b>getwort@local</b>) and install:
+                    the manifest lands in every browser profile this machine has.
+                  </div>
+                  <div className="card-field">
+                    <div className="btn-row token-row">
+                      <input
+                        className="input mono"
+                        placeholder="extension id, 32 letters"
+                        spellCheck={false}
+                        value={nativeId}
+                        aria-label="Extension ID"
+                        onChange={(event) => setNativeId(event.target.value)}
+                      />
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        disabled={nativeBusy || !nativeId.trim()}
+                        onClick={() => void installNative()}
+                      >
+                        {nativeBusy ? 'Installing…' : 'Install host'}
+                      </button>
+                    </div>
+                    <small className="hint-text">{nativeHint}</small>
+                  </div>
+                  {native ? (
+                    <div className="card-field">
+                      <div className="hint-text">
+                        Manifests on disk — {native.installed.length}/{native.manifests.length}
+                      </div>
+                      <ul className="native-paths">
+                        {native.manifests.map((path) => (
+                          <li
+                            key={path}
+                            className={native.installed.includes(path) ? 'ok' : ''}
+                            title={path}
+                          >
+                            {path}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+                <div className="settings-card">
                   <div className="card-title">Engine address</div>
                   <Row
                     title="Port"
@@ -2220,8 +2311,16 @@ function ServersList() {
                   {entry.active}/{entry.limit ?? '∞'}
                 </span>
                 {entry.learned !== null ? (
-                  <span className="pill" title="Learned from a refusal — clears itself after 30 minutes">
+                  <span
+                    className="pill"
+                    title={
+                      entry.clean
+                        ? `${entry.clean}/${entry.probeAfter ?? 12} clean answers until it climbs by one`
+                        : 'Learned from a refusal — clears itself after 30 minutes'
+                    }
+                  >
                     capped {entry.learned} · {Math.max(1, Math.round((entry.learnedSeconds ?? 0) / 60))}m
+                    {entry.clean ? ` · ↑${entry.clean}/${entry.probeAfter ?? 12}` : ''}
                   </span>
                 ) : (
                   <span className="server-spacer" />

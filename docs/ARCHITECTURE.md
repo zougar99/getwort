@@ -213,11 +213,29 @@ The permit is held for exactly one chunk request in `fetch_segment`, so it also
 covers HLS segment fetches, and it is released by `Drop` — a cancelled job cannot
 leak a slot.
 
+The learned number is not a life sentence: it is an **AIMD** loop.
+
+```text
+refusal            ─▶ learned = min(learned, active - 1), clean = 0   (multiplicative decrease)
+clean answer       ─▶ clean += 1
+clean ≥ 12 (PROBE_AFTER) and ≥ 60 s since the last raise (PROBE_INTERVAL)
+                   ─▶ learned = min(learned + 1, maxPerHost), clean = 0  (additive increase)
+```
+
+`record_success()` is called from `fetch_segment` once the status line says the
+request was served, and from the HLS/DASH segment future — so a host that
+recovers climbs back one socket per minute instead of being stuck at the number
+one bad minute taught us. Nothing is ever raised above `maxPerHost`, and a refused
+request drops the counter to zero rather than resuming it, so the loop cannot
+oscillate its way upward.
+
 `GET /api/hosts` reports the table (`host`, `active`, `limit`, `learned`,
-`learnedSeconds` plus lifetime `granted`/`waits` counters) and
-`POST /api/hosts/forget` deletes one learned limit — or all of them — so a server
-that changed its mind gets the configured cap back immediately. *Settings → Speed
-& queues → Servers in use* renders the same data with a socket bar per host.
+`learnedSeconds`, `clean`, `raisedSeconds`, `probeAfter` plus lifetime
+`granted`/`waits` counters) and `POST /api/hosts/forget` deletes one learned limit
+— or all of them — so a server that changed its mind gets the configured cap back
+immediately. *Settings → Speed & queues → Servers in use* renders the same data
+with a socket bar per host and a `↑7/12` badge while a capped host is earning its
+next socket back.
 
 ### 2.5d Sound cues
 
@@ -542,6 +560,34 @@ same three-stage split a native-messaging bridge does:
 Every path fails open: no engine, no engine answer, or a rule that says no, and the
 browser keeps the file.
 
+### 3.5 Native messaging host
+
+Port scanning is a guess: the app may have moved, something may sit on 5178, or a
+sandboxed page may make the API awkward to reach. Browsers solve this themselves
+— an extension may ask the browser to *launch* a program and speak to it over
+stdin/stdout with a 4-byte little-endian length followed by JSON.
+
+`engine/src/native.rs` is that program:
+
+| Piece | Detail |
+|---|---|
+| `read_frame` / `write_frame` | The framing, with a 1 MiB cap (Chrome's own limit) and a clean EOF when the browser closes the pipe. Tested with hand-built bytes: short frame, truncated header, oversized frame, zero-length frame. |
+| `find_engine` | Probes `127.0.0.1:5178-5197`, 400 ms each, and only accepts an answer whose `/api/health` says `app: "getwort"`. |
+| `handle` | `{cmd:"ping"}` → port + version; `{cmd:"request", method, path, body, token}` → the same JSON the HTTP API would answer. Only `/api/*` paths are proxied, so the host is not a general-purpose proxy, and the caller's bearer token is forwarded as-is. |
+| `run_stdio` | The loop, started by `getwort-server --native-messaging`. |
+| `install` | Writes `com.getwort.host.json` into every Chrome-likes `NativeMessagingHosts` directory on this OS plus Firefox's (`allowed_extensions: ["getwort@local"]`); on Windows it also writes the `HKCU\Software\<Browser>\NativeMessagingHosts\com.getwort.host` key. |
+
+Chrome derives a native host's allowed origin from the extension **id**, and an
+unpacked extension's id is a hash of its path — so the id cannot be guessed. The
+app asks for it once (*Settings → Browser integration → Native messaging host*,
+`POST /api/native/install {extensionId}`), validates that it looks like an id, and
+reports which manifests exist (`GET /api/native`). The CLI has the same two
+switches: `--install-native-host <id>` and `--native-status`.
+
+On the extension side `engineFetch()` tries `chrome.runtime.connectNative(HOST)`
+first and falls back to the port scan on the first failure, remembering that
+(`nativeHost: false`) so the pipe is not retried on every request.
+
 ## 4. Frontend (`web/`)
 
 - `store.ts` — a tiny store: `fetch('/api/state')` once, then an `EventSource` on
@@ -660,5 +706,17 @@ comment, so the failure is readable from the PR instead of only in the logs.
   pagination, and rely on the pattern to filter rather than on a real feed reader.
 - The API token is a shared secret in `state.json`; there is no per-client
   session, no rate limiting on auth attempts and no TLS. It is a LAN convenience.
+- The native host needs an extension id to be installed for Chrome (Firefox only
+  needs the gecko id), and it writes into the user's profile directories: a
+  sandboxed install (`snap`, `flatpak`) cannot see them and has to fall back to
+  the port scan. On Windows the registry is written with `reg.exe`, so a managed
+  machine may refuse it — the report says which entries failed.
+- Stream detection in the popup reads what the page itself already loaded
+  (`<video>`/`<audio>`/`<source>` plus `performance.getEntriesByType('resource')`).
+  A player that fetches its manifest from a worker, or a page that clears the
+  resource timeline, shows nothing — that is why the port-scan/rules paths stay.
+- AIMD is per process and in memory: restarting the engine forgets what a host
+  taught it, and the loop only probes upward once a minute, so a host that
+  recovers just after a refusal stays capped for a while.
 - `totalMemory`/`freeMemory` are reported as 0: reading them portably would need
   another platform-specific dependency, and the UI treats 0 as "unknown".

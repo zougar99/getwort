@@ -83,6 +83,15 @@ async function refreshPairing() {
     ? `paired${state.engineVersion ? ` · engine ${state.engineVersion}` : ''}`
     : 'not paired — only needed when the engine has an API token';
   $('unpair').disabled = !paired;
+  const transport = $('transport');
+  if (transport) {
+    transport.textContent =
+      state && state.nativeHost === true
+        ? 'transport: native messaging host — no port needed'
+        : state && state.nativeHost === false
+          ? 'transport: HTTP on loopback (install the native host in the app to drop the port)'
+          : 'transport: HTTP on loopback (native host not checked yet)';
+  }
 }
 
 $('pair').addEventListener('click', async () => {

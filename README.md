@@ -88,6 +88,7 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 📡 **Watchers (RSS)** | عطي لينك ديال feed ولا صفحة + pattern (`.mp3`، `.iso`…)، و كل 10 دقايق كيزيد اللينكات الجديدة بوحدو. |
 | 🖥️ **Tray + mini widget** | من الـ tray: Pause all / Resume all / نافذة صغيرة كتعرض السرعة و التقدّم فوق كلشي. |
 | 🔒 **API token + LAN** | تقدر تحمي الـ API بـ token و تخلي التطبيق يبان ف الشبكة (مثلا من التيليفون)، و تصيفط الملفات لـ WebDAV من بعد ما تكمل. |
+| 🧩 **Native messaging** | الـ extension يقدر يشغل الـ engine براسو و يهدر معاه عبر pipe — بلا port scan و بلا CORS. |
 | 🔗 **Pairing code** | الـ extension كيربط مع التطبيق بكود ديال 8 حروف (Settings → Browser integration) بلا ما تنسخ الـ token بيدك. |
 
 ---
@@ -129,6 +130,7 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 | ![Upload after finishing](docs/screenshots/settings-upload.png) | ![Mini widget](docs/screenshots/mini-widget.png) |
 | ![Pairing code](docs/screenshots/settings-pairing.png) | ![Finished](docs/screenshots/finished.png) |
 | ![Host totals](docs/screenshots/stats-hosts.png) | ![Webhook](docs/screenshots/settings-webhook.png) |
+| ![Native host](docs/screenshots/settings-native.png) | ![Servers in use](docs/screenshots/settings-servers.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 
@@ -152,6 +154,9 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **HLS and DASH streams** (`.m3u8` / `.m3u` / `.mpd`): the master playlist or manifest is parsed, the rendition with the highest `BANDWIDTH` (HLS) or `bandwidth` (DASH) is chosen, and the segments are fetched **in parallel** — `connections` at a time, capped at 8, each holding a slot in the per-host budget — then appended in playlist order through a small reorder buffer, so the part file stays a plain append. DASH supports `SegmentTemplate` (with `SegmentTimeline` or a fixed duration), `SegmentList` and single-file `SegmentBase`.
 - **AES-128 HLS is decrypted on the fly**: `#EXT-X-KEY` is parsed (explicit `IV=` or the media-sequence IV), the key is fetched once, and each segment is decrypted with an in-tree AES-128-CBC before it touches the disk. `SAMPLE-AES`, DRM (`ContentProtection`) and byte-range segment lists are refused with a sentence that says why, instead of a broken file.
 - **Streams resume**: a `….part.hls.json` checkpoint remembers which segments a stream already appended (and which playlist they came from), so pausing, losing the network or restarting the app continues at the next segment — and a live playlist that shifted under it starts over instead of mixing two windows.
+- **AIMD per server**: the connection cap a server teaches us is not permanent. Every clean answer counts, and after twelve of them (at most one probe a minute) the learned limit climbs by one socket — never above `maxPerHost`. A refusal drops the count back to zero, so the loop tightens fast and recovers slowly. *Servers in use* shows the progress (`↑7/12`).
+- **Native messaging host**: instead of guessing a port, the extension can ask the browser to launch the engine and talk over a pipe (`4-byte length + JSON`). One click in *Settings → Browser integration* writes the manifest for Chrome/Chromium/Edge/Brave and Firefox (Windows also gets the registry key); the host proxies `/api` calls with the caller's bearer token, so the extension needs neither a port nor CORS. `getwort-server --install-native-host <id>` and `--native-status` do the same from a terminal.
+- **Stream detection in the popup**: when the page is already playing something, the popup lists the manifests it fetched (`.m3u8` / `.mpd`) with **HLS** / **DASH** buttons that queue them straight into the engine — no network interception and no extra permission.
 - **Per-host connection budget**: every worker takes a slot for the server it talks to, so three files running with 8 connections each will not open 24 sockets to the same host. A server that answers 503/429 (or resets a connection) while several sockets are open teaches GetWort a lower number *for that host* for half an hour, instead of being hammered again on the next attempt. `Settings → Speed & queues → Connections per server`, 0 turns it off.
 - **Servers in use**: *Settings → Speed & queues* lists every host the engine has talked to — sockets open right now, the limit in force and anything the server taught us — and a *Forget* button drops a learned cap. `GET /api/hosts` is the same data.
 - **A Finished page** (sidebar): the last 500 completed files with size, duration, average speed, checksum state and where they came from — filterable, with *show in folder* and *copy link*, and a *Clear list* that keeps the daily totals. The engine keeps it in `history.json`, so it survives a restart.
@@ -350,6 +355,8 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `DELETE /api/history` | Clear the finished list (the day/host totals stay) |
 | `GET /api/stats/daily` | `{days: [{day, bytes}], hosts: [{host, bytes, files}]}` for the calendar |
 | `POST /api/webhook/test` | Send one signed test payload and report `{ok, status, attempts}` |
+| `GET /api/native` | Native messaging manifests: where they would live, which exist, and this binary's path |
+| `POST /api/native/install` | `{extensionId}` → writes the browser manifests (`{written, failed, host, binary}`) |
 | `GET /api/hosts` | Per-host budget: `{hosts: [{host, active, limit, learned, learnedSeconds}], sockets, granted, waits, maxPerHost}` |
 | `POST /api/hosts/forget` | `{host}` to drop a learned limit for one host, `{}` for all of them |
 | `GET /api/update` | Latest GitHub release vs. the running version |

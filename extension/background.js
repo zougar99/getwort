@@ -1,5 +1,11 @@
 // GetWort browser bridge — talks to the local engine over HTTP.
 const DEFAULT_PORT = 5178;
+
+/** Chrome/Firefox launch this program and speak framed JSON to it (see engine/src/native.rs). */
+const NATIVE_HOST = 'com.getwort.host';
+
+/** Once the host has replied, stop asking: it is either installed or it is not. */
+let nativeUsable = true;
 const BADGE_COLOR = '#8b5cf6';
 const LINK_LIMIT = 50;
 
@@ -139,6 +145,88 @@ async function pairedToken() {
   return typeof pairingToken === 'string' ? pairingToken.trim() : '';
 }
 
+/**
+ * One request over the browser's native messaging pipe. A fresh port per call
+ * keeps this simple (the host is a short-lived child process either way).
+ */
+async function nativeRequest(message, timeoutMs = 5000) {
+  if (!chrome.runtime.connectNative) throw new Error('native messaging unavailable');
+  const port = chrome.runtime.connectNative(NATIVE_HOST);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        port.disconnect();
+      } catch {
+        // already gone
+      }
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error('native host did not answer')), timeoutMs);
+    port.onMessage.addListener((reply) => finish(resolve, reply));
+    port.onDisconnect.addListener(() => {
+      const error = chrome.runtime.lastError;
+      finish(reject, new Error(error ? error.message : 'native host is not installed'));
+    });
+    try {
+      port.postMessage(message);
+    } catch (error) {
+      finish(reject, error);
+    }
+  });
+}
+
+/**
+ * Try the pipe before the port scan. Returns `null` when the host is missing or
+ * the engine is not reachable that way, so the caller can fall back to HTTP.
+ */
+async function nativeEngine(path, init) {
+  if (!nativeUsable) return null;
+  const method = String((init && init.method) || 'GET').toUpperCase();
+  if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) return null;
+  let body;
+  if (init && init.body) {
+    try {
+      body = JSON.parse(init.body);
+    } catch {
+      body = init.body;
+    }
+  }
+  let reply;
+  try {
+    reply = await nativeRequest({
+      cmd: 'request',
+      method,
+      path,
+      body,
+      token: await pairedToken(),
+    });
+  } catch (error) {
+    // No host installed is normal: remember it and never pay the round trip again.
+    nativeUsable = false;
+    await chrome.storage.local.set({ nativeHost: false });
+    return null;
+  }
+  if (!reply) return null;
+  if (reply.ok === false && !reply.status) {
+    // The host exists but the app is not running: fall through to HTTP, whose
+    // error is the one the user already knows how to fix.
+    return null;
+  }
+  await chrome.storage.local.set({ nativeHost: true });
+  if (reply.status === 401) {
+    await chrome.storage.local.set({ unauthorized: true });
+    throw new Error('This engine needs pairing — open the GetWort options page');
+  }
+  return new Response(JSON.stringify(reply.body ?? {}), {
+    status: reply.status || 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 /** Headers for every engine call: the token rides along when there is one. */
 async function engineHeaders(extra = {}) {
   const token = await pairedToken();
@@ -181,6 +269,13 @@ async function engineOnline() {
  * on a different port work without the user touching the options page.
  */
 async function engineFetch(config, path, init) {
+  // A native host, when installed, needs no port, no CORS and no scan.
+  const native = await nativeEngine(path, init).catch((error) => {
+    if (String(error.message || '').includes('pairing')) throw error;
+    return null;
+  });
+  if (native) return native;
+
   let port = (await discoverPort()) || Number(config.port) || DEFAULT_PORT;
   const request = async (target) => {
     const headers = await engineHeaders((init && init.headers) || {});
@@ -281,6 +376,35 @@ async function refreshBadge() {
 }
 
 /** Runs inside the page: collect every anchor plus obvious media sources. */
+/**
+ * Runs inside the page: the manifests it is already playing or has fetched.
+ * `performance.getEntriesByType('resource')` sees exactly what the player
+ * loaded, which is why no extra permission is needed for this.
+ */
+function collectStreams() {
+  const found = [];
+  const seen = new Set();
+  const add = (url) => {
+    if (typeof url !== 'string' || !url) return;
+    if (!/\.(m3u8|mpd)(\?|#|$)/i.test(url)) return;
+    if (seen.has(url)) return;
+    seen.add(url);
+    found.push(url);
+  };
+  for (const element of document.querySelectorAll('video, audio, source')) {
+    add(element.currentSrc);
+    add(element.src);
+    const source = element.querySelector && element.querySelector('source');
+    if (source) add(source.src);
+  }
+  try {
+    for (const entry of performance.getEntriesByType('resource') || []) add(entry.name);
+  } catch {
+    // a page with a locked-down performance API simply yields fewer results
+  }
+  return found.slice(0, 8);
+}
+
 function collectLinks() {
   const found = [];
   for (const anchor of document.querySelectorAll('a[href]')) {
@@ -604,6 +728,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true, added });
         return;
       }
+      if (message.type === 'find-streams') {
+        const [result] = await chrome.scripting.executeScript({
+          target: { tabId: message.tabId },
+          func: collectStreams,
+        });
+        sendResponse({ ok: true, streams: (result && result.result) || [] });
+        return;
+      }
       if (message.type === 'count-links') {
         const config = await getSettings();
         const [result] = await chrome.scripting.executeScript({
@@ -646,8 +778,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       if (message.type === 'pairing-state') {
         const token = await pairedToken();
-        const { engineVersion } = await chrome.storage.local.get({ engineVersion: '' });
-        sendResponse({ ok: true, paired: Boolean(token), engineVersion });
+        const { engineVersion, nativeHost } = await chrome.storage.local.get({
+          engineVersion: '',
+          nativeHost: null,
+        });
+        sendResponse({ ok: true, paired: Boolean(token), engineVersion, nativeHost });
         return;
       }
       if (message.type === 'discover') {

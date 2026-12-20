@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.6.0**.
+Current version: **1.7.0**.
 
 ## Build the store packages
 
@@ -14,10 +14,29 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.6.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.6.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.7.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.7.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
+
+## Talking over a pipe (native messaging host)
+
+Scanning `5178-5197` always works, but it is a guess. With the native host
+installed the browser launches the engine itself and speaks framed JSON to it —
+no port, no CORS, no stale scan.
+
+1. In the app: **Settings → Browser integration → Native messaging host**, paste
+   the extension ID from `chrome://extensions` (Firefox matches the gecko id
+   `getwort@local`, no id needed) and press **Install host**.
+2. That writes `com.getwort.host.json` into every browser profile directory on the
+   machine and, on Windows, the `HKCU\…\NativeMessagingHosts` key. Restart the
+   browser.
+3. From a terminal the same thing is `getwort-server --install-native-host <id>`,
+   and `--native-status` prints every path with what exists.
+
+`engineFetch()` tries the pipe first, falls back to the port scan on the first
+failure and remembers the answer in `chrome.storage.local` (`nativeHost`), which
+the options page shows as *transport: native messaging host / HTTP on loopback*.
 
 ## Pairing with the engine
 
@@ -37,6 +56,15 @@ A `401` from the engine sets an `unauthorized` flag: the popup then says
 **“engine :5178 — needs pairing”** instead of showing a queue it cannot read, and
 the options page says what to do. Nothing is written to disk on the extension
 side beyond `chrome.storage.local`.
+
+## Streams on the page
+
+The popup lists the HLS/DASH manifests the page is already playing or has fetched:
+`<video>`/`<audio>`/`<source>` plus `performance.getEntriesByType('resource')`,
+filtered to `.m3u8`/`.mpd`. Each row is a button that queues the stream in the
+engine; the engine picks the best variant and fetches the segments. This reads
+what the page already loaded — it does not intercept network traffic, so no
+`webRequest` permission is involved.
 
 ## Publish to addons.mozilla.org
 
@@ -58,7 +86,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.6.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.7.0-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.

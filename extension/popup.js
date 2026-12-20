@@ -64,6 +64,42 @@ async function refreshRecent() {
   }
 }
 
+async function refreshStreams(tabId) {
+  const result = await send({ type: 'find-streams', tabId });
+  const box = $('streams');
+  const list = $('stream-list');
+  list.innerHTML = '';
+  if (!result || !result.ok || !result.streams || result.streams.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  for (const url of result.streams) {
+    const row = document.createElement('li');
+    const name = document.createElement('span');
+    const path = url.split('?')[0];
+    name.textContent = path.split('/').pop() || url;
+    name.title = url;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent = /\.mpd($|\?)/i.test(url) ? 'DASH' : 'HLS';
+    button.title = 'Send this stream to GetWort';
+    button.addEventListener('click', async () => {
+      const added = await send({ type: 'add', url });
+      if (added && added.ok) {
+        say('stream queued — the engine fetches the segments');
+        await refresh();
+        void refreshRecent();
+      } else {
+        say((added && added.error) || 'engine offline');
+      }
+    });
+    row.append(name, button);
+    list.append(row);
+  }
+  box.hidden = false;
+}
+
 async function init() {
   const tab = await activeTab();
   const online = await refresh();
@@ -74,6 +110,7 @@ async function init() {
     if (tab.id) {
       const count = await send({ type: 'count-links', tabId: tab.id });
       if (count && count.ok) $('count').textContent = count.count ? ` · ${count.count}` : '';
+      if (online) void refreshStreams(tab.id);
     }
   }
 

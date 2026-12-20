@@ -34,6 +34,13 @@
       .stat { padding: 7px 9px; border-radius: 9px; border: 1px solid var(--stroke); background: var(--surface); }
       .stat b { display: block; font-size: 13px; }
       .stat span { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+      .streams { border: 1px solid var(--stroke); border-radius: 10px; background: var(--surface); padding: 8px 10px; margin-bottom: 10px; }
+      .streams[hidden] { display: none; }
+      .stream-head { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 5px; }
+      .streams ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 108px; overflow: auto; }
+      .streams li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+      .streams li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .streams button { padding: 4px 8px; font-size: 11px; }
       input, select, button { font: inherit; }
       input, select {
         width: 100%;
@@ -110,6 +117,11 @@
       <button class="ghost" id="grab">Grab links<span id="count"></span></button>
       <button class="ghost" id="pause">Pause all</button>
       <button class="ghost" id="resume">Resume all</button>
+    </div>
+
+    <div id="streams" class="streams" hidden>
+      <div class="stream-head">Video stream on this page</div>
+      <ul id="stream-list"></ul>
     </div>
 
     <p class="hint" id="message">Right-click any link → “Download with GetWort”.</p>

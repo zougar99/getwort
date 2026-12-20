@@ -2114,6 +2114,29 @@ input[type='range']::-moz-range-thumb {
   color: var(--muted);
 }
 
+/* Native messaging manifests: one path per line, dim until it exists. */
+.native-paths {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.native-paths li {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.native-paths li.ok {
+  color: var(--success);
+}
+
 .category-bar {
   height: 7px;
   border-radius: 99px;

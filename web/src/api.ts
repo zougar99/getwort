@@ -5,6 +5,8 @@ import type {
   HostsReport,
   LinkCheck,
   LogLine,
+  NativeInstallReport,
+  NativeStatus,
   Settings,
   Stats,
   StatsReport,
@@ -167,6 +169,14 @@ export const api = {
   testWebhook: () => request<WebhookResult>('/api/webhook/test', { method: 'POST', body: '{}' }),
 
   hosts: () => request<HostsReport>('/api/hosts'),
+
+  native: () => request<NativeStatus>('/api/native'),
+
+  installNative: (extensionId: string) =>
+    request<NativeInstallReport>('/api/native/install', {
+      method: 'POST',
+      body: JSON.stringify({ extensionId }),
+    }),
 
   forgetHost: (host?: string) =>
     request<{ cleared: number; hosts: HostsReport['hosts'] }>('/api/hosts/forget', {

@@ -123,6 +123,28 @@ export interface HostBudget {
   learnedSeconds: number | null;
   /** Seconds left before a `Retry-After` parking expires. */
   parkedSeconds: number | null;
+  /** Clean answers towards the next upward probe (AIMD). */
+  clean?: number;
+  /** Seconds since the learned limit was last raised. */
+  raisedSeconds?: number | null;
+  /** Clean answers needed for the next probe. */
+  probeAfter?: number;
+}
+
+export interface NativeStatus {
+  host: string;
+  binary: string;
+  firefoxId: string;
+  manifests: string[];
+  installed: string[];
+}
+
+export interface NativeInstallReport {
+  host: string;
+  binary: string;
+  written: string[];
+  failed: string[];
+  extensionId: string;
 }
 
 export interface HistoryEntry {
