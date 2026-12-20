@@ -76,9 +76,20 @@ capped at 180 bytes. Collisions get ` (1)`, ` (2)`… like a browser.
 The plan is persisted, so a resume reuses exactly the same ranges; each segment
 tracks `{start, end, pos}` where `pos` is the next byte to write.
 
+The plan is only the **starting** shape of the work (aria2 / IDM style). Ranges
+live in a pool: `claim_from()` hands a worker the first range that nobody owns
+and has not been touched yet; when every range is already streaming, the worker
+**steals**: the largest remaining range is halved and the tail becomes new work
+(`MIN_SEGMENT` = 512 KiB, so stealing stops before ranges get trivial). A fast
+worker therefore finishes early and takes half of the slowest range instead of
+idling, and the last byte still lands exactly once — the ranges always tile the
+file without overlapping.
+
 ### 2.3 Workers and backpressure
 
-One `tokio` task per segment. Each task loops: build a request for
+A job spawns `connections` workers (each a `tokio` task) that repeatedly claim
+work from the pool described above, so the number of tasks is fixed while the
+number of ranges is free to grow. A claimed range loops: build a request for
 `bytes=pos-(end-1)` → stream `resp.bytes_stream()` → for every chunk:
 
 1. `limiter.consume(len)` (awaits until the token bucket allows it),
@@ -87,7 +98,9 @@ One `tokio` task per segment. Each task loops: build a request for
 
 Writes are positioned (`FileExt::write_at` on Unix, `seek_write` on Windows)
 because `seek` + `write` from several tasks would interleave garbage. The part
-file is pre-allocated with `set_len(size)`, so offsets are always valid.
+file is pre-allocated with `set_len(size)`, so offsets are always valid. After
+each chunk the worker re-reads its range's `end`: if another worker stole the
+tail, the stream is closed as soon as the new end is reached.
 
 ### 2.4 Resume correctness
 
@@ -103,9 +116,14 @@ connection immediately; already-written bytes stay on disk.
 
 ### 2.5 Retries
 
+Every download carries `urls[]` (`url = urls[0]`) — extra mirror sources for the
+same file. A retry rotates to the next source, so a dead mirror only costs one
+attempt; the probe walks the same list, so a file whose first host is down still
+downloads from the second.
+
 A segment failure is retried while it keeps making progress, with exponential
-backoff (`0.5 s · 2^n`, capped at 15 s, plus jitter) and a hard limit of 8
-consecutive failures without progress. HTTP status errors (404, 403, 5xx) surface
+backoff (`0.5 s · 2^n`, capped at 15 s, plus jitter) and a hard limit of `maxRetries`
+consecutive failures without progress (8 by default, per download). HTTP status errors (404, 403, 5xx) surface
 as friendly messages; transport errors are mapped through `describe_error()`
 (disk full, permission denied, DNS, timeout, connection reset…).
 
@@ -117,8 +135,14 @@ ordering means no task can still hold the file when the state is written.
 
 `SpeedLimiter` is a token bucket: capacity `max(rate/4, 64 KiB)`, refilled by
 elapsed time, and `consume(bytes)` sleeps the exact deficit when the bucket is
-empty. It is shared by every worker of every download, so the limit is global —
-`0` disables it. Changing the setting resets the bucket.
+empty. The bucket can never hold more than its capacity, so a chunk larger than
+that is paid in capacity-sized pieces — otherwise such a chunk could never be
+afforded and the worker would wait forever.
+
+Two limiters exist: one **global** (every worker of every download shares it) and
+one **per download** created on demand by `limiter_for(id, limit)` when the record
+carries its own `limit` (aria2's `--max-download-limit`). `0` disables a limiter;
+changing a limit resets its bucket.
 
 ### 2.7 Finishing safely
 
@@ -154,10 +178,10 @@ Everything is bound to loopback and unauthenticated by design.
 | `GET /api/health` | – | `{ok, name, version, engine}` |
 | `GET /api/state` | – | `{downloads, settings, system, stats}` |
 | `GET /api/downloads` | – | `{downloads, stats}` |
-| `POST /api/downloads` | `{url}` or `{urls: []}`, plus `dir`, `fileName`, `connections`, `checksum`, `checksumType`, `headers`, `start` | `{added, errors, downloads}` |
+| `POST /api/downloads` | `{url}` or `{urls: []}`, plus `dir`, `fileName`, `connections`, `checksum`, `checksumType`, `headers`, `start`, `mirrors[]`, `priority` (0-2), `limit` (bytes/s), `maxRetries` | `{added, errors, downloads}` |
 | `GET /api/downloads/:id` | – | one download |
 | `DELETE /api/downloads/:id?file=1` | – | `{ok, downloads}` |
-| `POST /api/downloads/:id/action` | `{action}`: `pause` `resume` `retry` `start` `cancel` `open` `reveal` | `{ok, download}` |
+| `POST /api/downloads/:id/action` | `{action}`: `pause` `resume` `retry` `start` `cancel` `open` `reveal`, plus `{action: "priority", value: 0-2}` and `{action: "limit", value: bytes/s}` | `{ok, download}` |
 | `POST /api/downloads/actions` | `{action}`: `pause-all` `resume-all` `clear-completed` | `{ok, downloads}` |
 | `GET` / `PATCH /api/settings` | patch of `downloadDir`, `maxConcurrent`, `connections`, `speedLimit`, `autoResume`, `notifyOnComplete`, `theme`, `accent` | `{settings, system}` |
 | `GET /api/system` | – | system info |
@@ -171,6 +195,11 @@ Everything is bound to loopback and unauthenticated by design.
 ```jsonc
 {
   "id": "…", "url": "…", "finalUrl": "…",
+  "urls": ["https://mirror-1/…", "https://mirror-2/…"],   // url = urls[0]
+  "category": "document",        // video audio image archive document program other
+  "priority": 0,                  // 0 high, 1 normal, 2 low
+  "limit": 0,                     // per-download bytes/s, 0 = global limit
+  "maxRetries": 8,
   "fileName": "report final.pdf", "dir": "/home/me/Downloads/GetWort",
   "filePath": "…/report final.pdf", "partPath": "…/report final.pdf.getwort.part",
   "size": 17122494, "downloaded": 8192000,
@@ -207,10 +236,12 @@ data: {"type":"notify","title":"Download complete","body":"…"}
   `/api/events` applies events to the state. `EventSource` reconnects on its own;
   the UI shows "Reconnecting…" when the engine goes away.
 - `App.tsx` — layout, drag & drop, paste, keyboard shortcuts.
-- `components/` — `Sidebar` (filters + totals), `Toolbar` (search, bulk actions),
-  `DownloadList`/`DownloadRow` (progress, speed, actions), `DetailsPanel`
-  (segment map, speed graph, metadata), `AddDownloadModal`, `SettingsModal`,
-  `FolderPicker`, `Toast`.
+- `components/` — `Sidebar` (status filters, totals, file-type filters with live
+  counts), `Toolbar` (search, bulk actions), `DownloadList`/`DownloadRow`
+  (progress, speed, priority/limit/mirror chips, actions), `DetailsPanel` (segment
+  map, speed graph, queue & speed controls, metadata), `AddDownloadModal`
+  (batch URLs, priority, per-file limit, mirrors), `SettingsModal`, `FolderPicker`,
+  `Toast`.
 - The UI is a static single-page app: no server-side rendering, no globals, and
   all URLs are relative (`/api/...`) so the same build works in a browser, behind
   the Tauri window, or behind the dev proxy.
@@ -235,22 +266,32 @@ and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 | `Engine · tests` | `cargo test -p getwort-engine --all-targets` on Ubuntu |
 | `App · compile` | `cargo check -p getwort-app` on Ubuntu **and** Windows (Tauri needs real system webview headers) |
 | `UI · typecheck + build` | `npm ci`, `npm run typecheck`, `npm run build`, then fails if the committed `web/dist` is stale |
-| `Installers` | on `v*` tags: `cargo tauri build` on both OSes, artifacts uploaded |
+| `Installers` | on `v*` tags or `workflow_dispatch`: `cargo tauri build` on both OSes, artifacts uploaded |
 
 Unit tests cover filename sanitising, `Content-Range`/`Content-Disposition`
 parsing, percent decoding, byte formatting, segment planning (unknown size,
-balanced splits, 512 KiB minimum, single-stream fallback), state persistence and
-hex encoding.
+balanced splits, 512 KiB minimum, single-stream fallback), work stealing
+(`claim_from` never overlaps, never goes below the floor, and still tiles the
+file), categories, state persistence and hex encoding.
+
+`engine/tests/engine.rs` is end-to-end: it starts a real `axum` source server on
+a random port (ranges, ETag, redirects, a mirror that 500s) and drives the public
+`Shared` API — multi-connection download with byte-for-byte verification,
+pause/resume, checksum verification and mismatch, mirror fallback when the first
+source dies, priority ordering under `maxConcurrent: 1`, a per-download limit that
+only throttles that file, and a worker-pool run that proves every byte is written
+exactly once.
 
 When a job fails, CI posts the tail of the compiler output as a pull-request
 comment, so the failure is readable from the PR instead of only in the logs.
 
 ## 7. Limits and next steps
 
-- Segmentation is **static**: ranges are decided once per download. Prism's
-  dynamic work-stealing (splitting a slow segment when another finishes) is the
-  next engine improvement.
-- No FTP, no HLS/DASH, no BitTorrent yet.
+- Segmentation starts from a fixed plan and grows by halving the largest range;
+  it never merges two slow ranges back together, and stealing stops at 512 KiB.
+- Mirrors must serve the same bytes (no per-chunk checksums yet), so a mirror
+  that returns a different file is only caught by the final checksum.
+- No FTP, no HLS/DASH (m3u8 merge), no BitTorrent yet.
 - The API has no authentication; it is loopback-only on purpose. A browser
   extension bridge (like Prism's native messaging host) would need a bearer token.
 - `totalMemory`/`freeMemory` are reported as 0: reading them portably would need

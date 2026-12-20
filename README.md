@@ -68,10 +68,12 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 
 | | |
 |---|---|
-| ⚡ **حتى 32 اتصال** | كل ملف كيتقسم على segments و كل segment عندو اتصال بوحدو. |
+| ⚡ **حتى 32 اتصال** | كل ملف كيتقسم على segments، و الـ workers كيتسابقو: اللي كيخلص كياخد نص الـ segment لكبير (**work stealing**). |
 | ⏸ **Pause / Resume** | كيتوقف و كيكمل من نفس البلاصة، حتى إلا طفيت الحاسوب. |
-| 📋 **Queue** | تحدد شحال من تحميل يكون خدام ف نفس الوقت. |
-| 🚦 **تحديد السرعة** | حد للسرعة العام (MB/s) بـ token bucket. |
+| 📋 **Queue b أولويات** | High / Normal / Low + حد ديال التحميلات اللي خدامين ف نفس الوقت. |
+| 🚦 **تحديد السرعة** | حد عام، و حد خاص بكل ملف بوحدو (`--max-download-limit` بحال aria2). |
+| 🪞 **Mirrors** | تقدر تعطي نفس الملف من عند بزاف ديال السيرفرات؛ كيبدل بيناتهم إلا واحد طاح. |
+| 🗂 **Types** | تصفية حسب النوع (Video / Audio / Images / Archives / Documents / Programs…) |
 | ✅ **Checksum** | SHA-256 / SHA-1 / MD5 كيتأكد من الملف من بعد ما يكمل. |
 | 🔁 **Retry ذكي** | backoff + jitter، و كيكمل من نفس الـ offset. |
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
@@ -113,16 +115,19 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 
 ### Features
 
-- **Up to 32 parallel connections** per file, split into balanced byte ranges (never smaller than 512 KiB).
+- **Up to 32 parallel connections** per file with **work stealing**: the initial ranges (never smaller than 512 KiB) are a pool, and a worker that runs out of work splits the largest remaining range in half, so slow ranges get help instead of holding the download back.
+- **Mirror sources per file** (aria2 style): add extra URLs for the same file; every retry rotates to the next source.
+- **Priorities** (high / normal / low) for the queue, plus a **per-download speed limit** on top of the global one.
 - **Pause / resume without losing bytes** — segment offsets are checkpointed to disk, `If-Range` protects against changed files.
-- **Queue with a concurrency limit**, pause-all / resume-all, retry failed downloads.
-- **Global speed limit** (token bucket) applied per chunk, so it stays honest.
+- **Queue with a concurrency limit**, ordered by priority then age; pause-all / resume-all, retry failed downloads.
+- **Global and per-file speed limits** (token bucket) applied per chunk, so they stay honest even when a chunk is larger than the bucket.
+- **Categories by file type** (video, audio, image, archive, document, program) computed by the engine and used for the sidebar filters.
 - **Atomic finish**: everything is written to `<name>.getwort.part` and renamed to the final name only when complete.
 - **Checksum verification** (SHA-256, SHA-1, MD5) after the last byte.
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
-- **One binary** for the API and the UI: `getwort-server` works on a headless box too.
+- **One binary** for the API and the UI: `getwort-engine` works on a headless box too.
 
 ### Requirements
 
@@ -208,8 +213,8 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 |---|---|
 | `GET /api/health` | Liveness + version |
 | `GET /api/state` | Downloads, settings, system info, stats |
-| `POST /api/downloads` | Add one URL or a batch (`urls[]`, `dir`, `fileName`, `connections`, `checksum`, `start`) |
-| `POST /api/downloads/:id/action` | `pause`, `resume`, `retry`, `start`, `cancel`, `open`, `reveal` |
+| `POST /api/downloads` | Add one URL or a batch (`urls[]`, `dir`, `fileName`, `connections`, `checksum`, `start`, `mirrors[]`, `priority`, `limit`, `maxRetries`) |
+| `POST /api/downloads/:id/action` | `pause`, `resume`, `retry`, `start`, `cancel`, `open`, `reveal`, `priority` (`{value: 0-2}`), `limit` (`{value: bytes/s}`, 0 = global) |
 | `DELETE /api/downloads/:id?file=1` | Remove from the list, optionally delete the file |
 | `POST /api/downloads/actions` | `pause-all`, `resume-all`, `clear-completed` |
 | `GET`/`PATCH /api/settings` | Read or change settings |
@@ -226,7 +231,7 @@ getwort/
 │   └── src/
 │       ├── net.rs         shared reqwest client
 │       ├── probe.rs       1-byte range probe → size, ranges, filename
-│       ├── job.rs         one download: segments, retries, fsync + rename
+│       ├── job.rs         worker pool, work stealing, retries, fsync + rename
 │       ├── manager.rs     queue, scheduler, events, settings, OS integration
 │       ├── api.rs         REST + SSE + embedded static files (axum)
 │       ├── store.rs       crash-safe JSON persistence
@@ -244,7 +249,7 @@ getwort/
 cargo test -p getwort-engine
 ```
 
-The suite covers filename sanitising, header parsing, segment planning, the token bucket, state persistence and checksum helpers. CI runs it on every push and pull request.
+Unit tests cover filename sanitising, header parsing, segment planning and stealing, categories, state persistence and checksum helpers. End-to-end tests run a real axum source server and check the full pipeline: multi-connection downloads, pause/resume, checksum verification, mirror fallback, priority ordering, per-download limits and that the worker pool writes every byte exactly once. CI runs them on every push and pull request.
 
 ### Security notes
 
@@ -254,16 +259,16 @@ The suite covers filename sanitising, header parsing, segment planning, the toke
 
 ### Roadmap
 
-- Work-stealing dynamic segmentation (IDM-style mid-download splits)
 - FTP/FTPS and HLS/DASH segments
 - BitTorrent / magnet links
 - Browser extension + native messaging (like Prism's)
-- Per-download speed limits, scheduling windows, categories
+- Scheduling windows (start/stop hours) per queue
+- Metalink / chunk checksums
 - Arabic / French interface, tray icon and mini-window
 - macOS packaging
 
 ### Credits
 
-Design ideas and feature targets are inspired by [Prism](https://github.com/FortoGraphy/prism-download-manager) and the classic Internet Download Manager. This implementation is original: one Rust engine, one React UI, a thin Tauri shell.
+Design ideas and feature targets are inspired by [Prism](https://github.com/FortoGraphy/prism-download-manager) and the classic Internet Download Manager, and the feature set borrows from open-source download managers: [aria2](https://github.com/aria2/aria2) (work stealing, mirrors, per-download limits), [Gopeed](https://github.com/GopeedLab/gopeed) (categories, API-first design) and [AB Download Manager](https://github.com/amir1376/ab-download-manager) (priorities and queues). This implementation is original: one Rust engine, one React UI, a thin Tauri shell.
 
 MIT licensed — see [LICENSE](LICENSE).
