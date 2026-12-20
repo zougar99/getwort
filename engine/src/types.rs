@@ -36,7 +36,7 @@ impl Status {
 
 /// A byte range of the remote file. `end` is exclusive; `end == 0` means the
 /// server did not tell us the size and the stream defines the end.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub start: u64,
     pub end: u64,
@@ -56,7 +56,7 @@ pub fn default_retries() -> u32 {
     8
 }
 
-fn default_category() -> String {
+pub fn default_category() -> String {
     "other".to_string()
 }
 
