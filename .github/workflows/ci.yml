@@ -129,7 +129,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          find target/release/bundle -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.msi' \) > installers.txt || true
+          find target/release/bundle -type f \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.msi' \) \
+            ! -name 'linuxdeploy*' > installers.txt || true
           if [ ! -s installers.txt ]; then
             echo "no installer was produced on this runner"
             exit 0

@@ -180,6 +180,7 @@ Prebuilt binaries are attached to every [release](https://github.com/zougar99/ge
 | Linux (Debian/Ubuntu) | `GetWort_<version>_amd64.deb` | `sudo apt install ./GetWort_*.deb` — needs `libwebkit2gtk-4.1-0` |
 | Linux (any) | `GetWort_<version>_amd64.AppImage` | `chmod +x` and run, nothing to install |
 | Windows 10/11 | `GetWort_<version>_x64-setup.exe` | NSIS installer; WebView2 is preinstalled on current Windows |
+| Windows 10/11 | `GetWort_<version>_x64_en-US.msi` | Same build as an MSI, for `msiexec /i` deployments |
 
 The installers are built by CI on every `v*` tag (`.github/workflows/ci.yml`, job *Installers*) and uploaded to the matching release.
 
