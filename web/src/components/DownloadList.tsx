@@ -1,6 +1,7 @@
 import type { Download } from '../types';
 import { DownloadRow } from './DownloadRow';
 import { Download as DownloadIcon, Link, Plus, Search } from './Icons';
+import { useT } from '../i18n';
 
 interface Props {
   downloads: Download[];
@@ -23,29 +24,30 @@ export function DownloadList({
   checkedIds = [],
   onToggleCheck,
 }: Props) {
+  const t = useT();
   if (downloads.length === 0) {
     return (
       <div className="empty">
         <div className="empty-art">{hasAny ? <Search size={34} /> : <DownloadIcon size={34} />}</div>
-        <h2>{hasAny ? 'Nothing matches' : 'Your downloads live here'}</h2>
+        <h2>{hasAny ? t('empty.noMatch') : t('empty.title')}</h2>
         <p>
           {hasAny
-            ? `No download matches ${query ? `“${query}”` : 'this filter'}. Try another search or switch back to all downloads.`
-            : 'Paste a link and GetWort grabs it with up to 32 parallel connections, pauses when you want, and resumes exactly where it stopped.'}
+            ? `No download matches ${query ? `“${query}”` : 'this filter'}.`
+            : t('empty.body')}
         </p>
         {hasAny ? null : (
           <>
             <div className="empty-actions">
               <button className="btn btn-primary" onClick={onAdd} type="button">
                 <Plus size={16} />
-                Add a download
+                {t('empty.add')}
               </button>
             </div>
             <div className="empty-hint">
               <span>
-                <Link size={12} /> Paste a link anywhere
+                <Link size={12} /> {t('empty.hint.paste')}
               </span>
-              <span>Drop a link onto the window</span>
+              <span>{t('empty.hint.drop')}</span>
               <span>Ctrl + V</span>
             </div>
           </>

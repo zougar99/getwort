@@ -1,25 +1,66 @@
 {
   "manifest_version": 3,
   "name": "GetWort Download Manager",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Send downloads to the local GetWort engine: context menu, link grabber, optional take-over of the browser downloader, live badge.",
-  "permissions": ["contextMenus", "storage", "activeTab", "scripting", "downloads", "notifications", "alarms"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "GetWort" },
-  "options_ui": { "page": "options.html", "open_in_tab": true },
-  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting",
+    "downloads",
+    "notifications",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "GetWort"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
   "commands": {
     "send-current-page": {
-      "suggested_key": { "default": "Alt+Shift+D" },
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
       "description": "Download the current page with GetWort"
     },
     "grab-links": {
-      "suggested_key": { "default": "Alt+Shift+L" },
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
       "description": "Send every downloadable link on the page to GetWort"
     }
   },
   "browser_specific_settings": {
-    "gecko": { "id": "getwort@local", "strict_min_version": "121.0" }
-  }
+    "gecko": {
+      "id": "getwort@local",
+      "strict_min_version": "121.0"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "media.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
 }

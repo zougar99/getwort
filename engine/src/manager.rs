@@ -802,6 +802,11 @@ impl Shared {
         if let Some(value) = patch.get("turboMinutes").and_then(|value| value.as_u64()) {
             self.set_turbo(value);
         }
+        if let Some(value) = patch.get("language").and_then(|value| value.as_str()) {
+            if matches!(value, "en" | "ar" | "fr") {
+                settings.language = value.to_string();
+            }
+        }
         if let Some(value) = patch.get("rules") {
             if let Ok(rules) = serde_json::from_value::<Vec<crate::types::Rule>>(value.clone()) {
                 settings.rules = rules.into_iter().take(50).collect();

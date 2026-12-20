@@ -12,6 +12,7 @@ import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
 import { Toasts } from './components/Toasts';
 import { hasSyntax, matchDownload, parseQuery } from './search';
+import { isRtl, resolveLang, useT } from './i18n';
 import {
   Command as CommandIcon,
   Download as DownloadIcon,
@@ -43,6 +44,7 @@ function computeStats(downloads: Download[]): Stats {
 
 export default function App() {
   const { downloads, settings, system, connected, ready } = useApp();
+  const t = useT();
   const [filter, setFilter] = useState<Filter>('all');
   const [category, setCategory] = useState<FileKind | null>(null);
   const [view, setView] = useState<'list' | 'stats'>('list');
@@ -91,6 +93,14 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.accent = settings?.accent ?? 'violet';
   }, [settings?.accent]);
+
+  // Language: Arabic flips the whole layout to right-to-left.
+  useEffect(() => {
+    const lang = resolveLang(settings?.language);
+    document.documentElement.lang = lang;
+    document.documentElement.dir = isRtl(lang) ? 'rtl' : 'ltr';
+    localStorage.setItem('getwort.lang', lang);
+  }, [settings?.language]);
 
   // The engine keeps the schedule window in UTC; hand it our offset once.
   useEffect(() => {
@@ -363,8 +373,8 @@ export default function App() {
         <div className="empty-art">
           <Logo size={44} />
         </div>
-        <h2>Starting GetWort</h2>
-        <p>Waking up the download engine…</p>
+        <h2>{t('app.starting')}</h2>
+        <p>{t('app.waking')}</p>
       </div>
     );
   }
@@ -392,8 +402,8 @@ export default function App() {
             <>
               <header className="topbar">
                 <div className="page-head">
-                  <h1 className="page-title">Statistics</h1>
-                  <span className="page-sub">Everything GetWort has pulled down on this machine</span>
+                  <h1 className="page-title">{t('stats.title')}</h1>
+                  <span className="page-sub">{t('stats.sub')}</span>
                 </div>
                 <span className="spacer" />
               </header>
@@ -441,27 +451,27 @@ export default function App() {
                 role="status"
               >
                 <Wifi size={15} style={{ color: 'var(--danger)' }} />
-                <span className="hint-text">
-                  Reconnecting to the GetWort engine… downloads keep running on the server.
-                </span>
+                <span className="hint-text">{t('common.offline')}</span>
               </div>
             ) : null}
 
             {checked.length > 0 ? (
               <div className="bulk-bar" role="region" aria-label="Bulk actions">
-                <span className="bulk-count">{checked.length} selected</span>
+                <span className="bulk-count">
+                  {checked.length} {t('common.selected')}
+                </span>
                 <div className="bulk-actions">
                   <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'pause')} type="button">
                     <Pause size={13} />
-                    Pause
+                    {t('common.pause')}
                   </button>
                   <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'resume')} type="button">
                     <Play size={13} />
-                    Resume
+                    {t('common.resume')}
                   </button>
                   <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'retry')} type="button">
                     <Refresh size={13} />
-                    Retry
+                    {t('common.retry')}
                   </button>
                   <select
                     className="input mono select-inline"
@@ -492,7 +502,7 @@ export default function App() {
                     type="button"
                   >
                     <Trash size={13} />
-                    Remove
+                    {t('common.remove')}
                   </button>
                 </div>
                 <button
@@ -546,8 +556,8 @@ export default function App() {
         <div className="drop-overlay">
           <div className="drop-card">
             <DownloadIcon size={34} />
-            <h3>Drop the link to download it</h3>
-            <p>GetWort will grab it with every connection it can get.</p>
+            <h3>{t('drop.title')}</h3>
+            <p>{t('drop.body')}</p>
           </div>
         </div>
       ) : null}

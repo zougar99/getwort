@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { LinkCheck, LogLine, Settings, SystemInfo, UpdateReport } from '../types';
+import type { LinkCheck, LogLine, Rule, Settings, SystemInfo, UpdateReport } from '../types';
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
 import { api } from '../api';
+import { LANGUAGES, useT } from '../i18n';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
 import {
@@ -11,6 +12,7 @@ import {
   Copy,
   Download,
   External,
+  Filter,
   Folder,
   Globe,
   HardDrive,
@@ -51,7 +53,8 @@ type SectionId =
   | 'browser'
   | 'data'
   | 'tools'
-  | 'about';
+  | 'about'
+  | 'rules';
 
 interface Section {
   id: SectionId;
@@ -86,6 +89,14 @@ const SECTIONS: Section[] = [
     title: 'Downloads',
     subtitle: 'What happens when a link is added, and how files are stored.',
     keywords: 'auto sort folders duplicate retries clipboard watch notifications',
+  },
+  {
+    id: 'rules',
+    label: 'Rules',
+    icon: <Filter size={15} />,
+    title: 'Rules',
+    subtitle: 'Route downloads by host, name or extension — the first match wins.',
+    keywords: 'rules packagizer route host extension folder priority limit pattern automation',
   },
   {
     id: 'speed',
@@ -195,6 +206,7 @@ function Switch({ checked, onChange, label }: { checked: boolean; onChange: (val
 }
 
 export function SettingsModal({ settings, system, onClose }: Props) {
+  const t = useT();
   const [section, setSection] = useState<SectionId>('general');
   const [query, setQuery] = useState('');
   const [dir, setDir] = useState(settings.downloadDir);
@@ -220,6 +232,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [hashBusy, setHashBusy] = useState(false);
   const [hashResult, setHashResult] = useState('');
   const [logs, setLogs] = useState<LogLine[]>([]);
+  const [rules, setRules] = useState<Rule[]>(settings.rules ?? []);
   const [now, setNow] = useState(() => Date.now());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirty = useRef(false);
@@ -289,6 +302,15 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, [section]);
 
   const turboLeft = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - now) / 60_000)) : 0;
+
+  const saveRules = (next: Rule[]) => {
+    setRules(next);
+    change({ rules: next });
+  };
+
+  const updateRule = (index: number, patch: Partial<Rule>) => {
+    saveRules(rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)));
+  };
 
   const runLinkCheck = async () => {
     if (!checkUrl.trim()) return;
@@ -393,7 +415,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
         onClose={onClose}
         width={1040}
         className="settings-modal"
-        label="Settings"
+        label={t('settings.title')}
       >
         <div className="settings-shell">
           <aside className="settings-nav" aria-label="Settings sections">
@@ -401,8 +423,8 @@ export function SettingsModal({ settings, system, onClose }: Props) {
               <Search size={14} />
               <input
                 value={query}
-                placeholder="Search settings"
-                aria-label="Search settings"
+                placeholder={t('settings.search')}
+                aria-label={t('settings.search')}
                 onChange={(event) => setQuery(event.target.value)}
               />
               {query ? (
@@ -426,19 +448,19 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     type="button"
                   >
                     {entry.icon}
-                    <span>{entry.label}</span>
+                    <span>{t(`section.${entry.id}`)}</span>
                   </button>
                 ))
               )}
             </div>
             <div className="settings-nav-foot">
-              <span className="hint-text">Saved automatically</span>
+              <span className="hint-text">{t('settings.saved')}</span>
             </div>
           </aside>
 
           <div className="settings-content">
             <header className="settings-content-head">
-              <h3>{active.title}</h3>
+              <h3>{t(`section.${active.id}`)}</h3>
               <p>{active.subtitle}</p>
             </header>
 
@@ -539,6 +561,28 @@ export function SettingsModal({ settings, system, onClose }: Props) {
             {section === 'appearance' ? (
               <>
                 <div className="settings-card">
+                  <div className="card-title">Language</div>
+                  <div className="language-row">
+                    {LANGUAGES.map((entry) => (
+                      <button
+                        key={entry.id}
+                        className={`language-tile${settings.language === entry.id ? ' active' : ''}`}
+                        onClick={() => change({ language: entry.id })}
+                        aria-pressed={settings.language === entry.id}
+                        type="button"
+                      >
+                        <span className="language-native">{entry.native}</span>
+                        <span className="language-label">{entry.label}</span>
+                        {entry.rtl ? <span className="language-tag">RTL</span> : null}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="card-note">
+                    Arabic flips the whole interface to right-to-left (sidebar, lists, dialogs). It applies immediately.
+                  </div>
+                </div>
+
+                <div className="settings-card">
                   <div className="card-title">Theme</div>
                   <div className="theme-tiles" role="radiogroup" aria-label="Theme">
                     {(['light', 'dark', 'system'] as const).map((option) => (
@@ -636,6 +680,31 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       label="Sort downloads into folders"
                     />
                   </Row>
+                  <Row
+                    title="Keep free space"
+                    description="Stop starting new downloads when the disk drops below this. Empty or 0 = no guard."
+                  >
+                    <div className="input-suffix">
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        step={1}
+                        aria-label="Minimum free disk space in gigabytes"
+                        placeholder="off"
+                        value={settings.minFreeDisk ? Math.round(settings.minFreeDisk / 1_073_741_824) : ''}
+                        onChange={(event) =>
+                          change({
+                            minFreeDisk:
+                              event.target.value === ''
+                                ? 0
+                                : Math.round(Number(event.target.value) * 1_073_741_824),
+                          })
+                        }
+                      />
+                      <span>GB</span>
+                    </div>
+                  </Row>
                 </div>
 
                 <div className="settings-card">
@@ -658,6 +727,140 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     </div>
                   </Row>
                 </div>
+              </>
+            ) : null}
+
+            {section === 'rules' ? (
+              <>
+                <div className="settings-card">
+                  <div className="card-title">How it works</div>
+                  <div className="card-note">
+                    Rules run when a link is added, top to bottom. The <b>field</b> is matched as a
+                    case-insensitive substring — <span className="mono">host:github.com</span>,{' '}
+                    <span className="mono">ext:mkv</span>, <span className="mono">name:ubuntu</span> — and{' '}
+                    <span className="mono">*</span> works as a wildcard. Fields you leave empty keep the normal
+                    behaviour.
+                  </div>
+                </div>
+
+                {rules.length === 0 ? (
+                  <div className="settings-card">
+                    <div className="card-note">No rules yet. Add one to send, say, every <span className="mono">.mkv</span> to a media drive with a slower limit.</div>
+                  </div>
+                ) : null}
+
+                {rules.map((rule, index) => (
+                  <div className="settings-card rule-card" key={`rule-${index}`}>
+                    <div className="rule-head">
+                      <Switch
+                        checked={rule.enabled}
+                        onChange={(value) => updateRule(index, { enabled: value })}
+                        label={`Rule ${index + 1} enabled`}
+                      />
+                      <select
+                        className="input mono select-inline"
+                        aria-label="Field"
+                        value={rule.field}
+                        onChange={(event) => updateRule(index, { field: event.target.value as Rule['field'] })}
+                      >
+                        <option value="host">host</option>
+                        <option value="url">url</option>
+                        <option value="name">name</option>
+                        <option value="ext">ext</option>
+                      </select>
+                      <input
+                        className="input mono"
+                        placeholder="github.com, mkv, ubuntu*"
+                        value={rule.pattern}
+                        aria-label="Pattern"
+                        onChange={(event) => updateRule(index, { pattern: event.target.value })}
+                      />
+                      <button
+                        className="icon-btn danger"
+                        aria-label={`Delete rule ${index + 1}`}
+                        title="Delete this rule"
+                        type="button"
+                        onClick={() => saveRules(rules.filter((_, position) => position !== index))}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+
+                    <div className="rule-grid">
+                      <label className="rule-field">
+                        <span className="field-label">Save to (empty = default)</span>
+                        <input
+                          className="input mono"
+                          placeholder="/mnt/media/video"
+                          value={rule.dir}
+                          onChange={(event) => updateRule(index, { dir: event.target.value })}
+                        />
+                      </label>
+                      <label className="rule-field">
+                        <span className="field-label">Priority</span>
+                        <select
+                          className="input"
+                          value={rule.priority ?? ''}
+                          onChange={(event) =>
+                            updateRule(index, {
+                              priority: event.target.value === '' ? null : Number(event.target.value),
+                            })
+                          }
+                        >
+                          <option value="">Keep</option>
+                          <option value="0">High</option>
+                          <option value="1">Normal</option>
+                          <option value="2">Low</option>
+                        </select>
+                      </label>
+                      <label className="rule-field">
+                        <span className="field-label">Limit (MB/s)</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={0}
+                          step={0.5}
+                          placeholder="0 = global"
+                          value={rule.limit ? rule.limit / 1_048_576 : ''}
+                          onChange={(event) =>
+                            updateRule(index, {
+                              limit: event.target.value === '' ? null : Math.round(Number(event.target.value) * 1_048_576),
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="rule-field">
+                        <span className="field-label">Connections</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={32}
+                          placeholder="default"
+                          value={rule.connections ?? ''}
+                          onChange={(event) =>
+                            updateRule(index, {
+                              connections: event.target.value === '' ? null : Number(event.target.value),
+                            })
+                          }
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
+
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() =>
+                    saveRules([
+                      ...rules,
+                      { enabled: true, field: 'host', pattern: '', dir: '', priority: null, limit: null, connections: null },
+                    ])
+                  }
+                >
+                  Add a rule
+                </button>
               </>
             ) : null}
 

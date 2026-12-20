@@ -1,6 +1,7 @@
 import type { Filter, Stats, SystemInfo } from '../types';
 import type { FileKind } from '../format';
-import { CATEGORY_LABELS, formatBytes } from '../format';
+import { formatBytes } from '../format';
+import { useT } from '../i18n';
 import {
   Alert,
   App as AppIcon,
@@ -37,14 +38,25 @@ interface Props {
   onSettings: () => void;
 }
 
-const ITEMS: { id: Filter; label: string; icon: typeof Download; count: (stats: Stats) => number }[] = [
-  { id: 'all', label: 'All downloads', icon: Download, count: (stats) => stats.total },
-  { id: 'active', label: 'Downloading', icon: Zap, count: (stats) => stats.active },
-  { id: 'queued', label: 'Queued', icon: Clock, count: (stats) => stats.queued },
-  { id: 'completed', label: 'Completed', icon: Check, count: (stats) => stats.completed },
-  { id: 'paused', label: 'Paused', icon: Pause, count: (stats) => stats.paused },
-  { id: 'failed', label: 'Failed', icon: Alert, count: (stats) => stats.failed },
+const ITEMS: { id: Filter; key: string; icon: typeof Download; count: (stats: Stats) => number }[] = [
+  { id: 'all', key: 'nav.all', icon: Download, count: (stats) => stats.total },
+  { id: 'active', key: 'nav.active', icon: Zap, count: (stats) => stats.active },
+  { id: 'queued', key: 'nav.queued', icon: Clock, count: (stats) => stats.queued },
+  { id: 'completed', key: 'nav.completed', icon: Check, count: (stats) => stats.completed },
+  { id: 'paused', key: 'nav.paused', icon: Pause, count: (stats) => stats.paused },
+  { id: 'failed', key: 'nav.failed', icon: Alert, count: (stats) => stats.failed },
 ];
+
+const KIND_KEYS: Record<FileKind, string> = {
+  video: 'kind.video',
+  audio: 'kind.audio',
+  image: 'kind.image',
+  archive: 'kind.archive',
+  document: 'kind.document',
+  code: 'kind.code',
+  app: 'kind.program',
+  file: 'kind.file',
+};
 
 const CATEGORY_ICONS: Record<FileKind, typeof Download> = {
   video: Video,
@@ -71,6 +83,7 @@ export function Sidebar({
   onAdd,
   onSettings,
 }: Props) {
+  const t = useT();
   const used = system && system.totalDisk > 0 ? 1 - system.freeDisk / system.totalDisk : 0;
 
   return (
@@ -81,20 +94,20 @@ export function Sidebar({
           <span className="brand-name">
             Get<span>Wort</span>
           </span>
-          <span className="brand-tag">download manager</span>
+          <span className="brand-tag">{t('brand.tagline')}</span>
         </div>
       </div>
 
-      <button className="new-btn" onClick={onAdd} type="button" title="New download (Ctrl + N)">
+      <button className="new-btn" onClick={onAdd} type="button" title={`${t('nav.new')} (Ctrl + N)`}>
         <span className="icon">
           <Plus size={15} />
         </span>
-        <span>New download</span>
+        <span>{t('nav.new')}</span>
         <kbd>Ctrl N</kbd>
       </button>
 
       <nav className="nav" aria-label="Filters">
-        <div className="nav-label">Library</div>
+        <div className="nav-label">{t('nav.library')}</div>
         {ITEMS.map((item) => {
           const Icon = item.icon;
           const count = item.count(stats);
@@ -112,7 +125,7 @@ export function Sidebar({
               type="button"
             >
               <Icon size={16} />
-              <span>{item.label}</span>
+              <span>{t(item.key)}</span>
               {item.id === 'active' && count > 0 ? <i className="nav-dot" /> : <span className="nav-count">{count}</span>}
             </button>
           );
@@ -125,13 +138,13 @@ export function Sidebar({
           type="button"
         >
           <Sparkle size={16} />
-          <span>Statistics</span>
+          <span>{t('nav.stats')}</span>
         </button>
 
         {categories.length > 0 ? (
           <>
             <div className="nav-label" style={{ marginTop: 14 }}>
-              Types
+              {t('nav.types')}
             </div>
             {categories.map((entry) => {
               const Icon = CATEGORY_ICONS[entry.kind] ?? File;
@@ -148,7 +161,7 @@ export function Sidebar({
                   type="button"
                 >
                   <Icon size={16} />
-                  <span>{CATEGORY_LABELS[entry.kind]}</span>
+                  <span>{t(KIND_KEYS[entry.kind] ?? 'kind.file')}</span>
                   <span className="nav-count">{entry.count}</span>
                 </button>
               );
@@ -160,21 +173,21 @@ export function Sidebar({
       <div className="storage-card">
         <div className="storage-top">
           <HardDrive size={14} />
-          <span>Storage</span>
+          <span>{t('nav.storage')}</span>
         </div>
         <div className="storage-bar">
           <div className="storage-fill" style={{ width: `${Math.min(100, Math.max(2, used * 100))}%` }} />
         </div>
         <div className="storage-text">
-          <span>{system ? `${formatBytes(system.freeDisk)} free` : '—'}</span>
-          <span>{system ? `of ${formatBytes(system.totalDisk)}` : ''}</span>
+          <span>{system ? `${formatBytes(system.freeDisk)} ${t('nav.free')}` : '—'}</span>
+          <span>{system ? `${t('nav.of')} ${formatBytes(system.totalDisk)}` : ''}</span>
         </div>
       </div>
 
       <div className="sidebar-footer">
         <button className="btn btn-ghost btn-sm" onClick={onSettings} type="button">
           <Settings size={16} />
-          <span>Settings</span>
+          <span>{t('nav.settings')}</span>
         </button>
         <span className="conn" title={connected ? 'Connected to the engine' : 'Reconnecting to the engine…'}>
           <i className={`conn-dot${connected ? '' : ' off'}`} />

@@ -83,6 +83,19 @@ export interface Settings {
   lowSpeedLimit: number;
   lowSpeedSeconds: number;
   lowSpeedAction: 'pause' | 'retry';
+  rules: Rule[];
+  minFreeDisk: number;
+  language: 'en' | 'ar' | 'fr';
+}
+
+export interface Rule {
+  enabled: boolean;
+  field: 'url' | 'host' | 'name' | 'ext';
+  pattern: string;
+  dir: string;
+  priority?: number | null;
+  limit?: number | null;
+  connections?: number | null;
 }
 
 export interface SpeedSample {

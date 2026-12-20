@@ -80,6 +80,10 @@ pub fn default_true() -> bool {
     true
 }
 
+pub fn default_language() -> String {
+    "en".to_string()
+}
+
 /// One "packagizer" rule: when the URL or the file name matches, override the
 /// folder, priority, limit or connection count for that download.
 ///
@@ -229,6 +233,9 @@ pub struct Settings {
     /// free (0 = no guard). Protects big queues on small disks.
     #[serde(default)]
     pub min_free_disk: u64,
+    /// UI language: `en`, `ar` (right-to-left) or `fr`.
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -261,6 +268,7 @@ impl Default for Settings {
             low_speed_action: default_low_speed_action(),
             rules: Vec::new(),
             min_free_disk: 0,
+            language: default_language(),
         }
     }
 }

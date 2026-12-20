@@ -11,6 +11,8 @@ async function load() {
     priority: 1,
     notify: true,
     batchLimit: 50,
+    mediaButton: true,
+    blockedSites: '',
   });
   $('port').value = stored.port;
   $('dir').value = stored.dir;
@@ -20,6 +22,8 @@ async function load() {
   $('extensions').value = stored.extensions;
   $('priority').value = String(stored.priority);
   $('notify').checked = stored.notify;
+  $('mediaButton').checked = stored.mediaButton;
+  $('blockedSites').value = stored.blockedSites;
   $('batchLimit').value = stored.batchLimit;
 }
 
@@ -44,6 +48,8 @@ $('save').addEventListener('click', async () => {
     extensions: $('extensions').value.trim(),
     priority: Number($('priority').value),
     notify: $('notify').checked,
+    mediaButton: $('mediaButton').checked,
+    blockedSites: $('blockedSites').value.trim(),
     batchLimit: Math.max(1, Number($('batchLimit').value) || 50),
   });
   $('status').textContent = 'saved';
