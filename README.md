@@ -127,6 +127,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 | ![Rules](docs/screenshots/settings-rules.png) | ![Arabic interface](docs/screenshots/arabic.png) |
 | ![Watchers](docs/screenshots/settings-watchers.png) | ![API access](docs/screenshots/settings-security.png) |
 | ![Upload after finishing](docs/screenshots/settings-upload.png) | ![Mini widget](docs/screenshots/mini-widget.png) |
+| ![Pairing code](docs/screenshots/settings-pairing.png) | ![Finished](docs/screenshots/finished.png) |
+| ![Host totals](docs/screenshots/stats-hosts.png) | ![Webhook](docs/screenshots/settings-webhook.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 

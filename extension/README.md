@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.5.0**.
+Current version: **1.6.0**.
 
 ## Build the store packages
 
@@ -14,10 +14,29 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.5.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.5.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.6.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.6.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
+
+## Pairing with the engine
+
+Port scanning alone cannot tell GetWort from anything else listening on
+`127.0.0.1`, and pasting a 32-character token by hand is a step people skip. So:
+
+1. the engine answers `/api/health` with `app: "getwort"`, `tokenRequired` and
+   `pairing` — the extension only adopts a port whose answer says `getwort`
+   (older engines: `name`), and never a stranger's HTTP server;
+2. **GetWort → Settings → Browser integration** shows an 8-character **pairing
+   code** (no `0/O/1/I`, readable out loud) with *Copy code* and *New code*;
+3. paste it into **extension options → Pairing → Pair**: the extension calls
+   `POST /api/pair` and stores the API token it gets back, then sends
+   `Authorization: Bearer …` on every request. *Forget* drops the token.
+
+A `401` from the engine sets an `unauthorized` flag: the popup then says
+**“engine :5178 — needs pairing”** instead of showing a queue it cannot read, and
+the options page says what to do. Nothing is written to disk on the extension
+side beyond `chrome.storage.local`.
 
 ## Publish to addons.mozilla.org
 
@@ -39,7 +58,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.5.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.6.0-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.
@@ -50,7 +69,8 @@ add-on.
 
 1. `chrome://extensions` → enable **Developer mode**.
 2. **Load unpacked** → select this `extension/` folder.
-3. Open the extension's **Options** and set the engine port.
+3. Open the extension's **Options**, press **Find my engine**, then paste the
+   pairing code from the app if the engine asks for one.
 
 **Firefox**
 
