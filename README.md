@@ -217,7 +217,7 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
-Settings live in `state.json` and are editable from the UI: folder, concurrency, connections, global and scheduled speed limits, proxy, User-Agent, retry budget, auto-sort, duplicate check, clipboard watch, post-download command, shutdown-when-done, theme and accent.
+Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states.
 
 ### How it works
 

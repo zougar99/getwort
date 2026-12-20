@@ -10,9 +10,10 @@ interface ModalProps {
   onClose: () => void;
   width?: number;
   label?: string;
+  className?: string;
 }
 
-export function Modal({ title, subtitle, icon, children, footer, onClose, width, label }: ModalProps) {
+export function Modal({ title, subtitle, icon, children, footer, onClose, width, label, className }: ModalProps) {
   const ref = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -45,7 +46,7 @@ export function Modal({ title, subtitle, icon, children, footer, onClose, width,
       }}
     >
       <div
-        className="modal"
+        className={`modal${className ? ` ${className}` : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={label ?? title}

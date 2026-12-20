@@ -268,6 +268,11 @@ adds CORS headers for `chrome-extension://`, `moz-extension://` and
   `/api/events` applies events to the state. `EventSource` reconnects on its own;
   the UI shows "Reconnecting…" when the engine goes away.
 - `App.tsx` — layout, drag & drop, paste, keyboard shortcuts.
+- **Settings** is a two-pane dialog modelled on Prism: a searchable section list
+  (`SECTIONS` in `SettingsModal.tsx`, each with keywords so "proxy" finds
+  *Connection*) on the left and grouped cards of rows on the right. Every control
+  writes through `actions.updateSettings`, and sliders are debounced 320 ms so
+  dragging one does not spam the engine.
 - `components/` — `Sidebar` (status filters, totals, file-type filters, statistics
   entry), `Toolbar` (search, bulk actions), `DownloadList`/`DownloadRow`
   (progress, speed, priority/limit/mirror chips, actions), `DetailsPanel` (segment
