@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { Settings, SystemInfo } from '../types';
-import { formatBytes } from '../format';
-import { actions } from '../store';
+import type { LinkCheck, LogLine, Settings, SystemInfo, UpdateReport } from '../types';
+import { formatBytes, timeAgo } from '../format';
+import { actions, pushToast } from '../store';
+import { api } from '../api';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
 import {
+  Check,
   Clock,
+  Copy,
   Download,
   External,
   Folder,
@@ -17,7 +20,7 @@ import {
   Search,
   Server,
   Settings as SettingsIcon,
-  Wifi,
+  Sliders,
   X,
   Zap,
 } from './Icons';
@@ -47,6 +50,7 @@ type SectionId =
   | 'automation'
   | 'browser'
   | 'data'
+  | 'tools'
   | 'about';
 
 interface Section {
@@ -132,6 +136,14 @@ const SECTIONS: Section[] = [
     keywords: 'import export json aria2 backup state',
   },
   {
+    id: 'tools',
+    label: 'Tools',
+    icon: <Sliders size={15} />,
+    title: 'Tools',
+    subtitle: 'Small utilities that save a trip to the terminal.',
+    keywords: 'hash checksum md5 sha1 sha256 link check probe cleanup part logs diagnostics',
+  },
+  {
     id: 'about',
     label: 'About',
     icon: <Server size={15} />,
@@ -159,6 +171,14 @@ function Row({
       <div className="row-control">{children}</div>
     </div>
   );
+}
+
+function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  const hours = Math.floor(seconds / 3600);
+  return `${hours}h ${Math.round((seconds % 3600) / 60)}m`;
 }
 
 function Switch({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
@@ -190,6 +210,17 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [scheduleLimitMb, setScheduleLimitMb] = useState(
     settings.scheduleLimit > 0 ? Number((settings.scheduleLimit / (1024 * 1024)).toFixed(1)) : 1,
   );
+  const [update, setUpdate] = useState<UpdateReport | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [checkUrl, setCheckUrl] = useState('');
+  const [checkingLink, setCheckingLink] = useState(false);
+  const [linkResult, setLinkResult] = useState<LinkCheck | null>(null);
+  const [hashPath, setHashPath] = useState('');
+  const [hashAlgo, setHashAlgo] = useState<'sha256' | 'sha1' | 'md5'>('sha256');
+  const [hashBusy, setHashBusy] = useState(false);
+  const [hashResult, setHashResult] = useState('');
+  const [logs, setLogs] = useState<LogLine[]>([]);
+  const [now, setNow] = useState(() => Date.now());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirty = useRef(false);
 
@@ -230,6 +261,95 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
   const change = (patch: Partial<Settings>) => {
     void actions.updateSettings(patch);
+  };
+
+  // Turbo countdown + the activity list only matter on their own sections.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (section !== 'tools') return;
+    let alive = true;
+    const load = () => {
+      api
+        .logs()
+        .then((result) => {
+          if (alive) setLogs([...result.logs].reverse().slice(0, 40));
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 4000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [section]);
+
+  const turboLeft = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - now) / 60_000)) : 0;
+
+  const runLinkCheck = async () => {
+    if (!checkUrl.trim()) return;
+    setCheckingLink(true);
+    try {
+      setLinkResult(await api.checkLink(checkUrl.trim()));
+    } catch (error) {
+      pushToast((error as Error).message, 'error');
+    } finally {
+      setCheckingLink(false);
+    }
+  };
+
+  const runHash = async () => {
+    if (!hashPath.trim()) return;
+    setHashBusy(true);
+    try {
+      const result = await api.hashFile(hashPath.trim(), hashAlgo);
+      setHashResult(result.hash);
+    } catch (error) {
+      pushToast((error as Error).message, 'error');
+      setHashResult('');
+    } finally {
+      setHashBusy(false);
+    }
+  };
+
+  const runUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    try {
+      setUpdate(await api.update());
+    } catch (error) {
+      pushToast((error as Error).message, 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const openUrl = (url: string) => {
+    void actions.openTarget('url', url).then((result) => {
+      if (!result) window.open(url, '_blank', 'noopener');
+    });
+  };
+
+  const copyDiagnostics = async () => {
+    const report = [
+      `GetWort ${system?.version ?? '?'} (${system?.engine ?? 'engine'})`,
+      `platform: ${system?.platform ?? '?'} ${system?.arch ?? '?'} · host: ${system?.hostname ?? '?'} · cpus: ${system?.cpuCount ?? '?'}`,
+      `desktop: ${system?.desktop ? 'yes' : 'no (browser)'} · uptime: ${system?.uptime ?? 0}s`,
+      `data: ${system?.dataDir ?? '?'}`,
+      `downloads: ${system?.downloadDir ?? '?'}`,
+      `connections/file: ${settings.connections} · concurrent: ${settings.maxConcurrent} · limit: ${settings.speedLimit}`,
+      '',
+      ...logs.slice(0, 10).map((line) => `${new Date(line.at).toISOString()} [${line.level}] ${line.message}`),
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(report);
+      pushToast('Diagnostics copied to the clipboard', 'success');
+    } catch {
+      pushToast('Could not access the clipboard', 'error');
+    }
   };
 
   const matches = useMemo(() => {
@@ -547,7 +667,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-title">Global limit</div>
                   <Row
                     title="Limit download speed"
-                    description="Keeps bandwidth free for calls, games and streams. Each file can still have a lower limit of its own."
+                    description="Keeps bandwidth free for calls, games and streams. A single file can still have a lower limit of its own."
                   >
                     <Switch
                       checked={limitMb > 0}
@@ -560,33 +680,131 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     />
                   </Row>
                   {limitMb > 0 ? (
-                    <Row title="Maximum speed" description="Applied to the sum of every connection.">
-                      <div className="slider-row compact">
-                        <input
-                          type="range"
-                          min={0.5}
-                          max={50}
-                          step={0.5}
-                          value={limitMb}
-                          aria-label="Speed limit"
-                          onChange={(event) => {
-                            dirty.current = true;
-                            setLimitMb(Number(event.target.value));
-                          }}
-                          style={{ ['--fill' as string]: `${((limitMb - 0.5) / 49.5) * 100}%` }}
-                        />
-                        <span className="slider-value">{limitMb.toFixed(1)} MB/s</span>
+                    <>
+                      <Row title="Maximum speed" description="Applied to the sum of every connection.">
+                        <div className="slider-row compact">
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={50}
+                            step={0.5}
+                            value={limitMb}
+                            aria-label="Speed limit"
+                            onChange={(event) => {
+                              dirty.current = true;
+                              setLimitMb(Number(event.target.value));
+                            }}
+                            style={{ ['--fill' as string]: `${((limitMb - 0.5) / 49.5) * 100}%` }}
+                          />
+                          <span className="slider-value">{limitMb.toFixed(1)} MB/s</span>
+                        </div>
+                      </Row>
+                      <div className="preset-row">
+                        {[0.5, 1, 2, 5, 10, 20].map((value) => (
+                          <button
+                            key={value}
+                            className={`chip${Math.abs(limitMb - value) < 0.05 ? ' active' : ''}`}
+                            onClick={() => {
+                              setLimitMb(value);
+                              change({ speedLimit: Math.round(value * 1024 * 1024) });
+                            }}
+                            type="button"
+                          >
+                            {value} MB/s
+                          </button>
+                        ))}
                       </div>
-                    </Row>
+                    </>
                   ) : null}
                 </div>
 
                 <div className="settings-card">
-                  <div className="card-title">How it works</div>
-                  <div className="card-note">
-                    Every worker asks a shared token bucket for permission before it writes a chunk, so the limit is
-                    honest across all connections. Change it while a download runs — the next chunk respects it.
-                  </div>
+                  <div className="card-title">Turbo</div>
+                  <Row
+                    title="Drop every limit for a while"
+                    description="Useful for one big file: the global and scheduled limits are ignored until the timer ends."
+                  >
+                    <div className="btn-row">
+                      <button className="btn btn-sm" onClick={() => void actions.turbo(15)} type="button">
+                        15 min
+                      </button>
+                      <button className="btn btn-primary btn-sm" onClick={() => void actions.turbo(30)} type="button">
+                        30 min
+                      </button>
+                      {turboLeft > 0 ? (
+                        <button className="btn btn-danger btn-sm" onClick={() => void actions.turbo(0)} type="button">
+                          Stop
+                        </button>
+                      ) : null}
+                    </div>
+                  </Row>
+                  <Row title="Status" description="Counts down in the engine, not in this window.">
+                    <span className={`hint-text${turboLeft > 0 ? ' turbo-text' : ''}`}>
+                      {turboLeft > 0 ? `${turboLeft} min left — no limit` : 'off'}
+                    </span>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Stuck downloads</div>
+                  <Row
+                    title="Watch for slow downloads"
+                    description="If a file stays under the threshold for long enough, GetWort pauses it or restarts it instead of waiting forever."
+                  >
+                    <Switch
+                      checked={settings.lowSpeedLimit > 0}
+                      onChange={(value) => change({ lowSpeedLimit: value ? 51_200 : 0 })}
+                      label="Watch for slow downloads"
+                    />
+                  </Row>
+                  {settings.lowSpeedLimit > 0 ? (
+                    <>
+                      <div className="card-grid">
+                        <div className="card-field">
+                          <span className="field-label">Below (KB/s)</span>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={1}
+                            max={100_000}
+                            value={Math.max(1, Math.round(settings.lowSpeedLimit / 1024))}
+                            onChange={(event) =>
+                              change({ lowSpeedLimit: Math.max(1, Number(event.target.value)) * 1024 })
+                            }
+                          />
+                        </div>
+                        <div className="card-field">
+                          <span className="field-label">For (seconds)</span>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={5}
+                            max={3600}
+                            value={settings.lowSpeedSeconds}
+                            onChange={(event) => change({ lowSpeedSeconds: Number(event.target.value) })}
+                          />
+                        </div>
+                      </div>
+                      <Row title="Then" description="Pausing keeps the bytes; restarting re-probes and starts from zero.">
+                        <div className="segmented small">
+                          <button
+                            className={settings.lowSpeedAction === 'pause' ? 'active' : ''}
+                            onClick={() => change({ lowSpeedAction: 'pause' })}
+                            type="button"
+                          >
+                            Pause
+                          </button>
+                          <button
+                            className={settings.lowSpeedAction === 'retry' ? 'active' : ''}
+                            onClick={() => change({ lowSpeedAction: 'retry' })}
+                            type="button"
+                          >
+                            Restart
+                          </button>
+                        </div>
+                      </Row>
+                    </>
+                  ) : null}
                 </div>
               </>
             ) : null}
@@ -848,20 +1066,203 @@ export function SettingsModal({ settings, system, onClose }: Props) {
               </>
             ) : null}
 
-            {section === 'about' ? (
+            {section === 'tools' ? (
               <>
                 <div className="settings-card">
-                  <div className="card-title">Build</div>
-                  <Row title="Version" description="GetWort engine and UI ship together in one binary.">
-                    <span className="hint-text">GetWort {system?.version ?? '1.0.0'}</span>
+                  <div className="card-title">Check a link</div>
+                  <div className="card-field">
+                    <input
+                      className="input mono"
+                      placeholder="https://example.com/file.iso"
+                      spellCheck={false}
+                      value={checkUrl}
+                      aria-label="Link to check"
+                      onChange={(event) => setCheckUrl(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void runLinkCheck();
+                      }}
+                    />
+                    <small className="hint-text">
+                      Sends a HEAD request: status, size, range support and latency — nothing is downloaded.
+                    </small>
+                  </div>
+                  <Row title="Probe now" description="A dead link fails here in a second instead of in the queue.">
+                    <button
+                      className="btn"
+                      onClick={() => void runLinkCheck()}
+                      disabled={checkingLink || !checkUrl.trim()}
+                      type="button"
+                    >
+                      {checkingLink ? 'Checking…' : 'Check'}
+                    </button>
                   </Row>
+                  {linkResult ? (
+                    <div className="card-note">
+                      {linkResult.ok ? (
+                        <span className="mono">
+                          {linkResult.status} · {linkResult.size ? formatBytes(linkResult.size) : 'size unknown'} ·{' '}
+                          {linkResult.resumable ? 'resumable' : 'single stream'} · {linkResult.ms} ms
+                        </span>
+                      ) : (
+                        <span className="mono" style={{ color: 'var(--danger)' }}>
+                          {linkResult.error ?? `HTTP ${linkResult.status}`} · {linkResult.ms} ms
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Checksum tool</div>
+                  <div className="card-field">
+                    <input
+                      className="input mono"
+                      placeholder="/home/me/Downloads/file.iso"
+                      spellCheck={false}
+                      value={hashPath}
+                      aria-label="File to hash"
+                      onChange={(event) => setHashPath(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void runHash();
+                      }}
+                    />
+                    <small className="hint-text">Hashes a file that is already on this machine.</small>
+                  </div>
+                  <Row title="Algorithm" description="Compare the result with the hash the site published.">
+                    <div className="btn-row">
+                      <select
+                        className="input mono select-inline"
+                        value={hashAlgo}
+                        aria-label="Hash algorithm"
+                        onChange={(event) => setHashAlgo(event.target.value as 'sha256' | 'sha1' | 'md5')}
+                      >
+                        <option value="sha256">SHA-256</option>
+                        <option value="sha1">SHA-1</option>
+                        <option value="md5">MD5</option>
+                      </select>
+                      <button className="btn" onClick={() => void runHash()} disabled={hashBusy || !hashPath.trim()} type="button">
+                        {hashBusy ? 'Hashing…' : 'Compute'}
+                      </button>
+                    </div>
+                  </Row>
+                  {hashResult ? (
+                    <div className="card-note">
+                      <span className="mono break">{hashResult}</span>
+                      <button
+                        className="icon-btn tiny"
+                        style={{ marginLeft: 8 }}
+                        onClick={() => {
+                          void navigator.clipboard.writeText(hashResult);
+                          pushToast('Hash copied', 'success');
+                        }}
+                        aria-label="Copy hash"
+                        type="button"
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Maintenance</div>
+                  <Row
+                    title="Remove stray part files"
+                    description="Deletes *.getwort.part files that no download in the list owns."
+                  >
+                    <button className="btn" onClick={() => void actions.cleanup()} type="button">
+                      Clean up
+                    </button>
+                  </Row>
+                  <Row title="Open folders" description="Where finished files and the state file live.">
+                    <div className="btn-row">
+                      <button className="btn btn-sm" onClick={() => void actions.openTarget('downloads')} type="button">
+                        Downloads
+                      </button>
+                      <button className="btn btn-sm" onClick={() => void actions.openTarget('data')} type="button">
+                        Data
+                      </button>
+                    </div>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Recent activity</div>
+                  <div className="log-list">
+                    {logs.length === 0 ? (
+                      <p className="hint-text">Nothing logged yet.</p>
+                    ) : (
+                      logs.map((line, index) => (
+                        <div className={`log-line ${line.level}`} key={`${line.at}-${index}`}>
+                          <span className="log-time">{timeAgo(line.at)}</span>
+                          <span className="log-message">{line.message}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </>
+            ) : null}
+
+            {section === 'about' ? (
+              <>
+                <div className="about-hero">
+                  <img src="/logo.png" alt="" width={60} height={60} />
+                  <div>
+                    <h4>
+                      GetWort <span className="about-version">v{system?.version ?? '1.0.0'}</span>
+                    </h4>
+                    <p>A fast, open-source download manager — Rust engine, React UI, thin Tauri shell.</p>
+                  </div>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Updates</div>
+                  <Row
+                    title="Look for a newer release"
+                    description="Asks GitHub for the latest tag. Nothing is downloaded or installed automatically."
+                  >
+                    <button className="btn" onClick={() => void runUpdateCheck()} disabled={checkingUpdate} type="button">
+                      {checkingUpdate ? 'Checking…' : 'Check now'}
+                    </button>
+                  </Row>
+                  {update ? (
+                    <div className="card-note">
+                      {!update.ok ? (
+                        <span style={{ color: 'var(--danger)' }}>Could not check: {update.error}</span>
+                      ) : update.newer ? (
+                        <>
+                          <b>v{update.latest}</b> is available (you have v{update.current}) —{' '}
+                          <button className="link-btn" onClick={() => openUrl(update.url ?? '#')} type="button">
+                            open the release page
+                          </button>
+                          .
+                        </>
+                      ) : (
+                        <span style={{ color: 'var(--success)' }}>
+                          <Check size={12} style={{ verticalAlign: -1 }} /> You are on the latest version (v{update.current}).
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Build</div>
                   <Row title="Engine" description="axum + tokio + reqwest, the UI embedded with include_dir!.">
                     <span className="hint-text">{system?.engine ?? 'Rust engine'}</span>
                   </Row>
                   <Row title="Desktop shell" description="Tauri 2 with the system webview — no bundled Chromium.">
-                    <span className="hint-text">{system?.desktop ? 'Tauri' : 'browser'}</span>
+                    <span className="hint-text">{system?.desktop ? 'Tauri 2' : 'browser'}</span>
+                  </Row>
+                  <Row title="Profile" description="Release builds use thin LTO and are stripped.">
+                    <span className="hint-text">{system?.desktop ? 'release' : 'dev server'}</span>
+                  </Row>
+                  <Row title="Uptime" description="Since this engine process started.">
+                    <span className="hint-text">{formatUptime(system?.uptime ?? 0)}</span>
                   </Row>
                 </div>
+
                 <div className="settings-card">
                   <div className="card-title">Machine</div>
                   <Row title="System" description="Where this build is running.">
@@ -869,23 +1270,81 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       {system ? `${system.platform} ${system.arch}` : '—'}
                     </span>
                   </Row>
-                  <Row title="Data folder" description="Crash-safe state.json lives here.">
-                    <span className="hint-text mono">{system?.dataDir ?? '—'}</span>
+                  <Row title="Host" description="CPU threads available to the engine.">
+                    <span className="hint-text">
+                      {system?.hostname ?? '—'} · {system?.cpuCount ?? '?'} threads
+                    </span>
                   </Row>
-                  <div className="card-row">
-                    <div className="row-copy">
-                      <b>
-                        <Wifi size={12} style={{ verticalAlign: -1 }} /> Keyboard shortcuts
-                      </b>
-                      <small>Ctrl+N new download · Ctrl+F search · Ctrl+Enter start · / focus search · Esc close</small>
-                    </div>
+                  <Row title="Data folder" description="Crash-safe state.json lives here.">
+                    <span className="hint-text mono break">{system?.dataDir ?? '—'}</span>
+                  </Row>
+                  <Row title="State file" description="Small enough to back up by hand.">
+                    <span className="hint-text">{formatBytes(system?.stateBytes ?? 0)}</span>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Links</div>
+                  <div className="link-row">
+                    {[
+                      { label: 'GitHub', url: 'https://github.com/zougar99/getwort' },
+                      { label: 'Releases', url: 'https://github.com/zougar99/getwort/releases' },
+                      { label: 'Issues', url: 'https://github.com/zougar99/getwort/issues' },
+                      { label: 'Architecture', url: 'https://github.com/zougar99/getwort/blob/main/docs/ARCHITECTURE.md' },
+                      { label: 'MIT licence', url: 'https://github.com/zougar99/getwort/blob/main/LICENSE' },
+                    ].map((link) => (
+                      <button key={link.label} className="chip" onClick={() => openUrl(link.url)} type="button">
+                        {link.label}
+                        <External size={11} />
+                      </button>
+                    ))}
                   </div>
                 </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Diagnostics</div>
+                  <Row
+                    title="Copy a bug report"
+                    description="Version, system details, current limits and the last log lines, ready to paste into an issue."
+                  >
+                    <button className="btn" onClick={() => void copyDiagnostics()} type="button">
+                      <Copy size={15} />
+                      Copy
+                    </button>
+                  </Row>
+                  <Row title="Open the logs" description="The full activity list lives in Tools.">
+                    <button className="btn btn-sm" onClick={() => setSection('tools')} type="button">
+                      Tools →
+                    </button>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Keyboard shortcuts</div>
+                  <div className="shortcut-grid">
+                    {[
+                      ['Ctrl + N', 'New download'],
+                      ['Ctrl + F', 'Search the list'],
+                      ['Ctrl + Enter', 'Start the download in the dialog'],
+                      ['/', 'Focus the search field'],
+                      ['Esc', 'Close a dialog or the details panel'],
+                      ['o', 'Open a finished file (details selected)'],
+                    ].map(([keys, action]) => (
+                      <div className="shortcut" key={keys}>
+                        <kbd>{keys}</kbd>
+                        <span>{action}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="settings-card">
                   <div className="card-title">Credits</div>
                   <div className="card-note">
-                    Feature ideas borrowed from aria2, Gopeed, AB Download Manager, Motrix and Prism — with an original
-                    Rust engine and React UI. MIT licensed.
+                    Feature ideas borrowed from <b>aria2</b> (work stealing, mirrors, per-download limits),{' '}
+                    <b>Gopeed</b> (categories, API-first design), <b>AB Download Manager</b> (priorities, queues),{' '}
+                    <b>Motrix</b> (statistics) and <b>Prism</b> (this settings layout). The engine and UI are original
+                    work, MIT licensed. Built with axum, tokio, reqwest, serde and Tauri.
                   </div>
                 </div>
               </>

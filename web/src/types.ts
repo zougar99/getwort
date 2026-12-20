@@ -80,6 +80,9 @@ export interface Settings {
   utcOffsetMinutes: number;
   shutdownWhenDone: boolean;
   onCompleteCommand: string;
+  lowSpeedLimit: number;
+  lowSpeedSeconds: number;
+  lowSpeedAction: 'pause' | 'retry';
 }
 
 export interface SpeedSample {
@@ -108,6 +111,35 @@ export interface SystemInfo {
   version: string;
   desktop: boolean;
   uptime: number;
+  stateBytes: number;
+  turboUntil: number;
+}
+
+export interface LogLine {
+  at: number;
+  level: 'info' | 'warn' | 'error' | 'success';
+  message: string;
+}
+
+export interface UpdateReport {
+  ok: boolean;
+  current: string;
+  latest?: string;
+  url?: string;
+  newer?: boolean;
+  error?: string;
+  checkedAt?: number;
+}
+
+export interface LinkCheck {
+  ok: boolean;
+  url: string;
+  status?: number;
+  size?: number;
+  resumable?: boolean;
+  contentType?: string | null;
+  ms: number;
+  error?: string;
 }
 
 export interface Stats {

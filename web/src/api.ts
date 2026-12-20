@@ -1,4 +1,13 @@
-import type { Download, Settings, Stats, StatsReport, SystemInfo } from './types';
+import type {
+  Download,
+  LinkCheck,
+  LogLine,
+  Settings,
+  Stats,
+  StatsReport,
+  SystemInfo,
+  UpdateReport,
+} from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -51,6 +60,31 @@ export const api = {
 
   exportList: () => request<unknown>('/api/downloads/export'),
 
+  logs: () => request<{ logs: LogLine[] }>('/api/logs'),
+
+  update: () => request<UpdateReport>('/api/update'),
+
+  turbo: (minutes: number) =>
+    request<{ ok: true; until: number }>('/api/turbo', {
+      method: 'POST',
+      body: JSON.stringify({ minutes }),
+    }),
+
+  hashFile: (path: string, algorithm: 'sha256' | 'sha1' | 'md5') =>
+    request<{ path: string; algorithm: string; hash: string }>('/api/tools/hash', {
+      method: 'POST',
+      body: JSON.stringify({ path, algorithm }),
+    }),
+
+  checkLink: (url: string) =>
+    request<LinkCheck>('/api/tools/check', { method: 'POST', body: JSON.stringify({ url }) }),
+
+  cleanup: () =>
+    request<{ ok: true; removed: string[]; bytes: number }>('/api/tools/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
   importList: (data: string, format: 'getwort' | 'aria2', start = true) =>
     request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads/import', {
       method: 'POST',
@@ -94,6 +128,12 @@ export const api = {
 
   open: (path: string, reveal = false) =>
     request<{ ok: true }>('/api/open', { method: 'POST', body: JSON.stringify({ path, reveal }) }),
+
+  openTarget: (target: 'downloads' | 'data' | 'url', path?: string) =>
+    request<{ ok: true }>('/api/open', {
+      method: 'POST',
+      body: JSON.stringify({ target, path }),
+    }),
 };
 
 export const eventsUrl = '/api/events';

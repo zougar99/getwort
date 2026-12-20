@@ -237,7 +237,6 @@ impl Shared {
             self.toast(&format!("Turbo for {minutes} min — limit off"), "success");
         }
         self.emit(json!({ "type": "turbo", "until": until }));
-        self.tick();
     }
 
     pub fn toast(&self, message: &str, level: &str) {

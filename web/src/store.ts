@@ -183,6 +183,32 @@ export const actions = {
       return result;
     }),
 
+  turbo: (minutes: number) =>
+    guard(async () => {
+      const result = await api.turbo(minutes);
+      await refresh();
+      pushToast(
+        minutes === 0 ? 'Turbo off — the limit is back' : `Turbo on for ${minutes} min`,
+        'success',
+      );
+      return result;
+    }),
+
+  openTarget: (target: 'downloads' | 'data' | 'url', path?: string) =>
+    guard(() => api.openTarget(target, path)),
+
+  cleanup: () =>
+    guard(async () => {
+      const result = await api.cleanup();
+      pushToast(
+        result.removed.length === 0
+          ? 'No stray part files'
+          : `Removed ${result.removed.length} stray part file(s)`,
+        'success',
+      );
+      return result;
+    }),
+
   exportList: () =>
     guard(async () => {
       const data = await api.exportList();

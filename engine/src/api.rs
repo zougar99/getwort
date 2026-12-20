@@ -185,7 +185,8 @@ async fn check_update(State(shared): State<Arc<Shared>>) -> Json<Value> {
 
     let latest = match response {
         Ok(response) if response.status().is_success() => {
-            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let raw = response.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             let tag = body
                 .get("tag_name")
                 .and_then(|value| value.as_str())
@@ -257,6 +258,7 @@ async fn set_turbo(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -
         .unwrap_or(30)
         .min(24 * 60);
     shared.set_turbo(minutes);
+    shared.tick();
     Json(json!({ "ok": true, "until": shared.turbo_until() }))
 }
 
