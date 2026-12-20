@@ -99,7 +99,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         peaks: Mutex::new(HashMap::new()),
         watchers_checked_at: AtomicU64::new(0),
         hosts: crate::hosts::HostLimits::new(settings.max_per_host),
-        finished: Mutex::new(crate::history::History::load(&data_dir)),
+        finished: Mutex::new(crate::history::load(&data_dir)),
         inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
