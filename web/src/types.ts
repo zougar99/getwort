@@ -57,8 +57,6 @@ export interface Settings {
   theme: 'dark' | 'light' | 'system';
   accent: 'violet' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'blue';
   notifyOnComplete: boolean;
-  clipboardWatch: boolean;
-  launchAtLogin: boolean;
 }
 
 export interface SystemInfo {
@@ -72,7 +70,7 @@ export interface SystemInfo {
   downloadDir: string;
   freeDisk: number;
   totalDisk: number;
-  node: string;
+  engine: string;
   version: string;
   desktop: boolean;
   uptime: number;
