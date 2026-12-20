@@ -86,6 +86,16 @@ pub fn default_per_host() -> u32 {
     8
 }
 
+/// Which cue set the app plays: `chime`, `soft`, `blip` or `arcade`.
+pub fn default_sound_pack() -> String {
+    "chime".to_string()
+}
+
+/// Comfortable default volume; 0-100, the UI slider writes the same numbers.
+pub fn default_sound_volume() -> u32 {
+    55
+}
+
 pub fn default_language() -> String {
     "en".to_string()
 }
@@ -272,6 +282,23 @@ pub struct Settings {
     /// Sockets allowed to one host, shared by every download (0 = unlimited).
     #[serde(default = "default_per_host")]
     pub max_per_host: u32,
+    /// Audio cues for downloads that finish, fail or drain the queue.
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default = "default_sound_pack")]
+    pub sound_pack: String,
+    /// 0-100; the UI slider writes it directly.
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: u32,
+    #[serde(default = "default_true")]
+    pub sound_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub sound_on_error: bool,
+    #[serde(default = "default_true")]
+    pub sound_on_all_done: bool,
+    /// A short blip when a link is accepted (off by default: it gets old fast).
+    #[serde(default)]
+    pub sound_on_add: bool,
     /// Watched feeds/pages, polled by the engine.
     #[serde(default)]
     pub watchers: Vec<Watcher>,
@@ -326,6 +353,13 @@ impl Default for Settings {
             language: default_language(),
             adaptive_connections: true,
             max_per_host: default_per_host(),
+            sound_enabled: true,
+            sound_pack: default_sound_pack(),
+            sound_volume: default_sound_volume(),
+            sound_on_complete: true,
+            sound_on_error: true,
+            sound_on_all_done: true,
+            sound_on_add: false,
             watchers: Vec::new(),
             api_token: String::new(),
             allow_lan: false,

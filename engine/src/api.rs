@@ -31,6 +31,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/downloads/import", post(import_downloads))
         .route("/api/stats", get(stats))
         .route("/api/logs", get(logs))
+        .route("/api/hosts", get(list_hosts))
+        .route("/api/hosts/forget", post(forget_host))
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
         .route("/api/tools/check", post(tool_check))
@@ -176,6 +178,37 @@ async fn get_download(
 
 async fn logs(State(shared): State<Arc<Shared>>) -> Json<Value> {
     Json(json!({ "logs": shared.logs() }))
+}
+
+/// Sockets held per host right now and the limit in force (`hosts.rs`), so the
+/// UI can show what a server actually allows instead of guessing.
+async fn list_hosts(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let (sockets, granted, waits) = shared.hosts.snapshot();
+    Json(json!({
+        "hosts": shared.hosts.list(),
+        "sockets": sockets,
+        "granted": granted,
+        "waits": waits,
+        "maxPerHost": shared.settings().max_per_host,
+    }))
+}
+
+/// Forget what we learned about one host (`{"host": "…"}`) or about all of them.
+async fn forget_host(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Json<Value> {
+    let host = body
+        .get("host")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cleared = if host.is_empty() {
+        shared.hosts.forget_all()
+    } else if shared.hosts.forget(&host) {
+        1
+    } else {
+        0
+    };
+    Json(json!({ "cleared": cleared, "hosts": shared.hosts.list() }))
 }
 
 /// Ask GitHub for the newest release tag. A network failure is reported, never

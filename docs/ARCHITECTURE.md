@@ -175,6 +175,34 @@ The permit is held for exactly one chunk request in `fetch_segment`, so it also
 covers HLS segment fetches, and it is released by `Drop` — a cancelled job cannot
 leak a slot.
 
+`GET /api/hosts` reports the table (`host`, `active`, `limit`, `learned`,
+`learnedSeconds` plus lifetime `granted`/`waits` counters) and
+`POST /api/hosts/forget` deletes one learned limit — or all of them — so a server
+that changed its mind gets the configured cap back immediately. *Settings → Speed
+& queues → Servers in use* renders the same data with a socket bar per host.
+
+### 2.5d Sound cues
+
+Four `Settings` fields decide the audio, and all of them live in the engine so the
+desktop app and a browser tab behave the same way:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `soundEnabled` | `true` | Master switch |
+| `soundPack` | `chime` | `chime`, `soft`, `blip` or `arcade` |
+| `soundVolume` | `55` | 0-100; 0 mutes without switching the cues off |
+| `soundOnComplete` / `soundOnError` / `soundOnAllDone` / `soundOnAdd` | on / on / on / off | Which moment plays which cue |
+
+`web/src/sound.ts` turns each cue into a handful of oscillator notes (frequency,
+start, length, waveform, envelope gain) and renders them through one master gain
+node, so no audio file is bundled. The store mirrors `settings` into the cue
+engine on every update and decides what to play from the SSE `download` events:
+a download that was running and is now `completed` plays *complete* (or *allDone*
+when nothing else is left running), `failed` plays *error*, and an accepted link
+plays *add* when that switch is on. Audio starts only after the first click or key
+press, because browsers and webviews both require a gesture; queues that finish
+before that are silent rather than queued up.
+
 ### 2.6 Automation
 
 Everything here is optional and off by default:

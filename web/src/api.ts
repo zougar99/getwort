@@ -1,5 +1,6 @@
 import type {
   Download,
+  HostsReport,
   LinkCheck,
   LogLine,
   Settings,
@@ -152,6 +153,14 @@ export const api = {
     request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    }),
+
+  hosts: () => request<HostsReport>('/api/hosts'),
+
+  forgetHost: (host?: string) =>
+    request<{ cleared: number; hosts: HostsReport['hosts'] }>('/api/hosts/forget', {
+      method: 'POST',
+      body: JSON.stringify(host ? { host } : {}),
     }),
 
   browse: (path?: string) =>

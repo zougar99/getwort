@@ -821,6 +821,29 @@ impl Shared {
             settings.max_per_host = value.min(64) as u32;
             self.hosts.set_cap(settings.max_per_host);
         }
+        if let Some(value) = patch.get("soundEnabled").and_then(|value| value.as_bool()) {
+            settings.sound_enabled = value;
+        }
+        if let Some(value) = patch.get("soundPack").and_then(|value| value.as_str()) {
+            if matches!(value, "chime" | "soft" | "blip" | "arcade") {
+                settings.sound_pack = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("soundVolume").and_then(|value| value.as_u64()) {
+            settings.sound_volume = value.min(100) as u32;
+        }
+        if let Some(value) = patch.get("soundOnComplete").and_then(|value| value.as_bool()) {
+            settings.sound_on_complete = value;
+        }
+        if let Some(value) = patch.get("soundOnError").and_then(|value| value.as_bool()) {
+            settings.sound_on_error = value;
+        }
+        if let Some(value) = patch.get("soundOnAllDone").and_then(|value| value.as_bool()) {
+            settings.sound_on_all_done = value;
+        }
+        if let Some(value) = patch.get("soundOnAdd").and_then(|value| value.as_bool()) {
+            settings.sound_on_add = value;
+        }
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
             settings.api_token = value.trim().to_string();
         }

@@ -1,8 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { LinkCheck, LogLine, Rule, Settings, SystemInfo, UpdateReport, Watcher } from '../types';
+import type {
+  HostsReport,
+  LinkCheck,
+  LogLine,
+  Rule,
+  Settings,
+  SystemInfo,
+  UpdateReport,
+  Watcher,
+} from '../types';
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
 import { api } from '../api';
+import { SOUND_PACKS, previewCue } from '../sound';
 import { LANGUAGES, useT } from '../i18n';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
@@ -690,6 +700,98 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     />
                   </Row>
                 </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Sound</div>
+                  <Row
+                    title="Cues for finished downloads"
+                    description="Short tones synthesised in the app, so nothing ships as audio files. The switches below pick which moments make a sound."
+                  >
+                    <Switch
+                      checked={settings.soundEnabled}
+                      onChange={(value) => change({ soundEnabled: value })}
+                      label="Play sound cues"
+                    />
+                  </Row>
+                  <Row
+                    title="Cue set"
+                    description={
+                      SOUND_PACKS.find((pack) => pack.id === settings.soundPack)?.hint ??
+                      'A bright two-note rise.'
+                    }
+                  >
+                    <div className="inline-control">
+                      <select
+                        className="input select-inline"
+                        aria-label="Cue set"
+                        value={settings.soundPack}
+                        onChange={(event) =>
+                          change({ soundPack: event.target.value as Settings['soundPack'] })
+                        }
+                      >
+                        {SOUND_PACKS.map((pack) => (
+                          <option key={pack.id} value={pack.id}>
+                            {pack.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        className="btn btn-ghost"
+                        type="button"
+                        onClick={() =>
+                          previewCue('complete', settings.soundPack, settings.soundVolume)
+                        }
+                      >
+                        Preview
+                      </button>
+                    </div>
+                  </Row>
+                  <Row title="Volume" description="0 mutes the cues without switching them off.">
+                    <div className="inline-control">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={settings.soundVolume}
+                        aria-label="Cue volume"
+                        onChange={(event) => change({ soundVolume: Number(event.target.value) })}
+                      />
+                      <b className="mono">{settings.soundVolume}%</b>
+                    </div>
+                  </Row>
+                  <Row title="When a download finishes" description="The main cue: one file done.">
+                    <Switch
+                      checked={settings.soundOnComplete}
+                      onChange={(value) => change({ soundOnComplete: value })}
+                      label="Cue when a download finishes"
+                    />
+                  </Row>
+                  <Row title="When a download fails" description="A lower, slower tone.">
+                    <Switch
+                      checked={settings.soundOnError}
+                      onChange={(value) => change({ soundOnError: value })}
+                      label="Cue when a download fails"
+                    />
+                  </Row>
+                  <Row
+                    title="When the queue drains"
+                    description="Plays once when the last running download ends, in place of the single cue."
+                  >
+                    <Switch
+                      checked={settings.soundOnAllDone}
+                      onChange={(value) => change({ soundOnAllDone: value })}
+                      label="Cue when the queue drains"
+                    />
+                  </Row>
+                  <Row title="When a link is added" description="Off by default — it gets old fast.">
+                    <Switch
+                      checked={settings.soundOnAdd}
+                      onChange={(value) => change({ soundOnAdd: value })}
+                      label="Cue when a link is added"
+                    />
+                  </Row>
+                </div>
               </>
             ) : null}
 
@@ -1147,6 +1249,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     Sixteen connections to one file are pointless if the server also serves three
                     other files — this cap is what keeps the total honest.
                   </div>
+                  <ServersList />
                 </div>
 
                 <div className="settings-card">
@@ -1863,5 +1966,121 @@ export function SettingsModal({ settings, system, onClose }: Props) {
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * What the per-host budget looks like right now: sockets in flight, the limit
+ * in force and anything a server taught us since the app started. Polls while
+ * it is on screen; a learned limit can be forgotten from here.
+ */
+function ServersList() {
+  const [report, setReport] = useState<HostsReport | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const next = await api.hosts();
+        if (alive) setReport(next);
+      } catch {
+        if (alive) setReport(null);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 4000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const forget = async (host?: string) => {
+    setBusy(true);
+    try {
+      const result = await api.forgetHost(host);
+      pushToast(
+        result.cleared > 0
+          ? host
+            ? `Forgot the limit learned for ${host}`
+            : `Forgot ${result.cleared} learned limit(s)`
+          : 'Nothing was learned, nothing to forget',
+        result.cleared > 0 ? 'success' : 'info',
+      );
+      setReport(await api.hosts());
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const hosts = report?.hosts ?? [];
+  const learned = hosts.filter((entry) => entry.learned !== null).length;
+
+  return (
+    <div className="server-panel">
+      <div className="server-head">
+        <div>
+          <div className="server-title">Servers in use</div>
+          <div className="hint-text">
+            {report
+              ? `${report.sockets} socket${report.sockets === 1 ? '' : 's'} open · cap ${
+                  report.maxPerHost === 0 ? 'off' : report.maxPerHost
+                } · ${learned} learned`
+              : 'Waiting for the engine…'}
+          </div>
+        </div>
+        {learned > 0 ? (
+          <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => void forget()}>
+            Forget learned limits
+          </button>
+        ) : null}
+      </div>
+
+      {hosts.length === 0 ? (
+        <div className="hint-text">No server has been contacted yet.</div>
+      ) : (
+        <div className="server-list">
+          {hosts.slice(0, 8).map((entry) => {
+            const cap = entry.limit ?? Math.max(entry.active, 1);
+            const used = Math.min(entry.active, cap);
+            return (
+              <div className="server-row" key={entry.host}>
+                <span className="server-name mono" title={entry.host}>
+                  {entry.host}
+                </span>
+                <span className="server-bars" aria-label={`${entry.active} of ${entry.limit ?? '∞'}`}>
+                  {Array.from({ length: Math.min(cap, 12) }, (_, index) => (
+                    <i key={index} className={index < used ? 'on' : ''} />
+                  ))}
+                </span>
+                <span className="mono server-usage">
+                  {entry.active}/{entry.limit ?? '∞'}
+                </span>
+                {entry.learned !== null ? (
+                  <span className="pill" title="Learned from a refusal — clears itself after 30 minutes">
+                    capped {entry.learned} · {Math.max(1, Math.round((entry.learnedSeconds ?? 0) / 60))}m
+                  </span>
+                ) : (
+                  <span className="server-spacer" />
+                )}
+                {entry.learned !== null ? (
+                  <button
+                    className="btn btn-ghost btn-tiny"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void forget(entry.host)}
+                  >
+                    Forget
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

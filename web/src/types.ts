@@ -88,6 +88,14 @@ export interface Settings {
   language: 'en' | 'ar' | 'fr';
   adaptiveConnections: boolean;
   maxPerHost: number;
+  soundEnabled: boolean;
+  soundPack: 'chime' | 'soft' | 'blip' | 'arcade';
+  /** 0-100. */
+  soundVolume: number;
+  soundOnComplete: boolean;
+  soundOnError: boolean;
+  soundOnAllDone: boolean;
+  soundOnAdd: boolean;
   closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
@@ -95,6 +103,25 @@ export interface Settings {
   uploadUrl: string;
   uploadUser: string;
   uploadPassword: string;
+}
+
+export interface HostBudget {
+  host: string;
+  /** Sockets held (or waiting) right now. */
+  active: number;
+  /** Limit in force, `null` when unlimited. */
+  limit: number | null;
+  /** Limit the server taught us, `null` when nothing was learned. */
+  learned: number | null;
+  learnedSeconds: number | null;
+}
+
+export interface HostsReport {
+  hosts: HostBudget[];
+  sockets: number;
+  granted: number;
+  waits: number;
+  maxPerHost: number;
 }
 
 export interface Watcher {

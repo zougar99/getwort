@@ -46,6 +46,20 @@ pub struct HostLimits {
     waits: AtomicUsize,
 }
 
+/// What one host looks like right now, for `/api/hosts` and the UI.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostBudget {
+    pub host: String,
+    /// Sockets held (or waited for) right now.
+    pub active: usize,
+    /// Limit actually in force (`None` = unlimited).
+    pub limit: Option<usize>,
+    /// Limit learned from this host, if any, and how old it is in seconds.
+    pub learned: Option<usize>,
+    pub learned_seconds: Option<u64>,
+}
+
 /// One connection slot for a host; released on drop.
 #[derive(Debug)]
 pub struct HostPermit {
@@ -185,6 +199,71 @@ impl HostLimits {
         out
     }
 
+    /// Every host we have seen, busiest first — what `/api/hosts` reports.
+    pub fn list(&self) -> Vec<HostBudget> {
+        let table = self.inner.lock().expect("host limit lock");
+        let cap = self.configured_cap();
+        let mut out: Vec<HostBudget> = table
+            .iter()
+            .map(|(host, entry)| {
+                let learned = entry
+                    .learned
+                    .filter(|(_, at)| at.elapsed() < LEARNED_TTL)
+                    .map(|(connections, at)| (connections, at.elapsed().as_secs()));
+                let limit = learned
+                    .map(|(connections, _)| connections)
+                    .unwrap_or(cap)
+                    .min(cap);
+                HostBudget {
+                    host: host.clone(),
+                    active: entry.active,
+                    limit: (limit != UNLIMITED).then_some(limit),
+                    learned: learned.map(|(connections, _)| connections),
+                    learned_seconds: learned.map(|(_, seconds)| seconds),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.host.cmp(&b.host)));
+        out
+    }
+
+    /// Drop a learned limit so the host gets the configured cap again. Returns
+    /// whether anything was actually forgotten.
+    pub fn forget(&self, host: &str) -> bool {
+        let cleared = {
+            let mut table = self.inner.lock().expect("host limit lock");
+            match table.get_mut(host) {
+                Some(entry) if entry.learned.is_some() => {
+                    entry.learned = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            self.changed.notify_waiters();
+        }
+        cleared
+    }
+
+    /// Forget every learned limit at once.
+    pub fn forget_all(&self) -> usize {
+        let cleared = {
+            let mut table = self.inner.lock().expect("host limit lock");
+            let mut count = 0;
+            for entry in table.values_mut() {
+                if entry.learned.take().is_some() {
+                    count += 1;
+                }
+            }
+            count
+        };
+        if cleared > 0 {
+            self.changed.notify_waiters();
+        }
+        cleared
+    }
+
     /// Slots in flight and lifetime counters, cheap enough for `/api/state`.
     pub fn snapshot(&self) -> (usize, usize, usize) {
         let table = self.inner.lock().expect("host limit lock");
@@ -270,6 +349,40 @@ mod tests {
         let _permit = limits.acquire("dead.example").await;
         limits.record_refusal("dead.example");
         assert_eq!(limits.limit_for("dead.example"), Some(8), "one refusal is a dead host, not a crowd");
+    }
+
+    #[tokio::test]
+    async fn a_host_can_forget_what_it_learned() {
+        let limits = HostLimits::new(8);
+        let held: Vec<HostPermit> = {
+            let mut permits = Vec::new();
+            for _ in 0..5 {
+                permits.push(limits.acquire("strict.example").await);
+            }
+            permits
+        };
+        limits.record_refusal("strict.example");
+
+        let listed = limits.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].host, "strict.example");
+        assert_eq!(listed[0].active, 5);
+        assert_eq!(listed[0].limit, Some(4));
+        assert_eq!(listed[0].learned, Some(4));
+
+        assert!(limits.forget("strict.example"));
+        assert!(!limits.forget("strict.example"), "nothing left to forget");
+        assert_eq!(limits.limit_for("strict.example"), Some(8));
+        assert_eq!(limits.forget_all(), 0);
+        drop(held);
+    }
+
+    #[test]
+    fn forgetting_a_stranger_is_harmless() {
+        let limits = HostLimits::new(0);
+        assert!(!limits.forget("nobody.example"));
+        assert_eq!(limits.forget_all(), 0);
+        assert!(limits.list().is_empty());
     }
 
     #[test]

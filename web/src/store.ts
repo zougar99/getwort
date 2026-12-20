@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api, eventsUrl, type AddPayload } from './api';
+import { configureSounds, playCue } from './sound';
 import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
 
 export interface AppState {
@@ -26,6 +27,7 @@ let toastCounter = 0;
 
 function set(patch: Partial<AppState>): void {
   state = { ...state, ...patch };
+  if ('settings' in patch) configureSounds(patch.settings ?? null);
   listeners.forEach((listener) => listener());
 }
 
@@ -70,6 +72,15 @@ function upsert(download: Download): void {
   set({ downloads: next });
 }
 
+/** A download that is actually moving bytes (a queued file makes no sound). */
+function isRunning(download: Download): boolean {
+  return download.status === 'downloading' || download.status === 'probing';
+}
+
+function runningCount(downloads: Download[]): number {
+  return downloads.filter(isRunning).length;
+}
+
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
@@ -81,9 +92,19 @@ function applyEvent(event: ServerEvent): void {
         ready: true,
       });
       break;
-    case 'download':
+    case 'download': {
+      const previous = state.downloads.find((d) => d.id === event.download.id);
+      const before = runningCount(state.downloads);
       upsert(event.download);
+      const wasRunning = previous ? isRunning(previous) : false;
+      const finished = wasRunning && event.download.status === 'completed';
+      // The queue drained: one cue for the whole batch instead of two.
+      const drained = finished && before > 0 && runningCount(state.downloads) === 0;
+      if (drained) playCue('allDone');
+      else if (finished) playCue('complete');
+      else if (wasRunning && event.download.status === 'failed') playCue('error');
       break;
+    }
     case 'removed':
       set({ downloads: state.downloads.filter((d) => d.id !== event.id) });
       break;
@@ -166,6 +187,7 @@ export const actions = {
       for (const error of result.errors) pushToast(`${error.url}: ${error.error}`, 'error');
       if (result.added.length === 1) pushToast(`Added ${result.added[0]!.fileName}`, 'success');
       else if (result.added.length > 1) pushToast(`Added ${result.added.length} downloads`, 'success');
+      if (result.added.length > 0) playCue('add');
       return result;
     }),
 
