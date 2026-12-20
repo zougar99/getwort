@@ -881,6 +881,10 @@ kbd {
   color: #fff;
   background: var(--accent);
 }
+
+[data-theme='light'] .row-chip:not(.hi) {
+  background: rgba(15, 15, 30, 0.07);
+}
 .row-meta > .row-error {
   flex: 0 1 auto;
   min-width: 0;
@@ -1673,6 +1677,10 @@ input[type='range']::-moz-range-thumb {
 }
 .segmented button:hover:not(.active) {
   color: var(--text-dim);
+}
+
+[data-theme='light'] .segmented {
+  background: rgba(15, 15, 30, 0.05);
 }
 
 .swatches {

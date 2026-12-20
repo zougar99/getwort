@@ -191,8 +191,10 @@ export const actions = {
 
   updateSettings: (patch: Partial<Settings>) =>
     guard(async () => {
-      const settings = await api.updateSettings(patch);
-      set({ settings });
-      return settings;
+      // The engine answers with `{ settings, system }` — keep both in sync so
+      // the theme, accent and free-disk numbers react immediately.
+      const result = await api.updateSettings(patch);
+      set({ settings: result.settings, system: result.system ?? state.system });
+      return result.settings;
     }),
 };

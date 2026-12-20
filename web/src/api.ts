@@ -74,7 +74,10 @@ export const api = {
   settings: () => request<Settings>('/api/settings'),
 
   updateSettings: (patch: Partial<Settings>) =>
-    request<Settings>('/api/settings', { method: 'PATCH', body: JSON.stringify(patch) }),
+    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
 
   browse: (path?: string) =>
     request<BrowseResult>(`/api/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
