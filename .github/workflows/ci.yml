@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: never
@@ -92,7 +93,7 @@ jobs:
 
   release:
     name: Installers (${{ matrix.os }})
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +109,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install tauri-cli --version "^2" --locked
-      - run: cargo tauri build
+      - name: cargo tauri build
+        shell: bash
+        run: cargo tauri build 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo "### Installer build failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: actions/upload-artifact@v4
         with:
           name: getwort-${{ runner.os }}
@@ -117,3 +128,16 @@ jobs:
             target/release/bundle/appimage/**
             target/release/bundle/nsis/**
           if-no-files-found: warn
+
+  lockfile:
+    name: Lockfile snapshot
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo generate-lockfile
+      - name: Post Cargo.lock as a commit comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$(cat Cargo.lock)"
