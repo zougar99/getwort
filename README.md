@@ -14,6 +14,7 @@
   <img alt="rust" src="https://img.shields.io/badge/Rust-1.83%2B-000?style=flat-square&logo=rust&logoColor=white">
   <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ecc71?style=flat-square">
+  <a href="https://github.com/zougar99/getwort/releases"><img alt="release" src="https://img.shields.io/github/v/release/zougar99/getwort?include_prereleases&style=flat-square&color=violet"></a>
 </p>
 
 <p align="center">
@@ -169,6 +170,18 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Built-in tools**: a HEAD link checker (status, size, range support, latency), a checksum tool (SHA-256 / SHA-1 / MD5 for any local file), stray `*.getwort.part` cleanup, and a live activity log — all from Settings → Tools, no terminal.
 - **About that tells you something**: version, engine and shell, uptime, CPU threads, state-file size, links, keyboard shortcuts and a one-click **update check** against the latest GitHub release, plus *copy a bug report* for issues.
 - **One binary** for the API and the UI: `getwort-engine` works on a headless box too.
+
+### Download
+
+Prebuilt binaries are attached to every [release](https://github.com/zougar99/getwort/releases):
+
+| Platform | File | Notes |
+|---|---|---|
+| Linux (Debian/Ubuntu) | `GetWort_<version>_amd64.deb` | `sudo apt install ./GetWort_*.deb` — needs `libwebkit2gtk-4.1-0` |
+| Linux (any) | `GetWort_<version>_amd64.AppImage` | `chmod +x` and run, nothing to install |
+| Windows 10/11 | `GetWort_<version>_x64-setup.exe` | NSIS installer; WebView2 is preinstalled on current Windows |
+
+The installers are built by CI on every `v*` tag (`.github/workflows/ci.yml`, job *Installers*) and uploaded to the matching release.
 
 ### Requirements
 
