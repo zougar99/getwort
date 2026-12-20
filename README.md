@@ -207,6 +207,12 @@ language control — says where each one stands, and answers the design question
 comes with it: the platform needs *one* file registry (the download id) and *one*
 path-changing function (`relocate_download`), not a second file manager.
 
+One idea from that list is audited but **not** built: hybrid acceleration with a
+VPS as a second download worker. `docs/HYBRID.md` derives the condition under which
+it can be faster (only when the *origin*, not your line, is the bottleneck), and
+ships phase 0 — `cargo build --release --bin mz1-bench` — a binary that measures
+both machines and says go or no-go before any coordinator exists.
+
 ### Download
 
 Prebuilt binaries are attached to every [release](https://github.com/zougar99/getwort/releases):

@@ -1,9 +1,14 @@
 # MZ1 Hybrid Download Acceleration — technical audit and design
 
-**Status: proposal. Nothing in this document is implemented, and no engine code was
-changed to write it.** It is the audit that has to come *before* code: what the
-idea is, whether it can actually be faster, how it fits the engine that exists
-today, and the benchmark that has to pass before anyone writes a coordinator.
+**Status: proposal.** No download path was changed and there is no coordinator,
+no agent and no setting. What *does* exist is phase 0 — `mz1-bench`, a separate
+measurement binary in `engine/src/bin/mz1-bench.rs` (§7.1) that produces the
+numbers the gates need. It opens its own requests and throws the bytes away; the
+engine never calls it.
+
+This document is the audit that has to come *before* more code: what the idea is,
+whether it can actually be faster, how it fits the engine that exists today, and
+the benchmark that has to pass before anyone writes a coordinator.
 
 The proposal: a **Coordinator** in the GetWort engine splits a file into segments
 and hands some of them to a **local worker** (your PC) and some to a **remote
@@ -225,16 +230,60 @@ that produces one corrupted file is a regression.
 
 | Phase | Deliverable | Gate to continue |
 |---|---|---|
-| 0 | `mz1-bench` — a tiny Rust or Python tool that runs §6 on a given URL with a VPS over SSH; writes JSON results | G1 + G2 |
+| 0 | **shipped** — `mz1-bench` (`engine/src/bin/mz1-bench.rs`): capability checks, per-machine throughput, and `compare` for gates G1–G6. One binary, no agent, no engine change. See §7.1 | G1 + G2 |
 | 1 | Relay: agent fetches one file, PC pulls it, checksum verified | G3 + G5 |
 | 2 | Coordinator: segment leases, per-segment hashes, assembly into a second file, fallback paths | G4 + G5 |
 | 3 | Integration: `Settings → Agents` (endpoint, token, role), `GET /api/agents`, an `agent` badge on the download row, the per-host budget division | tests + docs |
 | 4 | Multi-agent scheduling (pick agents by measured throughput, drop the slow one mid-run) | G3 improves ≥ 10 % over phase 2 |
 
-Effort, honestly: phase 0 is a day; relay is ~400 lines plus tests; the coordinator
-is the expensive part (2–3 weeks of careful work: leases, resume, validator
-drift, assembly atomicity), and phase 4 is scheduling policy on top. None of it
-touches the existing segmented downloader, which stays the default path.
+Effort, honestly: relay is ~400 lines plus tests; the coordinator is the expensive
+part (2–3 weeks of careful work: leases, resume, validator drift, assembly
+atomicity), and phase 4 is scheduling policy on top. None of it touches the
+existing segmented downloader, which stays the default path.
+
+### 7.1 Phase 0 is built: `mz1-bench`
+
+```bash
+cargo build --release --bin mz1-bench      # one extra binary, no new dependency
+
+# 1. on the PC — capability checks + what the origin gives this machine
+target/release/mz1-bench check https://origin/big.iso
+target/release/mz1-bench measure https://origin/big.iso \
+    --link-mbps 100 --role pc --write pc.json
+
+# 2. on the VPS, same URL, same minute (over SSH — no agent, no port)
+target/release/mz1-bench measure https://origin/big.iso --role vps --write vps.json
+
+# 3. back on the PC — the verdict
+target/release/mz1-bench compare --local pc.json --remote vps.json \
+    --link-mbps 100 --vps-uplink-mbps 1000 --egress-usd-per-gb 0.01
+```
+
+What it does:
+
+| Command | Output |
+|---|---|
+| `check` | checks 1–8 of §3 as a table plus JSON: `pass`, `fail`, `warn` (or `manual` for the two that only the VPS can answer: reachability from the agent, and the budget rule) |
+| `measure` | best steady throughput over `--reps` runs of `--bytes` with `--connections` parallel ranges, after dropping the first second of ramp-up |
+| `compare` | the three forecast times (direct / relay / hybrid), the gain, the remote byte share, the egress cost and minutes saved, validator/size agreement between the two machines, and gates G1–G6 with a go/no-go verdict |
+
+Three things in the tool are deliberate:
+
+1. **The baseline is GetWort's own downloader, not `curl`**: `--connections`
+   defaults to 8. If a multi-connection download already saturates your link,
+   there is nothing left for a VPS to add, and that is the most common reason the
+   idea dies.
+2. **It refuses to fake a measurement**: asking for 8 connections against an
+   origin that ignores `Range` would pull the whole file eight times, so the tool
+   stops and says so. A server that answers `200` to a ranged request has its
+   stream cut at the byte budget.
+3. **It compares validators across machines** before trusting either number: two
+   different `ETag`s mean the two machines did not measure the same file, and the
+   verdict is `no-go` regardless of the speed.
+
+The forecast is a linear model of §1: it assumes a perfect split with no
+coordination loss. Treat G3 as an upper bound — the real number needs arms 3 and 4,
+which need the relay of phase 1.
 
 ## 8. What I would not do
 
@@ -289,5 +338,6 @@ touches the existing segmented downloader, which stays the default path.
 
 ---
 
-*Written from the code as it stands at 1.4.0. No engine, UI or extension file was
-modified for this document.*
+*Written from the code as it stands at 1.4.0. The only code that came out of it is
+the additive `mz1-bench` binary (phase 0); no engine module, UI file or extension
+file was modified for it or for this document.*
