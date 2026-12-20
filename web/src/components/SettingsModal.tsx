@@ -149,8 +149,8 @@ const SECTIONS: Section[] = [
     label: 'Automation',
     icon: <Refresh size={15} />,
     title: 'Automation',
-    subtitle: 'Run something when a download finishes, or shut the machine down.',
-    keywords: 'command hook script shutdown power off after queue empty',
+    subtitle: 'Pipelines, hooks and shutdown when a download finishes.',
+    keywords: 'pipeline autopilot studio verify hash rename move extract unzip notify command hook script shutdown power off after queue empty',
   },
   {
     id: 'browser',
