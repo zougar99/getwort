@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -94,6 +95,8 @@ jobs:
   release:
     name: Installers (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -120,6 +123,21 @@ jobs:
         run: |
           { echo "### Installer build failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - name: Attach the installers to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          find target/release/bundle -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.msi' \) > installers.txt || true
+          if [ ! -s installers.txt ]; then
+            echo "no installer was produced on this runner"
+            exit 0
+          fi
+          cat installers.txt
+          while IFS= read -r file; do
+            gh release upload "${GITHUB_REF_NAME}" "$file" --clobber
+          done < installers.txt
       - uses: actions/upload-artifact@v4
         with:
           name: getwort-${{ runner.os }}
