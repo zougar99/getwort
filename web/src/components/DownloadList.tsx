@@ -9,9 +9,20 @@ interface Props {
   onAdd: () => void;
   hasAny: boolean;
   query: string;
+  checkedIds?: string[];
+  onToggleCheck?: (id: string, range: boolean) => void;
 }
 
-export function DownloadList({ downloads, selectedId, onSelect, onAdd, hasAny, query }: Props) {
+export function DownloadList({
+  downloads,
+  selectedId,
+  onSelect,
+  onAdd,
+  hasAny,
+  query,
+  checkedIds = [],
+  onToggleCheck,
+}: Props) {
   if (downloads.length === 0) {
     return (
       <div className="empty">
@@ -50,7 +61,15 @@ export function DownloadList({ downloads, selectedId, onSelect, onAdd, hasAny, q
           key={download.id}
           download={download}
           selected={download.id === selectedId}
-          onSelect={onSelect}
+          checked={checkedIds.includes(download.id)}
+          selecting={checkedIds.length > 0}
+          onSelect={(id, modifiers) => {
+            if (modifiers?.toggle || modifiers?.range) {
+              onToggleCheck?.(id, Boolean(modifiers.range));
+              return;
+            }
+            onSelect(id);
+          }}
         />
       ))}
     </div>

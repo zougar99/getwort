@@ -161,6 +161,8 @@ export interface Toast {
   id: string;
   level: 'info' | 'success' | 'error';
   message: string;
+  /** Optional inline button, e.g. "Undo" after a removal. */
+  action?: { label: string; run: () => void };
 }
 
 export type ServerEvent =

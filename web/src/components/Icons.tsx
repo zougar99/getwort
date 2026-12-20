@@ -164,6 +164,19 @@ export const Link = (p: Props) => (
   </Svg>
 );
 
+export const CornerDownLeft = (p: Props) => (
+  <Svg {...p}>
+    <path d="M20 5v6a3 3 0 0 1-3 3H5" />
+    <path d="m9 10-4 4 4 4" />
+  </Svg>
+);
+
+export const Command = (p: Props) => (
+  <Svg {...p}>
+    <path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3Z" />
+  </Svg>
+);
+
 export const Zap = (p: Props) => (
   <Svg {...p}>
     <path d="M13 3 5 13.5h5.5L11 21l8-10.5h-5.5Z" />

@@ -44,11 +44,15 @@ export function getState(): AppState {
 
 // --------------------------------------------------------------------- toasts
 
-export function pushToast(message: string, level: Toast['level'] = 'info'): void {
+export function pushToast(
+  message: string,
+  level: Toast['level'] = 'info',
+  action?: Toast['action'],
+): void {
   const id = `toast-${(toastCounter += 1)}`;
-  const toast: Toast = { id, level, message };
+  const toast: Toast = { id, level, message, action };
   set({ toasts: [...state.toasts, toast].slice(-4) });
-  window.setTimeout(() => dismissToast(id), level === 'error' ? 7000 : 4200);
+  window.setTimeout(() => dismissToast(id), action ? 9000 : level === 'error' ? 7000 : 4200);
 }
 
 export function dismissToast(id: string): void {
@@ -228,6 +232,37 @@ export const actions = {
   cancel: (id: string) => guard(() => api.remove(id)),
   remove: (id: string) => guard(() => api.remove(id)),
   removeWithFile: (id: string) => guard(() => api.remove(id, true)),
+
+  /** Remove, but keep the URL around for a few seconds so the toast can undo it. */
+  removeWithUndo: (download: Download, deleteFile = false) =>
+    guard(async () => {
+      await api.remove(download.id, deleteFile);
+      pushToast(`Removed ${download.fileName}`, 'info', {
+        label: 'Undo',
+        run: () => {
+          void actions.add({
+            url: download.url,
+            dir: download.dir,
+            fileName: download.fileName,
+            priority: download.priority,
+            limit: download.limit,
+            connections: download.connections,
+            mirrors: download.urls && download.urls.length > 1 ? download.urls.slice(1) : undefined,
+            start: false,
+          });
+        },
+      });
+    }),
+
+  /** Apply the same action to a batch, one request each (the API is per-id). */
+  bulkEach: (downloads: Download[], action: 'pause' | 'resume' | 'retry' | 'cancel') =>
+    guard(async () => {
+      if (action === 'cancel') {
+        await Promise.all(downloads.map((download) => api.remove(download.id).catch(() => undefined)));
+        return;
+      }
+      await Promise.all(downloads.map((download) => api.action(download.id, action).catch(() => undefined)));
+    }),
 
   toggle: (download: Download) => {
     if (download.status === 'downloading' || download.status === 'probing') return actions.pause(download.id);

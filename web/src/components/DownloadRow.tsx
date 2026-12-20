@@ -5,6 +5,7 @@ import {
   App as AppIcon,
   Archive,
   Audio,
+  Check,
   ChevronRight,
   Document,
   Download as DownloadIcon,
@@ -33,10 +34,12 @@ const KIND_ICON = {
 interface Props {
   download: Download;
   selected: boolean;
-  onSelect: (id: string) => void;
+  checked?: boolean;
+  selecting?: boolean;
+  onSelect: (id: string, modifiers?: { toggle?: boolean; range?: boolean }) => void;
 }
 
-export function DownloadRow({ download, selected, onSelect }: Props) {
+export function DownloadRow({ download, selected, checked = false, selecting = false, onSelect }: Props) {
   const kind = fileKind(download.fileName, download.contentType);
   const KindIcon = KIND_ICON[kind] ?? File;
   const progress = progressOf(download);
@@ -108,11 +111,16 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
 
   return (
     <article
-      className={`row${selected ? ' selected' : ''}`}
+      className={`row${selected ? ' selected' : ''}${checked ? ' checked' : ''}`}
       data-status={download.status}
       tabIndex={0}
       aria-selected={selected}
-      onMouseDown={() => onSelect(download.id)}
+      onMouseDown={(event) => {
+        onSelect(download.id, {
+          toggle: event.metaKey || event.ctrlKey,
+          range: event.shiftKey,
+        });
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -125,6 +133,21 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
         else void actions.reveal(download.id);
       }}
     >
+      <button
+        className={`row-check${checked || selecting ? ' visible' : ''}`}
+        role="checkbox"
+        aria-checked={checked}
+        aria-label={`Select ${download.fileName}`}
+        type="button"
+        onMouseDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onSelect(download.id, { toggle: true });
+        }}
+      >
+        {checked ? <Check size={12} /> : null}
+      </button>
+
       <div className="row-kind" data-kind={kind} aria-hidden="true">
         <KindIcon size={19} />
       </div>

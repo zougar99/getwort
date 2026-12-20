@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Download, Filter, Stats } from './types';
 import { CATEGORY_LABELS, fileKind, type FileKind } from './format';
 import { actions, connect, refresh, useApp } from './store';
 import { AddDownloadModal } from './components/AddDownloadModal';
+import { CommandPalette, type Command } from './components/CommandPalette';
 import { DetailsPanel } from './components/DetailsPanel';
 import { DownloadList } from './components/DownloadList';
 import { SettingsModal } from './components/SettingsModal';
@@ -10,7 +11,18 @@ import { StatsPage } from './components/StatsPage';
 import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
 import { Toasts } from './components/Toasts';
-import { Download as DownloadIcon, Logo, Wifi } from './components/Icons';
+import { hasSyntax, matchDownload, parseQuery } from './search';
+import {
+  Command as CommandIcon,
+  Download as DownloadIcon,
+  Logo,
+  Pause,
+  Play,
+  Refresh,
+  Trash,
+  Wifi,
+  X,
+} from './components/Icons';
 
 function computeStats(downloads: Download[]): Stats {
   const active = downloads.filter((d) => d.status === 'downloading' || d.status === 'probing');
@@ -42,6 +54,9 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [clock, setClock] = useState(() => Date.now());
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const lastChecked = useRef<string | null>(null);
 
   useEffect(() => {
     const disconnect = connect();
@@ -126,11 +141,9 @@ export default function App() {
 
     if (category) list = list.filter((d) => fileKind(d.fileName, d.contentType) === category);
 
-    const needle = query.trim().toLowerCase();
-    if (needle) {
-      list = list.filter(
-        (d) => d.fileName.toLowerCase().includes(needle) || d.url.toLowerCase().includes(needle),
-      );
+    if (query.trim()) {
+      const parsed = parseQuery(query);
+      list = list.filter((download) => matchDownload(download, parsed));
     }
 
     const sorted = [...list];
@@ -167,6 +180,36 @@ export default function App() {
     if (selectedId && !selected) setSelectedId(null);
   }, [selectedId, selected]);
 
+  // ------------------------------------------------------------- selection
+  const checked = useMemo(
+    () => downloads.filter((download) => checkedIds.includes(download.id)),
+    [downloads, checkedIds],
+  );
+
+  useEffect(() => {
+    // Drop ids that no longer exist (removed elsewhere) without churning state.
+    setCheckedIds((current) => {
+      const next = current.filter((id) => downloads.some((download) => download.id === id));
+      return next.length === current.length ? current : next;
+    });
+  }, [downloads]);
+
+  const toggleCheck = (id: string, range: boolean) => {
+    const ids = filtered.map((download) => download.id);
+    setCheckedIds((current) => {
+      if (range && lastChecked.current) {
+        const from = ids.indexOf(lastChecked.current);
+        const to = ids.indexOf(id);
+        if (from >= 0 && to >= 0) {
+          const span = ids.slice(Math.min(from, to), Math.max(from, to) + 1);
+          return [...new Set([...current, ...span])];
+        }
+      }
+      lastChecked.current = id;
+      return current.includes(id) ? current.filter((existing) => existing !== id) : [...current, id];
+    });
+  };
+
   const openAdd = (text = '') => {
     setAddText(text);
     setAddOpen(true);
@@ -181,8 +224,14 @@ export default function App() {
         openAdd();
         return;
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
       if (event.key === 'Escape') {
-        if (addOpen) setAddOpen(false);
+        if (paletteOpen) setPaletteOpen(false);
+        else if (addOpen) setAddOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
         else if (selectedId) setSelectedId(null);
         return;
@@ -194,7 +243,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [addOpen, settingsOpen, selectedId]);
+  }, [addOpen, settingsOpen, selectedId, paletteOpen]);
 
   // Paste a link anywhere → offer to download it.
   useEffect(() => {
@@ -252,6 +301,61 @@ export default function App() {
       window.removeEventListener('drop', onDrop);
     };
   }, []);
+
+  const toggleTheme = () => {
+    if (!settings) return;
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    void actions.updateSettings({ theme: next });
+  };
+
+  const commands = useMemo<Command[]>(() => {
+    const list: Command[] = [
+      { id: 'add', group: 'Go', label: 'New download', hint: 'Ctrl N', icon: <DownloadIcon size={15} />, run: () => openAdd() },
+      { id: 'settings', group: 'Go', label: 'Open settings', icon: <CommandIcon size={15} />, run: () => setSettingsOpen(true) },
+      { id: 'stats', group: 'Go', label: 'Statistics', run: () => { setView('stats'); setSelectedId(null); } },
+      { id: 'all', group: 'Go', label: 'All downloads', run: () => { setView('list'); setFilter('all'); setCategory(null); } },
+      { id: 'f-active', group: 'Filter', label: 'Downloading', run: () => { setView('list'); setFilter('active'); } },
+      { id: 'f-queued', group: 'Filter', label: 'Queued', run: () => { setView('list'); setFilter('queued'); } },
+      { id: 'f-completed', group: 'Filter', label: 'Completed', run: () => { setView('list'); setFilter('completed'); } },
+      { id: 'f-paused', group: 'Filter', label: 'Paused', run: () => { setView('list'); setFilter('paused'); } },
+      { id: 'f-failed', group: 'Filter', label: 'Failed', run: () => { setView('list'); setFilter('failed'); } },
+      { id: 'pause-all', group: 'Actions', label: 'Pause all downloads', icon: <Pause size={15} />, run: () => void actions.pauseAll() },
+      { id: 'resume-all', group: 'Actions', label: 'Resume all downloads', icon: <Play size={15} />, run: () => void actions.resumeAll() },
+      {
+        id: 'retry-failed',
+        group: 'Actions',
+        label: 'Retry every failed download',
+        icon: <Refresh size={15} />,
+        run: () => {
+          const failed = downloads.filter((download) => download.status === 'failed');
+          if (failed.length === 0) return;
+          void actions.bulkEach(failed, 'retry');
+        },
+      },
+      { id: 'clear-done', group: 'Actions', label: 'Clear completed downloads', icon: <Trash size={15} />, run: () => void actions.clearCompleted() },
+      { id: 'cleanup', group: 'Actions', label: 'Clean up stray part files', run: () => void actions.cleanup() },
+      { id: 'turbo', group: 'Speed', label: 'Turbo for 30 minutes', keywords: 'unlimited boost', run: () => void actions.turbo(30) },
+      ...(turboMinutes > 0
+        ? [{ id: 'turbo-off', group: 'Speed', label: 'Turn turbo off', run: () => void actions.turbo(0) }]
+        : []),
+      { id: 'theme', group: 'Appearance', label: 'Toggle dark / light theme', run: toggleTheme },
+    ];
+
+    for (const download of downloads.slice(0, 12)) {
+      list.push({
+        id: `open-${download.id}`,
+        group: 'Downloads',
+        label: download.fileName,
+        hint: download.status,
+        keywords: download.url,
+        run: () => {
+          setView('list');
+          setSelectedId(download.id);
+        },
+      });
+    }
+    return list;
+  }, [downloads, turboMinutes, settings]);
 
   if (!ready) {
     return (
@@ -320,6 +424,16 @@ export default function App() {
           />
 
           <div className="list-scroll">
+            {hasSyntax(query) ? (
+              <div className="syntax-hint">
+                <span>
+                  Filtering with <b>status:</b> <b>type:</b> <b>host:</b> <b>size:&gt;1gb</b>
+                </span>
+                <button className="link-btn" onClick={() => setQuery('')} type="button">
+                  Clear
+                </button>
+              </div>
+            ) : null}
             {!connected ? (
               <div
                 className="panel"
@@ -333,6 +447,66 @@ export default function App() {
               </div>
             ) : null}
 
+            {checked.length > 0 ? (
+              <div className="bulk-bar" role="region" aria-label="Bulk actions">
+                <span className="bulk-count">{checked.length} selected</span>
+                <div className="bulk-actions">
+                  <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'pause')} type="button">
+                    <Pause size={13} />
+                    Pause
+                  </button>
+                  <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'resume')} type="button">
+                    <Play size={13} />
+                    Resume
+                  </button>
+                  <button className="btn btn-sm" onClick={() => void actions.bulkEach(checked, 'retry')} type="button">
+                    <Refresh size={13} />
+                    Retry
+                  </button>
+                  <select
+                    className="input mono select-inline"
+                    aria-label="Set priority"
+                    value=""
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      if (!Number.isNaN(value)) {
+                        checked.forEach((download) => void actions.setPriority(download.id, value));
+                      }
+                      event.currentTarget.value = '';
+                    }}
+                  >
+                    <option value="">Priority…</option>
+                    <option value="0">High</option>
+                    <option value="1">Normal</option>
+                    <option value="2">Low</option>
+                  </select>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() => {
+                      if (checked.length === 1) void actions.removeWithUndo(checked[0]!);
+                      else {
+                        void actions.bulkEach(checked, 'cancel');
+                      }
+                      setCheckedIds([]);
+                    }}
+                    type="button"
+                  >
+                    <Trash size={13} />
+                    Remove
+                  </button>
+                </div>
+                <button
+                  className="icon-btn"
+                  onClick={() => setCheckedIds([])}
+                  aria-label="Clear selection"
+                  title="Clear selection"
+                  type="button"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ) : null}
+
             <DownloadList
               downloads={filtered}
               selectedId={selectedId}
@@ -340,6 +514,8 @@ export default function App() {
               onAdd={() => openAdd()}
               hasAny={downloads.length > 0}
               query={query}
+              checkedIds={checkedIds}
+              onToggleCheck={toggleCheck}
             />
           </div>
           </>
@@ -351,7 +527,7 @@ export default function App() {
             download={selected}
             onClose={() => setSelectedId(null)}
             onRemove={async () => {
-              await actions.cancel(selected.id);
+              await actions.removeWithUndo(selected);
               setSelectedId(null);
             }}
           />
@@ -375,6 +551,8 @@ export default function App() {
           </div>
         </div>
       ) : null}
+
+      {paletteOpen ? <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} /> : null}
 
       <Toasts />
     </>

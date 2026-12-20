@@ -76,6 +76,37 @@ pub fn default_category() -> String {
     "other".to_string()
 }
 
+pub fn default_true() -> bool {
+    true
+}
+
+/// One "packagizer" rule: when the URL or the file name matches, override the
+/// folder, priority, limit or connection count for that download.
+///
+/// Kept deliberately simple — a case-insensitive substring or glob — because a
+/// rules engine you cannot read at a glance is a rules engine nobody uses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `url`, `host`, `name` or `ext`.
+    #[serde(default)]
+    pub field: String,
+    /// Substring to look for; `*` works as a wildcard at both ends.
+    #[serde(default)]
+    pub pattern: String,
+    /// Empty = keep the folder the download would have used anyway.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub connections: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
@@ -191,6 +222,13 @@ pub struct Settings {
     /// `pause` or `retry` when the watchdog fires.
     #[serde(default = "default_low_speed_action")]
     pub low_speed_action: String,
+    /// Packagizer rules, applied in order; the first match wins per field.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    /// Refuse to start a download when the disk has less than this many bytes
+    /// free (0 = no guard). Protects big queues on small disks.
+    #[serde(default)]
+    pub min_free_disk: u64,
 }
 
 impl Default for Settings {
@@ -221,6 +259,8 @@ impl Default for Settings {
             low_speed_limit: 0,
             low_speed_seconds: default_low_speed_seconds(),
             low_speed_action: default_low_speed_action(),
+            rules: Vec::new(),
+            min_free_disk: 0,
         }
     }
 }

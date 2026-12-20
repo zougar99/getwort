@@ -448,10 +448,12 @@ async fn import_downloads(
         .unwrap_or("getwort");
     let start = body.get("start").and_then(|value| value.as_bool()).unwrap_or(true);
 
-    let inputs = if format == "aria2" {
-        parse_aria2_input(data, start)?
-    } else {
-        parse_getwort_export(data, start)?
+    let inputs = match format {
+        "aria2" => parse_aria2_input(data, start)?,
+        "metalink" => parse_metalink(data, start)?,
+        // Contents win over the label: a .meta4 the user pasted still works.
+        _ if data.contains("<metalink") || data.contains("<file name=") => parse_metalink(data, start)?,
+        _ => parse_getwort_export(data, start)?,
     };
     if inputs.is_empty() {
         return Err(ApiError::bad_request("Nothing to import"));
@@ -471,6 +473,93 @@ async fn import_downloads(
         "errors": errors,
         "downloads": shared.list(),
     })))
+}
+
+/// Minimal metalink reader: `<file name="…">` with `<url>` mirrors and a
+/// `<hash type="sha-256">`. Enough for the .meta4 files aria2 and mirror sites
+/// publish, without pulling an XML dependency into the engine.
+fn parse_metalink(data: &str, start: bool) -> Result<Vec<AddInput>, ApiError> {
+    fn attribute(tag: &str, name: &str) -> Option<String> {
+        let index = tag.find(&format!("{name}="))?;
+        let rest = &tag[index + name.len() + 1..];
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let body = &rest[1..];
+        let end = body.find(quote)?;
+        Some(body[..end].to_string())
+    }
+
+    let mut inputs = Vec::new();
+    for block in data.split("<file").skip(1) {
+        let name = attribute(block, "name").unwrap_or_default();
+
+        let mut urls: Vec<String> = Vec::new();
+        let mut rest = block;
+        while let Some(open) = rest.find("<url") {
+            let after = &rest[open..];
+            let Some(tag_end) = after.find('>') else { break };
+            let body = &after[tag_end + 1..];
+            let Some(close) = body.find("</url>") else { break };
+            let url = body[..close].trim().to_string();
+            if url.starts_with("http") && !urls.iter().any(|known| known == &url) {
+                urls.push(url);
+            }
+            rest = &body[close + 6..];
+        }
+
+        if urls.is_empty() {
+            continue;
+        }
+
+        let mut checksum = None;
+        let mut checksum_type = None;
+        let mut hashes = block;
+        while let Some(open) = hashes.find("<hash") {
+            let after = &hashes[open..];
+            let Some(tag_end) = after.find('>') else { break };
+            let tag = &after[..tag_end];
+            let body = &after[tag_end + 1..];
+            let Some(close) = body.find("</hash>") else { break };
+            let algorithm = attribute(tag, "type").unwrap_or_default().to_lowercase();
+            let value = body[..close].trim().to_string();
+            if !value.is_empty() {
+                let mapped = match algorithm.as_str() {
+                    "sha-256" | "sha256" => Some("sha256"),
+                    "sha-1" | "sha1" => Some("sha1"),
+                    "md5" => Some("md5"),
+                    _ => None,
+                };
+                if let Some(mapped) = mapped {
+                    checksum = Some(value);
+                    checksum_type = Some(mapped.to_string());
+                    break;
+                }
+            }
+            hashes = &body[close + 7..];
+        }
+
+        inputs.push(AddInput {
+            url: urls[0].clone(),
+            mirrors: urls[1..].to_vec(),
+            priority: None,
+            limit: None,
+            max_retries: None,
+            dir: None,
+            file_name: if name.trim().is_empty() { None } else { Some(name) },
+            connections: None,
+            checksum,
+            checksum_type,
+            headers: None,
+            start,
+        });
+    }
+
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request("No <file> entries in that metalink"));
+    }
+    Ok(inputs)
 }
 
 fn parse_getwort_export(data: &str, start: bool) -> Result<Vec<AddInput>, ApiError> {
@@ -1086,6 +1175,31 @@ mod tests {
         assert!(!version_is_newer("1.0.0", "1.0.0"));
         assert!(!version_is_newer("0.9.0", "1.0.0"));
         assert!(version_is_newer("1.1", "1.0.4"));
+    }
+
+    #[test]
+    fn parses_metalink_files() {
+        let xml = r#"<?xml version="1.0"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="ubuntu.iso">
+    <hash type="sha-256">ABCDEF0123</hash>
+    <url priority="1">https://a.example/ubuntu.iso</url>
+    <url priority="2">https://b.example/ubuntu.iso</url>
+  </file>
+  <file name="notes.txt">
+    <hash type="md5">00ff00ff</hash>
+    <url>https://c.example/notes.txt</url>
+  </file>
+</metalink>"#;
+        let inputs = parse_metalink(xml, true).expect("metalink");
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].file_name.as_deref(), Some("ubuntu.iso"));
+        assert_eq!(inputs[0].url, "https://a.example/ubuntu.iso");
+        assert_eq!(inputs[0].mirrors, vec!["https://b.example/ubuntu.iso".to_string()]);
+        assert_eq!(inputs[0].checksum.as_deref(), Some("ABCDEF0123"));
+        assert_eq!(inputs[0].checksum_type.as_deref(), Some("sha256"));
+        assert_eq!(inputs[1].checksum_type.as_deref(), Some("md5"));
+        assert!(parse_metalink("<metalink></metalink>", true).is_err());
     }
 
     #[test]

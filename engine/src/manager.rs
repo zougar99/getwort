@@ -56,6 +56,10 @@ pub struct Shared {
     pub turbo_until: AtomicU64,
     /// Downloads currently sitting below the low-speed threshold.
     pub slow_since: Mutex<HashMap<String, Instant>>,
+    /// 1/0 cache of the disk guard, refreshed every few seconds.
+    pub disk_ok: AtomicU64,
+    pub disk_checked_at: AtomicU64,
+    pub disk_warned_at: AtomicU64,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -270,6 +274,33 @@ impl Shared {
 
     // ------------------------------------------------------------------ add
 
+    /// First enabled rule whose pattern matches this download, if any.
+    fn match_rule<'a>(&self, rules: &'a [crate::types::Rule], url: &str, name: &str) -> Option<&'a crate::types::Rule> {
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(|value| value.to_string()))
+            .unwrap_or_default();
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, tail)| tail.to_lowercase())
+            .unwrap_or_default();
+
+        rules.iter().find(|rule| {
+            if !rule.enabled || rule.pattern.trim().is_empty() {
+                return false;
+            }
+            let needle = rule.pattern.trim().to_lowercase();
+            let haystack = match rule.field.as_str() {
+                "host" => host.to_lowercase(),
+                "name" => name.to_lowercase(),
+                "ext" => extension.clone(),
+                _ => url.to_lowercase(),
+            };
+            // `*` is allowed at both ends; everything else is a plain substring.
+            haystack.contains(needle.trim_matches('*'))
+        })
+    }
+
     pub fn add(self: &Arc<Self>, input: AddInput) -> Result<Download, String> {
         let parsed = reqwest::Url::parse(input.url.trim())
             .map_err(|_| format!("Invalid link: {}", input.url))?;
@@ -304,6 +335,19 @@ impl Shared {
             Some(name) if !name.trim().is_empty() => sanitize_file_name(name.trim(), "download"),
             _ => file_name_from_url(&url).unwrap_or_else(|| "download".to_string()),
         };
+
+        // Packagizer: the first matching rule can redirect the folder, the
+        // priority, the per-download limit or the connection count.
+        let rule = self.match_rule(&settings.rules, &url, &requested);
+        let mut dir = dir;
+        if let Some(rule) = rule {
+            if !rule.dir.trim().is_empty() {
+                let target = std::path::Path::new(rule.dir.trim());
+                if std::fs::create_dir_all(target).is_ok() {
+                    dir = target.to_string_lossy().to_string();
+                }
+            }
+        }
         let auto_named = input
             .file_name
             .as_deref()
@@ -311,7 +355,8 @@ impl Shared {
             .unwrap_or(true);
         // Auto-sort puts each file in a per-category folder (JDownloader/FDM
         // style). Only when the user did not pick a folder themselves.
-        let dir = match (settings.auto_sort, explicit_dir.is_some()) {
+        let rule_dir = rule.is_some_and(|rule| !rule.dir.trim().is_empty());
+        let dir = match (settings.auto_sort && !rule_dir, explicit_dir.is_some()) {
             (true, false) => {
                 let folder = category_folder(category_of(&requested, None));
                 let target = std::path::Path::new(&dir).join(folder);
@@ -325,6 +370,7 @@ impl Shared {
         let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
         let connections = input
             .connections
+            .or_else(|| rule.and_then(|rule| rule.connections))
             .unwrap_or(settings.connections)
             .clamp(1, 32);
 
@@ -353,8 +399,15 @@ impl Shared {
             url,
             urls: sources,
             category: category_of(&file_name, None).to_string(),
-            priority: input.priority.unwrap_or(PRIORITY_NORMAL).min(PRIORITY_LOW),
-            limit: input.limit.unwrap_or(0),
+            priority: input
+                .priority
+                .or_else(|| rule.and_then(|rule| rule.priority))
+                .unwrap_or(PRIORITY_NORMAL)
+                .min(PRIORITY_LOW),
+            limit: input
+                .limit
+                .or_else(|| rule.and_then(|rule| rule.limit))
+                .unwrap_or(0),
             max_retries: input
                 .max_retries
                 .unwrap_or(settings.max_retries)
@@ -749,6 +802,18 @@ impl Shared {
         if let Some(value) = patch.get("turboMinutes").and_then(|value| value.as_u64()) {
             self.set_turbo(value);
         }
+        if let Some(value) = patch.get("rules") {
+            if let Ok(rules) = serde_json::from_value::<Vec<crate::types::Rule>>(value.clone()) {
+                settings.rules = rules.into_iter().take(50).collect();
+            }
+        }
+        if let Some(value) = patch.get("minFreeDisk") {
+            let bytes = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.min_free_disk);
+            settings.min_free_disk = bytes;
+        }
 
         let network_changed = settings.user_agent != previous_agent
             || settings.proxy != previous_proxy;
@@ -820,12 +885,50 @@ impl Shared {
 
     // ---------------------------------------------------------------- queue
 
+    /// `false` when the configured free-space floor is not met. Cheap: the
+    /// filesystem is asked at most once every three seconds.
+    fn disk_guard_ok(&self, settings: &crate::types::Settings) -> bool {
+        if settings.min_free_disk == 0 {
+            return true;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.disk_checked_at.load(Ordering::Relaxed)) < 3_000 {
+            return self.disk_ok.load(Ordering::Relaxed) == 1;
+        }
+        let ok = fs2::available_space(&settings.download_dir)
+            .map(|free| free >= settings.min_free_disk)
+            .unwrap_or(true);
+        self.disk_ok.store(u64::from(ok), Ordering::Relaxed);
+        self.disk_checked_at.store(now, Ordering::Relaxed);
+        ok
+    }
+
     pub fn tick(self: &Arc<Self>) {
         let desired = self.effective_speed_limit();
         if self.limiter.rate() != desired {
             self.limiter.set_rate(desired);
         }
+        let guard_settings = self.settings();
+        let disk_ok = self.disk_guard_ok(&guard_settings);
+        if !disk_ok {
+            let now = now_ms();
+            if now.saturating_sub(self.disk_warned_at.load(Ordering::Relaxed)) > 60_000 {
+                self.disk_warned_at.store(now, Ordering::Relaxed);
+                let free = fs2::available_space(&guard_settings.download_dir).unwrap_or(0);
+                self.log(
+                    "warn",
+                    format!(
+                        "Disk guard: {} free, below the {} floor — holding new downloads",
+                        crate::util::format_bytes(free),
+                        crate::util::format_bytes(guard_settings.min_free_disk)
+                    ),
+                );
+            }
+        }
         loop {
+            if !disk_ok {
+                break;
+            }
             let max_concurrent = self.settings().max_concurrent.max(1) as usize;
             let (active, next) = {
                 let items = self.downloads.lock().unwrap();
