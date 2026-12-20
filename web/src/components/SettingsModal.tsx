@@ -234,18 +234,6 @@ export function SettingsModal({ settings, system, onClose }: Props) {
             title="Notify me when a download finishes"
             description="A quiet toast, plus a desktop notification in the app."
           />
-          <Switch
-            checked={settings.clipboardWatch}
-            onChange={(value) => change({ clipboardWatch: value })}
-            title="Watch the clipboard for links"
-            description="Offers to download any link you copy."
-          />
-          <Switch
-            checked={settings.launchAtLogin}
-            onChange={(value) => change({ launchAtLogin: value })}
-            title="Start GetWort when I sign in"
-            description="Keeps the queue alive in the background."
-          />
         </div>
 
         <div className="settings-section">
@@ -333,7 +321,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
               <span className="k">
                 <Server size={11} style={{ verticalAlign: -1 }} /> Engine
               </span>
-              <span className="v">Node {system?.node ?? '—'}</span>
+              <span className="v">{system?.engine ?? 'Rust engine'}</span>
             </div>
           </div>
         </div>

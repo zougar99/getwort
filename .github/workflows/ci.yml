@@ -3,16 +3,74 @@ name: ci
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
-  test:
-    name: typecheck + tests (linux)
+  engine:
+    name: Engine · tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: cargo test
+        shell: bash
+        run: cargo test --locked -p getwort-engine --all-targets 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cargo.lock
+          path: Cargo.lock
+          if-no-files-found: ignore
+
+  app:
+    name: App · compile (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux webview dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        shell: bash
+        run: cargo check --locked -p getwort-app --all-targets 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+
+  web:
+    name: UI · typecheck + build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,63 +80,51 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
       - run: npm run build
+      - name: Committed web/dist is up to date
+        run: git diff --exit-code --stat -- web/dist
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### UI build failed'; echo; echo '```'; npm run typecheck 2>&1 | tail -c 20000; git diff --stat -- web/dist; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
-  package:
-    name: installers (${{ matrix.target }})
-    needs: test
+  release:
+    name: Installers (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux
-          - os: windows-latest
-            target: windows
+        os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: Install the desktop toolchain
-        working-directory: desktop
-        run: npm install
-      - name: Build the installers
-        run: npm run dist
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/electron-builder-cache
-      - uses: actions/upload-artifact@v4
-        with:
-          name: getwort-${{ matrix.target }}
-          if-no-files-found: ignore
-          path: |
-            release/*.AppImage
-            release/*.deb
-            release/*.exe
-            release/*.blockmap
-            release/latest*.yml
-
-  release:
-    name: attach installers to the release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: package
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-      - name: Publish
+      - name: Linux webview dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install tauri-cli --version "^2" --locked
+      - name: cargo tauri build
+        shell: bash
+        run: cargo tauri build 2>&1 | tee build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --title "GetWort $TAG"
-          find artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.exe' -o -name '*.blockmap' -o -name 'latest*.yml' \) -print -exec gh release upload "$TAG" {} --clobber \;
+          { echo "### Installer build failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: getwort-${{ runner.os }}
+          path: |
+            target/release/bundle/deb/**
+            target/release/bundle/appimage/**
+            target/release/bundle/nsis/**
+          if-no-files-found: warn

@@ -1,0 +1,156 @@
+//! Shared data types. Field names are camelCase on the wire so the React UI
+//! can consume them unchanged.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Queued,
+    Probing,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl Status {
+    pub fn is_active(self) -> bool {
+        matches!(self, Status::Probing | Status::Downloading)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Queued => "queued",
+            Status::Probing => "probing",
+            Status::Downloading => "downloading",
+            Status::Paused => "paused",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Canceled => "canceled",
+        }
+    }
+}
+
+/// A byte range of the remote file. `end` is exclusive; `end == 0` means the
+/// server did not tell us the size and the stream defines the end.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Segment {
+    pub start: u64,
+    pub end: u64,
+    pub pos: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    pub file_name: String,
+    pub dir: String,
+    pub file_path: String,
+    pub part_path: String,
+    pub size: u64,
+    pub downloaded: u64,
+    pub status: Status,
+    pub created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    pub speed: f64,
+    pub eta: Option<f64>,
+    pub connections: u32,
+    pub active_connections: u32,
+    pub resumable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_named: Option<bool>,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub download_dir: String,
+    pub max_concurrent: u32,
+    pub connections: u32,
+    pub speed_limit: u64,
+    pub auto_resume: bool,
+    pub theme: String,
+    pub accent: String,
+    pub notify_on_complete: bool,
+    pub clipboard_watch: bool,
+    pub launch_at_login: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_dir: crate::config::default_download_dir_string(),
+            max_concurrent: 3,
+            connections: 8,
+            speed_limit: 0,
+            auto_resume: true,
+            theme: "dark".to_string(),
+            accent: "violet".to_string(),
+            notify_on_complete: true,
+            clipboard_watch: false,
+            launch_at_login: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub platform: String,
+    pub arch: String,
+    pub hostname: String,
+    pub cpu_count: usize,
+    pub total_memory: u64,
+    pub free_memory: u64,
+    pub data_dir: String,
+    pub download_dir: String,
+    pub free_disk: u64,
+    pub total_disk: u64,
+    pub engine: String,
+    pub version: String,
+    pub desktop: bool,
+    pub uptime: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub total: u64,
+    pub active: u64,
+    pub queued: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub paused: u64,
+    pub total_downloaded: u64,
+    pub current_speed: f64,
+}

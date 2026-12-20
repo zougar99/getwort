@@ -1,0 +1,19 @@
+[package]
+name = "getwort-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GetWort desktop download manager (Tauri 2 shell)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+getwort-engine = { path = "../engine" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[[bin]]
+name = "getwort"
+path = "src/main.rs"

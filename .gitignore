@@ -1,6 +1,5 @@
 node_modules/
-dist/
-dist-desktop/
+target/
 release/
 *.log
 .DS_Store
@@ -10,3 +9,6 @@ data/
 *.tsbuildinfo
 .env
 .env.local
+src-tauri/gen/
+comment.md
+build.log

@@ -1,0 +1,124 @@
+//! GetWort engine — a small, fast download engine in Rust.
+//!
+//! * multi-connection, resumable HTTP downloads written at absolute offsets
+//! * a queue with a concurrency limit and per-download segment plans
+//! * a local REST + SSE API (used by the desktop shell and the browser UI)
+//! * the built React UI embedded in the binary, so one file serves everything
+//!
+//! Run it standalone with `cargo run -p getwort-engine` (default port 5178).
+
+pub mod api;
+pub mod config;
+pub mod job;
+pub mod manager;
+pub mod net;
+pub mod probe;
+pub mod ratelimit;
+pub mod store;
+pub mod types;
+pub mod util;
+
+use crate::manager::Shared;
+use crate::types::{Settings, Status};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+#[derive(Clone, Debug)]
+pub struct StartOptions {
+    pub port: u16,
+    pub host: String,
+    pub data_dir: Option<PathBuf>,
+    pub desktop: bool,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            port: 5178,
+            host: "127.0.0.1".to_string(),
+            data_dir: None,
+            desktop: false,
+        }
+    }
+}
+
+pub struct RunningServer {
+    pub url: String,
+    pub addr: SocketAddr,
+    pub shared: Arc<Shared>,
+}
+
+pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
+    let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
+    let (settings, mut downloads) = store::load(&data_dir);
+
+    // Anything that was still running when we quit is resumed (or paused).
+    for record in downloads.iter_mut() {
+        if record.status.is_active() || record.status == Status::Queued {
+            record.status = if settings.auto_resume {
+                Status::Queued
+            } else {
+                Status::Paused
+            };
+        }
+        record.speed = 0.0;
+        record.active_connections = 0;
+        record.eta = None;
+    }
+
+    let (events, _) = broadcast::channel::<String>(512);
+    let limiter = Arc::new(ratelimit::SpeedLimiter::new(settings.speed_limit));
+
+    let shared = Arc::new(Shared {
+        downloads: Mutex::new(downloads),
+        settings: Mutex::new(settings.clone()),
+        events,
+        limiter,
+        client: net::build_client(),
+        data_dir: data_dir.clone(),
+        desktop: options.desktop,
+        dirty: AtomicBool::new(false),
+        stops: Mutex::new(HashMap::new()),
+        jobs: Mutex::new(HashSet::new()),
+        samples: Mutex::new(HashMap::new()),
+        started: Instant::now(),
+        last_save: Mutex::new(Instant::now()),
+    });
+
+    let app = api::router(shared.clone());
+    let address = format!("{}:{}", options.host, options.port);
+    let listener = tokio::net::TcpListener::bind(address.as_str()).await?;
+    let addr = listener.local_addr()?;
+
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("[getwort] server stopped: {error}");
+        }
+    });
+
+    // Scheduler: starts queued downloads, updates speeds, flushes state.
+    let scheduler = shared.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(400));
+        loop {
+            ticker.tick().await;
+            scheduler.tick();
+        }
+    });
+
+    Ok(RunningServer {
+        url: format!("http://127.0.0.1:{}", addr.port()),
+        addr,
+        shared,
+    })
+}
+
+/// Settings with defaults applied for the current machine (used by tests).
+pub fn default_settings() -> Settings {
+    Settings::default()
+}

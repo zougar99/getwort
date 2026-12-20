@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["engine", "src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+# The engine is IO bound; keep debug builds quick to compile.
+opt-level = 0
