@@ -13,7 +13,7 @@ use crate::util::{
 };
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,6 +50,12 @@ pub struct Shared {
     pub session: AtomicU64,
     /// (timestamp ms, total speed B/s) samples for the statistics chart.
     pub history: Mutex<Vec<(u64, f64)>>,
+    /// Recent human-readable lines, shown in Settings → Tools.
+    pub logs: Mutex<VecDeque<(u64, String, String)>>,
+    /// Unix ms until the global limit is bypassed (turbo mode), or 0.
+    pub turbo_until: AtomicU64,
+    /// Downloads currently sitting below the low-speed threshold.
+    pub slow_since: Mutex<HashMap<String, Instant>>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -175,7 +181,9 @@ impl Shared {
     }
 
     pub fn system(&self) -> SystemInfo {
-        config::system_info(&self.settings(), &self.data_dir, self.desktop, self.started)
+        let mut info = config::system_info(&self.settings(), &self.data_dir, self.desktop, self.started);
+        info.turbo_until = self.turbo_until();
+        info
     }
 
     // ---------------------------------------------------------------- events
@@ -188,6 +196,48 @@ impl Shared {
         if let Some(download) = self.get(id) {
             self.emit(json!({ "type": "download", "download": download, "reason": reason }));
         }
+    }
+
+    /// Append a line to the in-memory log (newest last, capped at 300).
+    pub fn log(&self, level: &str, message: impl Into<String>) {
+        let mut logs = self.logs.lock().unwrap();
+        logs.push_back((now_ms(), level.to_string(), message.into()));
+        while logs.len() > 300 {
+            logs.pop_front();
+        }
+    }
+
+    pub fn logs(&self) -> Vec<Value> {
+        self.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, level, message)| json!({ "at": at, "level": level, "message": message }))
+            .collect()
+    }
+
+    /// Unix ms until the global limit is bypassed (0 = not in turbo).
+    pub fn turbo_until(&self) -> u64 {
+        self.turbo_until.load(Ordering::Relaxed)
+    }
+
+    /// Bypass the global limit for `minutes`, or stop it with 0.
+    pub fn set_turbo(&self, minutes: u64) {
+        let until = if minutes == 0 {
+            0
+        } else {
+            now_ms() + minutes * 60_000
+        };
+        self.turbo_until.store(until, Ordering::Relaxed);
+        if minutes == 0 {
+            self.log("info", "Turbo mode stopped");
+            self.toast("Speed limit back on", "info");
+        } else {
+            self.log("info", format!("Turbo mode: no global limit for {minutes} min"));
+            self.toast(&format!("Turbo for {minutes} min — limit off"), "success");
+        }
+        self.emit(json!({ "type": "turbo", "until": until }));
+        self.tick();
     }
 
     pub fn toast(&self, message: &str, level: &str) {
@@ -351,6 +401,10 @@ impl Shared {
         };
 
         self.downloads.lock().unwrap().push(record.clone());
+        self.log(
+            "info",
+            format!("Added {} ({})", record.file_name, record.id.chars().take(8).collect::<String>()),
+        );
         self.emit_download(&record.id, "added");
         self.save();
         self.tick();
@@ -377,6 +431,7 @@ impl Shared {
         if let Some(sender) = self.stops.lock().unwrap().get(id) {
             let _ = sender.send(true);
         }
+        self.log("info", format!("Paused {id}"));
         self.update(id, |download| {
             if download.status.is_active() {
                 download.status = Status::Paused;
@@ -403,6 +458,7 @@ impl Shared {
             download.error = None;
             download.manual_start = Some(false);
         }
+        self.log("info", format!("Resumed {id}"));
         self.emit_download(id, "resumed");
         self.tick();
         self.get(id).ok_or_else(|| "Download not found".to_string())
@@ -676,6 +732,24 @@ impl Shared {
         if let Some(value) = patch.get("onCompleteCommand").and_then(|value| value.as_str()) {
             settings.on_complete_command = value.to_string();
         }
+        if let Some(value) = patch.get("lowSpeedLimit") {
+            let limit = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.low_speed_limit);
+            settings.low_speed_limit = limit;
+        }
+        if let Some(value) = patch.get("lowSpeedSeconds").and_then(|value| value.as_u64()) {
+            settings.low_speed_seconds = value.clamp(5, 3600);
+        }
+        if let Some(value) = patch.get("lowSpeedAction").and_then(|value| value.as_str()) {
+            if matches!(value, "pause" | "retry") {
+                settings.low_speed_action = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("turboMinutes").and_then(|value| value.as_u64()) {
+            self.set_turbo(value);
+        }
 
         let network_changed = settings.user_agent != previous_agent
             || settings.proxy != previous_proxy;
@@ -685,6 +759,7 @@ impl Shared {
             self.rebuild_client();
         }
         self.save();
+        self.log("info", "Settings updated");
         self.emit(json!({ "type": "settings", "settings": settings }));
         settings
     }
@@ -692,6 +767,9 @@ impl Shared {
     /// Speed limit that should be in force right now: the schedule window can
     /// override the plain global limit (FDM-style "slow at night").
     pub fn effective_speed_limit(&self) -> u64 {
+        if self.turbo_until() > now_ms() {
+            return 0;
+        }
         let settings = self.settings();
         if !settings.schedule_enabled || settings.schedule_limit == 0 {
             return settings.speed_limit;
@@ -838,7 +916,7 @@ impl Shared {
         });
     }
 
-    fn measure_speeds(&self) {
+    fn measure_speeds(self: &Arc<Self>) {
         let now = Instant::now();
         let active: Vec<(String, u64, u64)> = {
             let items = self.downloads.lock().unwrap();
@@ -892,6 +970,74 @@ impl Shared {
                 download.eta = eta;
             });
             self.emit_download(&id, "progress");
+        }
+
+        self.guard_low_speed();
+    }
+
+    /// Watchdog (IDM/aria2 style): a download that stays under the configured
+    /// rate for long enough is either paused or restarted from scratch.
+    fn guard_low_speed(self: &Arc<Self>) {
+        let settings = self.settings();
+        if settings.low_speed_limit == 0 {
+            self.slow_since.lock().unwrap().clear();
+            return;
+        }
+
+        let now = Instant::now();
+        let active: Vec<(String, f64)> = {
+            let items = self.downloads.lock().unwrap();
+            items
+                .iter()
+                .filter(|download| download.status == Status::Downloading)
+                .map(|download| (download.id.clone(), download.speed))
+                .collect()
+        };
+
+        let mut fired: Vec<String> = Vec::new();
+        {
+            let mut slow = self.slow_since.lock().unwrap();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (id, speed) in &active {
+                seen.insert(id.clone());
+                if *speed < settings.low_speed_limit as f64 {
+                    let since = *slow.entry(id.clone()).or_insert(now);
+                    if now.duration_since(since).as_secs() >= settings.low_speed_seconds {
+                        fired.push(id.clone());
+                    }
+                } else {
+                    slow.remove(id);
+                }
+            }
+            slow.retain(|key, _| seen.contains(key));
+        }
+
+        for id in fired {
+            self.slow_since.lock().unwrap().remove(&id);
+            let name = self
+                .get(&id)
+                .map(|download| download.file_name)
+                .unwrap_or_else(|| id.clone());
+            if settings.low_speed_action == "retry" {
+                self.log("warn", format!("{name}: too slow, restarting from scratch"));
+                self.toast(&format!("{name} is too slow — restarting"), "info");
+                if let Some(sender) = self.stops.lock().unwrap().get(&id) {
+                    let _ = sender.send(true);
+                }
+                self.update(&id, |download| {
+                    download.segments.clear();
+                    download.downloaded = 0;
+                    download.status = Status::Queued;
+                    download.speed = 0.0;
+                    download.eta = None;
+                    download.active_connections = 0;
+                });
+                self.emit_download(&id, "status");
+            } else {
+                self.log("warn", format!("{name}: too slow, pausing"));
+                self.toast(&format!("{name} is too slow — paused"), "info");
+                let _ = self.pause(&id);
+            }
         }
     }
 }

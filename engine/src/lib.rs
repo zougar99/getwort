@@ -20,7 +20,7 @@ pub mod util;
 
 use crate::manager::Shared;
 use crate::types::{Settings, Status};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -87,6 +87,9 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         all_time: AtomicU64::new(all_time),
         session: AtomicU64::new(0),
         history: Mutex::new(Vec::new()),
+        logs: Mutex::new(VecDeque::new()),
+        turbo_until: AtomicU64::new(0),
+        slow_since: Mutex::new(HashMap::new()),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
         dirty: AtomicBool::new(false),

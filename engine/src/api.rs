@@ -30,6 +30,12 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/downloads/export", get(export_downloads))
         .route("/api/downloads/import", post(import_downloads))
         .route("/api/stats", get(stats))
+        .route("/api/logs", get(logs))
+        .route("/api/update", get(check_update))
+        .route("/api/tools/hash", post(tool_hash))
+        .route("/api/tools/check", post(tool_check))
+        .route("/api/tools/cleanup", post(tool_cleanup))
+        .route("/api/turbo", post(set_turbo))
         .route("/api/downloads/:id", get(get_download).delete(delete_download))
         .route("/api/downloads/:id/action", post(download_action))
         .route("/api/settings", get(get_settings).patch(patch_settings))
@@ -160,6 +166,229 @@ async fn get_download(
         .ok_or_else(|| ApiError::not_found("Download not found"))
 }
 
+
+async fn logs(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    Json(json!({ "logs": shared.logs() }))
+}
+
+/// Ask GitHub for the newest release tag. A network failure is reported, never
+/// fatal — the desktop app must keep working offline.
+async fn check_update(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = shared.client();
+    let response = client
+        .get("https://api.github.com/repos/zougar99/getwort/releases/latest")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await;
+
+    let latest = match response {
+        Ok(response) if response.status().is_success() => {
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let tag = body
+                .get("tag_name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim_start_matches('v')
+                .to_string();
+            let url = body
+                .get("html_url")
+                .and_then(|value| value.as_str())
+                .unwrap_or("https://github.com/zougar99/getwort/releases")
+                .to_string();
+            json!({ "tag": tag, "url": url })
+        }
+        Ok(response) => {
+            return Json(json!({
+                "ok": false,
+                "current": current,
+                "error": format!("GitHub answered {}", response.status()),
+            }))
+        }
+        Err(error) => {
+            return Json(json!({
+                "ok": false,
+                "current": current,
+                "error": format!("{error}"),
+            }))
+        }
+    };
+
+    let tag = latest
+        .get("tag")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    Json(json!({
+        "ok": true,
+        "current": current,
+        "latest": tag,
+        "url": latest.get("url").cloned().unwrap_or(Value::Null),
+        "newer": version_is_newer(&tag, &current),
+        "checkedAt": crate::util::now_ms(),
+    }))
+}
+
+/// Naive semver compare: `1.2.10` is newer than `1.2.9`, `v` prefixes ignored.
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    fn parts(text: &str) -> Vec<u64> {
+        text.trim_start_matches('v')
+            .split(['.', '-', '+'])
+            .map(|piece| piece.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let left = parts(candidate);
+    let right = parts(current);
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+async fn set_turbo(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Json<Value> {
+    let minutes = body
+        .get("minutes")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(30)
+        .min(24 * 60);
+    shared.set_turbo(minutes);
+    Json(json!({ "ok": true, "until": shared.turbo_until() }))
+}
+
+/// Hash a file on this machine (the checksum helper in Settings → Tools).
+async fn tool_hash(
+    State(_shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let path = body
+        .get("path")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Choose a file first"))?;
+    let algorithm = body
+        .get("algorithm")
+        .and_then(|value| value.as_str())
+        .unwrap_or("sha256")
+        .to_lowercase();
+    if !matches!(algorithm.as_str(), "sha256" | "sha1" | "md5") {
+        return Err(ApiError::bad_request("Unknown algorithm"));
+    }
+    if !std::path::Path::new(&path).is_file() {
+        return Err(ApiError::not_found("That file does not exist"));
+    }
+    let target = path.clone();
+    let method = algorithm.clone();
+    let hash = tokio::task::spawn_blocking(move || crate::job::hash_file(&target, &method))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Hash task failed"))?
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(json!({ "path": path, "algorithm": algorithm, "hash": hash })))
+}
+
+/// Probe a URL without downloading it: status, size, ranges and latency.
+async fn tool_check(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let url = body
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Paste a link first"))?;
+    let parsed =
+        reqwest::Url::parse(&url).map_err(|_| ApiError::bad_request("That is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request("Only http and https are supported"));
+    }
+
+    let started = std::time::Instant::now();
+    let client = shared.client();
+    let response = client
+        .head(parsed.clone())
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await;
+    let (status, size, resumable, content_type) = match response {
+        Ok(response) => {
+            let status = response.status();
+            let headers = response.headers();
+            let size = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let resumable = headers.contains_key(header::ACCEPT_RANGES);
+            let content_type = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+            (status.as_u16(), size, resumable, content_type)
+        }
+        Err(error) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "url": url,
+                "error": format!("{error}"),
+                "ms": started.elapsed().as_millis() as u64,
+            })))
+        }
+    };
+
+    Ok(Json(json!({
+        "ok": status < 400,
+        "url": url,
+        "status": status,
+        "size": size,
+        "resumable": resumable,
+        "contentType": content_type,
+        "ms": started.elapsed().as_millis() as u64,
+    })))
+}
+
+/// Delete `*.getwort.part` files that no download in the list still owns.
+async fn tool_cleanup(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let settings = shared.settings();
+    let owned: std::collections::HashSet<String> = shared
+        .list()
+        .iter()
+        .map(|download| download.part_path.clone())
+        .collect();
+
+    let mut removed = Vec::new();
+    let mut bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&settings.download_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().map(|value| value.to_string_lossy().to_string());
+            let Some(name) = name else { continue };
+            if !name.ends_with(".getwort.part") {
+                continue;
+            }
+            let full = path.to_string_lossy().to_string();
+            if owned.contains(&full) {
+                continue;
+            }
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                bytes += size;
+                removed.push(name);
+            }
+        }
+    }
+
+    shared.log(
+        "info",
+        format!("Cleanup removed {} stray part file(s), {bytes} bytes", removed.len()),
+    );
+    Json(json!({ "ok": true, "removed": removed, "bytes": bytes }))
+}
 
 async fn stats(State(shared): State<Arc<Shared>>) -> Json<Value> {
     Json(json!({
@@ -704,6 +933,16 @@ async fn open_path(
                 crate::manager::open_external(path);
             }
         }
+        Some("url") => {
+            if let Some(url) = body.get("path").and_then(|value| value.as_str()) {
+                if matches!(
+                    reqwest::Url::parse(url).map(|parsed| parsed.scheme().to_string()),
+                    Ok(scheme) if scheme == "http" || scheme == "https"
+                ) {
+                    crate::manager::open_external(url);
+                }
+            }
+        }
         _ => return Err(ApiError::bad_request("Unknown target")),
     }
     Ok(Json(json!({ "ok": true })))
@@ -836,6 +1075,15 @@ mod tests {
         assert_eq!(inputs[0].mirrors, vec!["https://m.com/a.bin".to_string()]);
         assert_eq!(inputs[0].priority, Some(0));
         assert_eq!(inputs[0].connections, Some(4));
+    }
+
+    #[test]
+    fn compares_versions() {
+        assert!(version_is_newer("1.2.10", "1.2.9"));
+        assert!(version_is_newer("v2.0.0", "1.9.9"));
+        assert!(!version_is_newer("1.0.0", "1.0.0"));
+        assert!(!version_is_newer("0.9.0", "1.0.0"));
+        assert!(version_is_newer("1.1", "1.0.4"));
     }
 
     #[test]

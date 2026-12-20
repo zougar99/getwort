@@ -56,6 +56,14 @@ pub fn default_retries() -> u32 {
     8
 }
 
+pub fn default_low_speed_seconds() -> u64 {
+    30
+}
+
+pub fn default_low_speed_action() -> String {
+    "pause".to_string()
+}
+
 pub fn default_schedule_start() -> String {
     "01:00".to_string()
 }
@@ -174,6 +182,15 @@ pub struct Settings {
     /// Shell command run after a download completes.
     #[serde(default)]
     pub on_complete_command: String,
+    /// Low-speed watchdog: below this rate (B/s) a download is considered stuck.
+    #[serde(default)]
+    pub low_speed_limit: u64,
+    /// How long the download may stay below `low_speed_limit` before acting.
+    #[serde(default = "default_low_speed_seconds")]
+    pub low_speed_seconds: u64,
+    /// `pause` or `retry` when the watchdog fires.
+    #[serde(default = "default_low_speed_action")]
+    pub low_speed_action: String,
 }
 
 impl Default for Settings {
@@ -201,6 +218,9 @@ impl Default for Settings {
             utc_offset_minutes: 0,
             shutdown_when_done: false,
             on_complete_command: String::new(),
+            low_speed_limit: 0,
+            low_speed_seconds: default_low_speed_seconds(),
+            low_speed_action: default_low_speed_action(),
         }
     }
 }
@@ -222,6 +242,12 @@ pub struct SystemInfo {
     pub version: String,
     pub desktop: bool,
     pub uptime: u64,
+    /// Size of `state.json`, shown in Settings → About.
+    #[serde(default)]
+    pub state_bytes: u64,
+    /// Unix ms until the speed limit is bypassed, or 0.
+    #[serde(default)]
+    pub turbo_until: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

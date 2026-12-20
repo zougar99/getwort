@@ -77,5 +77,9 @@ pub fn system_info(settings: &Settings, data_dir: &Path, desktop: bool, started:
         version: env!("CARGO_PKG_VERSION").to_string(),
         desktop,
         uptime: started.elapsed().as_secs(),
+        state_bytes: std::fs::metadata(crate::store::state_path(data_dir))
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+        turbo_until: 0,
     }
 }

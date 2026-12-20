@@ -160,6 +160,7 @@ pub async fn run_job(shared: Arc<Shared>, id: String, mut stop: watch::Receiver<
                     download.eta = None;
                     download.active_connections = 0;
                 });
+                shared.log("error", format!("{id} failed: {message}"));
                 shared.emit_download(&id, "status");
                 shared.toast(&format!("Download failed: {message}"), "error");
             }
@@ -603,6 +604,10 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
     shared.emit_download(id, "completed");
 
     shared.add_finished_bytes(record.size);
+    shared.log(
+        "info",
+        format!("{} finished ({} bytes)", record.file_name, record.size),
+    );
 
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
