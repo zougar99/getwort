@@ -156,6 +156,26 @@ async fn create_download(
         .get("start")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
+    let mirrors: Vec<String> = body
+        .get("mirrors")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_str())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let priority = body
+        .get("priority")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u8);
+    let limit = body.get("limit").and_then(|value| value.as_u64());
+    let max_retries = body
+        .get("maxRetries")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u32);
 
     let mut added: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
@@ -164,6 +184,10 @@ async fn create_download(
     for (index, url) in urls.iter().enumerate() {
         let input = AddInput {
             url: url.clone(),
+            mirrors: mirrors.clone(),
+            priority,
+            limit,
+            max_retries,
             dir: dir.clone(),
             file_name: if index == 0 { file_name.clone() } else { None },
             connections,
@@ -226,6 +250,20 @@ async fn download_action(
         "resume" => Some(shared.resume(&id).map_err(ApiError::from_message)?),
         "retry" => Some(shared.retry(&id).map_err(ApiError::from_message)?),
         "start" => Some(shared.start_now(&id).map_err(ApiError::from_message)?),
+        "priority" => {
+            let value = body
+                .get("value")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(1) as u8;
+            Some(shared.set_priority(&id, value).map_err(ApiError::from_message)?)
+        }
+        "limit" => {
+            let value = body
+                .get("value")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            Some(shared.set_limit(&id, value).map_err(ApiError::from_message)?)
+        }
         "cancel" => {
             shared.remove(&id, false).map_err(ApiError::from_message)?;
             None

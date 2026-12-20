@@ -86,6 +86,8 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         stops: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashSet::new()),
         samples: Mutex::new(HashMap::new()),
+        claims: Mutex::new(HashMap::new()),
+        limiters: Mutex::new(HashMap::new()),
         started: Instant::now(),
         last_save: Mutex::new(Instant::now()),
     });

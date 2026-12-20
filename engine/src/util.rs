@@ -1,5 +1,6 @@
 //! Small helpers: filenames, HTTP header parsing, time.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,6 +59,15 @@ pub fn sanitize_file_name(name: &str, fallback: &str) -> String {
 
 /// Pick a free path, appending " (1)", " (2)"… like a browser would.
 pub fn unique_path(dir: &str, file_name: &str) -> (String, String) {
+    unique_path_avoiding(dir, file_name, &HashSet::new())
+}
+
+/// Same, but also skips paths that other queued downloads already reserved.
+pub fn unique_path_avoiding(
+    dir: &str,
+    file_name: &str,
+    reserved: &HashSet<String>,
+) -> (String, String) {
     let ext = Path::new(file_name)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
@@ -71,8 +81,9 @@ pub fn unique_path(dir: &str, file_name: &str) -> (String, String) {
     let mut candidate = Path::new(dir).join(file_name);
     let mut index = 1;
     loop {
-        let part = PathBuf::from(format!("{}.getwort.part", candidate.to_string_lossy()));
-        if !candidate.exists() && !part.exists() {
+        let path = candidate.to_string_lossy().to_string();
+        let part = PathBuf::from(format!("{path}.getwort.part"));
+        if !candidate.exists() && !part.exists() && !reserved.contains(&path) {
             break;
         }
         candidate = Path::new(dir).join(format!("{stem} ({index}){ext}"));
@@ -224,6 +235,38 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Coarse bucket used by the UI to group downloads (Gopeed/ABDM style).
+pub fn category_of(file_name: &str, content_type: Option<&str>) -> &'static str {
+    let extension = std::path::Path::new(file_name)
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "flv" | "wmv" | "mpg" | "mpeg" | "ts"
+        | "m3u8" => "video",
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" => "audio",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "heic" | "tiff" => "image",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "cab"
+        | "whl" => "archive",
+        "pdf" | "epub" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md"
+        | "csv" | "rtf" => "document",
+        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "dmg" | "pkg" | "jar" => "program",
+        _ => match content_type {
+            Some(value) if value.starts_with("video/") => "video",
+            Some(value) if value.starts_with("audio/") => "audio",
+            Some(value) if value.starts_with("image/") => "image",
+            Some(value) if value.starts_with("text/") => "document",
+            Some(value) if value.contains("zip") || value.contains("tar") => "archive",
+            Some(value) if value.contains("compressed") => "archive",
+            Some(value) if value.contains("pdf") || value.contains("word") || value.contains("sheet") => {
+                "document"
+            }
+            _ => "other",
+        },
+    }
+}
+
 pub fn shorten(text: &str) -> String {
     text.chars().take(12).collect()
 }
@@ -256,6 +299,18 @@ mod tests {
     fn decodes_percent_escapes() {
         assert_eq!(percent_decode("hello%20world"), "hello world");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn buckets_into_categories() {
+        assert_eq!(category_of("movie.mkv", None), "video");
+        assert_eq!(category_of("podcast.MP3", None), "audio");
+        assert_eq!(category_of("photo.png", None), "image");
+        assert_eq!(category_of("archive.tar.gz", None), "archive");
+        assert_eq!(category_of("paper.pdf", None), "document");
+        assert_eq!(category_of("setup.exe", None), "program");
+        assert_eq!(category_of("file.bin", Some("video/mp4")), "video");
+        assert_eq!(category_of("file.bin", None), "other");
     }
 
     #[test]

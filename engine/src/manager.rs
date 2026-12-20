@@ -4,8 +4,12 @@ use crate::config;
 use crate::job;
 use crate::ratelimit::SpeedLimiter;
 use crate::store;
-use crate::types::{Download, Settings, Stats, Status, SystemInfo};
-use crate::util::{file_name_from_url, now_ms, sanitize_file_name, unique_path};
+use crate::types::{
+    default_retries, Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
+};
+use crate::util::{
+    category_of, file_name_from_url, now_ms, sanitize_file_name, unique_path_avoiding,
+};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +22,11 @@ use tokio::sync::{broadcast, watch};
 
 pub struct AddInput {
     pub url: String,
+    /// Extra sources tried when the primary one fails.
+    pub mirrors: Vec<String>,
+    pub priority: Option<u8>,
+    pub limit: Option<u64>,
+    pub max_retries: Option<u32>,
     pub dir: Option<String>,
     pub file_name: Option<String>,
     pub connections: Option<u32>,
@@ -39,6 +48,10 @@ pub struct Shared {
     pub stops: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub jobs: Mutex<HashSet<String>>,
     pub samples: Mutex<HashMap<String, (u64, Instant)>>,
+    /// Which worker is streaming which segment (`id` → segment indexes).
+    pub claims: Mutex<HashMap<String, HashSet<usize>>>,
+    /// Per-download limiters, keyed by download id, with their rate.
+    pub limiters: Mutex<HashMap<String, (u64, Arc<SpeedLimiter>)>>,
     pub started: Instant,
     pub last_save: Mutex<Instant>,
 }
@@ -57,6 +70,18 @@ impl Shared {
             .iter()
             .find(|download| download.id == id)
             .cloned()
+    }
+
+    /// Paths already owned by queued/downloading entries, so two downloads of
+    /// the same filename never write into the same file.
+    pub fn reserved_paths(&self, except: Option<&str>) -> HashSet<String> {
+        self.downloads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|download| Some(download.id.as_str()) != except)
+            .map(|download| download.file_path.clone())
+            .collect()
     }
 
     pub fn list(&self) -> Vec<Download> {
@@ -171,15 +196,41 @@ impl Shared {
             .as_deref()
             .map(|name| name.trim().is_empty())
             .unwrap_or(true);
-        let (file_name, file_path) = unique_path(&dir, &requested);
+        let reserved = self.reserved_paths(None);
+        let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
         let connections = input
             .connections
             .unwrap_or(settings.connections)
             .clamp(1, 32);
 
+        let created_at = {
+            let items = self.downloads.lock().unwrap();
+            let latest = items.iter().map(|item| item.created_at).max().unwrap_or(0);
+            now_ms().max(latest + 1)
+        };
+
+        let mut sources = vec![url.clone()];
+        for mirror in &input.mirrors {
+            let mirror = mirror.trim();
+            if mirror.is_empty() || sources.iter().any(|known| known == mirror) {
+                continue;
+            }
+            if matches!(
+                reqwest::Url::parse(mirror).map(|parsed| parsed.scheme().to_string()),
+                Ok(scheme) if scheme == "http" || scheme == "https"
+            ) {
+                sources.push(mirror.to_string());
+            }
+        }
+
         let record = Download {
             id: uuid::Uuid::new_v4().to_string(),
             url,
+            urls: sources,
+            category: category_of(&file_name, None).to_string(),
+            priority: input.priority.unwrap_or(PRIORITY_NORMAL).min(PRIORITY_LOW),
+            limit: input.limit.unwrap_or(0),
+            max_retries: input.max_retries.unwrap_or_else(default_retries).max(1),
             final_url: None,
             file_name,
             dir,
@@ -192,7 +243,7 @@ impl Shared {
             } else {
                 Status::Paused
             },
-            created_at: now_ms(),
+            created_at,
             started_at: None,
             completed_at: None,
             speed: 0.0,
@@ -311,6 +362,9 @@ impl Shared {
         if let Some(sender) = self.stops.lock().unwrap().remove(id) {
             let _ = sender.send(true);
         }
+        self.claims.lock().unwrap().remove(id);
+        self.limiters.lock().unwrap().remove(id);
+        self.samples.lock().unwrap().remove(id);
         self.emit(json!({ "type": "removed", "id": id }));
         self.save();
 
@@ -400,6 +454,59 @@ impl Shared {
         Ok(())
     }
 
+    // ------------------------------------------------------------ work pool
+
+    /// Which worker is streaming which range (used by the queue of workers).
+    pub fn claim_work(&self, id: &str) -> Option<usize> {
+        let mut downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter_mut().find(|download| download.id == id)?;
+        let mut claims = self.claims.lock().unwrap();
+        let taken = claims.entry(id.to_string()).or_default();
+        job::claim_from(record, taken)
+    }
+
+    pub fn release_claim(&self, id: &str, index: usize) {
+        if let Some(taken) = self.claims.lock().unwrap().get_mut(id) {
+            taken.remove(&index);
+        }
+    }
+
+    pub fn clear_claims(&self, id: &str) {
+        self.claims.lock().unwrap().remove(id);
+    }
+
+    pub fn segment_pos(&self, id: &str, index: usize) -> Option<u64> {
+        let downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter().find(|download| download.id == id)?;
+        record.segments.get(index).map(|segment| segment.pos)
+    }
+
+    pub fn segment_end(&self, id: &str, index: usize) -> Option<u64> {
+        let downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter().find(|download| download.id == id)?;
+        record.segments.get(index).map(|segment| segment.end)
+    }
+
+    /// The token bucket a worker must pass through: the per-download limit when
+    /// one is set, otherwise the global one.
+    pub fn limiter_for(&self, id: &str, limit: u64) -> Arc<SpeedLimiter> {
+        if limit == 0 {
+            return self.limiter.clone();
+        }
+        let mut limiters = self.limiters.lock().unwrap();
+        if let Some((rate, limiter)) = limiters.get(id).cloned() {
+            if rate == limit {
+                return limiter;
+            }
+            limiter.set_rate(limit);
+            limiters.insert(id.to_string(), (limit, limiter.clone()));
+            return limiter;
+        }
+        let limiter = Arc::new(SpeedLimiter::new(limit));
+        limiters.insert(id.to_string(), (limit, limiter.clone()));
+        limiter
+    }
+
     // ------------------------------------------------------------- settings
 
     pub fn update_settings(&self, patch: &Value) -> Settings {
@@ -446,6 +553,36 @@ impl Shared {
         settings
     }
 
+    pub fn set_priority(self: &Arc<Self>, id: &str, priority: u8) -> Result<Download, String> {
+        if self.get(id).is_none() {
+            return Err("Download not found".to_string());
+        }
+        let priority = priority.min(PRIORITY_LOW);
+        self.update(id, |download| download.priority = priority);
+        self.emit_download(id, "status");
+        self.save();
+        self.tick();
+        self.get(id).ok_or_else(|| "Download not found".to_string())
+    }
+
+    pub fn set_limit(&self, id: &str, limit: u64) -> Result<Download, String> {
+        if self.get(id).is_none() {
+            return Err("Download not found".to_string());
+        }
+        self.update(id, |download| download.limit = limit);
+        {
+            let mut limiters = self.limiters.lock().unwrap();
+            if limit == 0 {
+                limiters.remove(id);
+            } else {
+                limiters.insert(id.to_string(), (limit, Arc::new(SpeedLimiter::new(limit))));
+            }
+        }
+        self.emit_download(id, "status");
+        self.save();
+        self.get(id).ok_or_else(|| "Download not found".to_string())
+    }
+
     // ---------------------------------------------------------------- queue
 
     pub fn tick(self: &Arc<Self>) {
@@ -462,7 +599,7 @@ impl Shared {
                     .filter(|download| {
                         download.status == Status::Queued && download.manual_start != Some(true)
                     })
-                    .min_by_key(|download| download.created_at)
+                    .min_by_key(|download| (download.priority, download.created_at))
                     .map(|download| download.id.clone());
                 (active, next)
             };
@@ -479,6 +616,9 @@ impl Shared {
     }
 
     fn start_job(self: &Arc<Self>, id: String) {
+        if self.jobs.lock().unwrap().contains(&id) {
+            return;
+        }
         {
             let mut items = self.downloads.lock().unwrap();
             let Some(record) = items.iter_mut().find(|download| download.id == id) else {

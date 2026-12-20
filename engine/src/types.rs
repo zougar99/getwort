@@ -43,11 +43,40 @@ pub struct Segment {
     pub pos: u64,
 }
 
+/// Queue priority, lower runs first (aria2/AB Download Manager style).
+pub const PRIORITY_HIGH: u8 = 0;
+pub const PRIORITY_NORMAL: u8 = 1;
+pub const PRIORITY_LOW: u8 = 2;
+
+pub fn default_priority() -> u8 {
+    PRIORITY_NORMAL
+}
+
+pub fn default_retries() -> u32 {
+    8
+}
+
+fn default_category() -> String {
+    "other".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
     pub id: String,
     pub url: String,
+    /// All sources for this file; `urls[0]` is what the user pasted.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    /// Per-download ceiling in bytes/second; 0 means "use the global limit".
+    #[serde(default)]
+    pub limit: u64,
+    #[serde(default = "default_retries")]
+    pub max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
     pub file_name: String,

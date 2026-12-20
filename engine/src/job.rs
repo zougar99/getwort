@@ -1,19 +1,24 @@
 //! One download, from probe to atomic rename.
 //!
-//! Every segment is an independent task that writes at absolute offsets into a
-//! single `<name>.getwort.part` file, so pause/resume and restarts never lose
-//! already downloaded bytes.
+//! A pool of workers claims byte ranges out of a shared segment list. Idle
+//! workers *steal* the tail half of the largest remaining range, which is the
+//! IDM/aria2 behaviour: connections keep multiplying while the file is still
+//! big enough to share, and the plan stays balanced when the slowest host is
+//! the bottleneck.
 
 use crate::manager::Shared;
 use crate::probe::probe;
-use crate::types::{Segment, Status};
-use crate::util::{describe_error, now_ms, shorten, unique_path};
+use crate::types::{Download, Segment, Status};
+use crate::util::{
+    category_of, describe_error, http_status_message, now_ms, shorten, unique_path_avoiding,
+};
 use anyhow::anyhow;
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, IF_RANGE, RANGE, USER_AGENT as UA};
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use sha2::Digest;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,7 +30,6 @@ use crate::net::USER_AGENT;
 /// Never open a connection for less than this — it only adds handshake cost.
 pub const MIN_SEGMENT: u64 = 512 * 1024;
 pub const MAX_CONNECTIONS: u32 = 32;
-const MAX_RETRIES: u32 = 8;
 
 pub fn plan_segments(size: u64, connections: u32, resumable: bool) -> Vec<Segment> {
     if size == 0 {
@@ -43,7 +47,9 @@ pub fn plan_segments(size: u64, connections: u32, resumable: bool) -> Vec<Segmen
         }];
     }
     let useful = (size / MIN_SEGMENT).max(1);
-    let count = (connections.max(1) as u64).min(useful).min(MAX_CONNECTIONS as u64);
+    let count = (connections.max(1) as u64)
+        .min(useful)
+        .min(MAX_CONNECTIONS as u64);
     let chunk = size / count;
     let mut segments = Vec::with_capacity(count as usize);
     for index in 0..count {
@@ -58,7 +64,46 @@ pub fn plan_segments(size: u64, connections: u32, resumable: bool) -> Vec<Segmen
     segments
 }
 
-/// Positioned write — `seek` + `write` would be a data race across segments.
+/// Hand out work to an idle worker.
+///
+/// 1. an incomplete range nobody is streaming is returned as-is;
+/// 2. otherwise the largest range that is already being streamed is split in
+///    half and its tail becomes the new work item.
+pub fn claim_from(record: &mut Download, taken: &mut HashSet<usize>) -> Option<usize> {
+    for (index, segment) in record.segments.iter().enumerate() {
+        let incomplete = segment.end == 0 || segment.pos < segment.end;
+        if incomplete && !taken.contains(&index) {
+            taken.insert(index);
+            return Some(index);
+        }
+    }
+
+    let mut best: Option<(usize, u64)> = None;
+    for (index, segment) in record.segments.iter().enumerate() {
+        if segment.end == 0 {
+            continue;
+        }
+        let remaining = segment.end.saturating_sub(segment.pos);
+        if remaining > MIN_SEGMENT * 2 && best.map_or(true, |(_, most)| remaining > most) {
+            best = Some((index, remaining));
+        }
+    }
+
+    let (index, remaining) = best?;
+    let mid = record.segments[index].pos + remaining / 2;
+    let old_end = record.segments[index].end;
+    record.segments[index].end = mid;
+    record.segments.push(Segment {
+        start: mid,
+        end: old_end,
+        pos: mid,
+    });
+    let new_index = record.segments.len() - 1;
+    taken.insert(new_index);
+    Some(new_index)
+}
+
+/// Positioned write — `seek` + `write` would be a data race across workers.
 #[cfg(unix)]
 fn write_at(file: &File, buffer: &[u8], position: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -121,6 +166,7 @@ pub async fn run_job(shared: Arc<Shared>, id: String, mut stop: watch::Receiver<
         }
     }
 
+    shared.clear_claims(&id);
     shared.save();
 }
 
@@ -143,13 +189,33 @@ async fn run_inner(
 ) -> anyhow::Result<()> {
     let download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
 
-    // 1. Probe once: size, range support and the real filename.
+    // 1. Probe once: size, range support and the real filename. Mirrors are
+    //    tried in order, so a dead first source still downloads.
     if download.final_url.is_none() {
         shared.update(id, |record| record.status = Status::Probing);
         shared.emit_download(id, "status");
 
-        let info = probe(&shared.client, &download.url, download.headers.as_ref()).await?;
+        let sources = sources_of(&download);
+        let mut info = None;
+        let mut last_error = None;
+        for source in &sources {
+            match probe(&shared.client, source, download.headers.as_ref()).await {
+                Ok(found) => {
+                    info = Some(found);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let info = match info {
+            Some(info) => info,
+            None => {
+                return Err(last_error.unwrap_or_else(|| anyhow!("No usable mirror")));
+            }
+        };
+
         let auto_named = download.auto_named.unwrap_or(false);
+        let reserved = shared.reserved_paths(Some(id));
         shared.update(id, |record| {
             record.final_url = Some(info.final_url.clone());
             if info.size > 0 {
@@ -166,12 +232,14 @@ async fn run_inner(
                     .or_else(|| info.url_name.clone())
                     .unwrap_or_else(|| record.file_name.clone());
                 let name = crate::util::sanitize_file_name(&suggested, "download");
-                let (file_name, file_path) = unique_path(&record.dir, &name);
+                let (file_name, file_path) = unique_path_avoiding(&record.dir, &name, &reserved);
                 record.file_name = file_name;
                 record.file_path = file_path.clone();
                 record.part_path = format!("{file_path}.getwort.part");
                 record.auto_named = Some(false);
             }
+            record.category =
+                category_of(&record.file_name, record.content_type.as_deref()).to_string();
         });
     }
 
@@ -184,6 +252,8 @@ async fn run_inner(
         if record.segments.is_empty() {
             record.segments = plan_segments(record.size, record.connections, record.resumable);
         }
+        record.category =
+            category_of(&record.file_name, record.content_type.as_deref()).to_string();
         record.downloaded = record
             .segments
             .iter()
@@ -207,14 +277,22 @@ async fn run_inner(
     shared.update(id, |record| record.status = Status::Downloading);
     shared.emit_download(id, "status");
 
-    // 4. One worker per segment.
+    // 4. A pool of workers; the plan decides how much work exists.
+    shared.clear_claims(id);
     let abort = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::with_capacity(download.segments.len());
-    for index in 0..download.segments.len() {
-        handles.push(tokio::spawn(run_segment(
+    let single_stream = download.segments.len() <= 1
+        && (download.size == 0 || !download.resumable || download.segments[0].end == 0);
+    let workers = if single_stream {
+        1
+    } else {
+        (download.connections.max(1) as usize).min(MAX_CONNECTIONS as usize)
+    };
+
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        handles.push(tokio::spawn(run_worker(
             shared.clone(),
             id.to_string(),
-            index,
             file.clone(),
             stop.clone(),
             abort.clone(),
@@ -251,57 +329,82 @@ async fn run_inner(
     finish(shared, id, file).await
 }
 
-async fn run_segment(
+fn sources_of(download: &Download) -> Vec<String> {
+    let mut sources: Vec<String> = download.urls.clone();
+    if sources.is_empty() {
+        sources.push(download.url.clone());
+    }
+    sources
+}
+
+fn mirror_url(download: &Download, mirror: usize) -> String {
+    if mirror == 0 {
+        return download
+            .final_url
+            .clone()
+            .unwrap_or_else(|| download.url.clone());
+    }
+    download
+        .urls
+        .get(mirror)
+        .cloned()
+        .unwrap_or_else(|| download.url.clone())
+}
+
+async fn run_worker(
     shared: Arc<Shared>,
     id: String,
-    index: usize,
     file: Arc<File>,
     mut stop: watch::Receiver<bool>,
     abort: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    let mut mirror = 0usize;
     let mut failures: u32 = 0;
 
     loop {
         if *stop.borrow() || abort.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(record) = shared.get(&id) else {
-            return Ok(());
-        };
-        let Some(segment) = record.segments.get(index).cloned() else {
-            return Ok(());
-        };
-        if segment.end > 0 && segment.pos >= segment.end {
-            return Ok(());
-        }
 
-        shared.update(&id, |record| {
-            record.active_connections = record.active_connections.saturating_add(1)
-        });
-        let before = segment.pos;
-        let outcome = fetch_segment(&shared, &id, index, &file, &mut stop, &abort).await;
-        shared.update(&id, |record| {
-            record.active_connections = record.active_connections.saturating_sub(1)
-        });
+        let Some(index) = shared.claim_work(&id) else {
+            return Ok(());
+        };
+        let before = shared.segment_pos(&id, index).unwrap_or(0);
+        let outcome = fetch_segment(&shared, &id, index, &file, &mut stop, &abort, mirror).await;
+        shared.release_claim(&id, index);
 
         match outcome {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                failures = 0;
+                continue;
+            }
             Err(error) => {
                 if *stop.borrow() || abort.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let after = shared
-                    .get(&id)
-                    .and_then(|record| record.segments.get(index).map(|segment| segment.pos))
-                    .unwrap_or(before);
-                failures = if after > before { 1 } else { failures.saturating_add(1) };
-                if failures > MAX_RETRIES {
+                let record = match shared.get(&id) {
+                    Some(record) => record,
+                    None => return Ok(()),
+                };
+                let after = shared.segment_pos(&id, index).unwrap_or(before);
+                failures = if after > before {
+                    1
+                } else {
+                    failures.saturating_add(1)
+                };
+                if failures > record.max_retries.max(1) {
                     return Err(error);
                 }
+
+                // Another source may work where this one did not.
+                let mirrors = sources_of(&record).len();
+                if mirrors > 1 {
+                    mirror = (mirror + 1) % mirrors;
+                }
+
                 // 1s, 2s, 4s … capped at 15s, with a little jitter.
                 let backoff = (500u64 << failures.min(5)).min(15_000);
-                let jitter = now_ms() % 400;
-                tokio::time::sleep(Duration::from_millis(backoff + jitter)).await;
+                tokio::time::sleep(Duration::from_millis(backoff + now_ms() % 400)).await;
             }
         }
     }
@@ -314,6 +417,7 @@ async fn fetch_segment(
     file: &File,
     stop: &mut watch::Receiver<bool>,
     abort: &AtomicBool,
+    mirror: usize,
 ) -> anyhow::Result<()> {
     let record = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
     let segment = record
@@ -321,13 +425,10 @@ async fn fetch_segment(
         .get(index)
         .cloned()
         .ok_or_else(|| anyhow!("Segment disappeared"))?;
-    let url = record
-        .final_url
-        .clone()
-        .unwrap_or_else(|| record.url.clone());
+    let url = mirror_url(&record, mirror);
 
-    let client = &shared.client;
-    let request = build_request(client, &url, &record, &segment)?;
+    let limiter = shared.limiter_for(id, record.limit);
+    let request = build_request(&shared.client, &url, &record, &segment);
     let response = request.send().await?;
     let status = response.status();
 
@@ -338,14 +439,13 @@ async fn fetch_segment(
     if status == StatusCode::OK && segment.pos > 0 {
         anyhow::bail!("The server ignored the resume request — retry restarting this download");
     }
-    if status != StatusCode::PARTIAL_CONTENT
-        && !(status == StatusCode::OK && segment.pos == 0)
-    {
-        anyhow::bail!("{}", crate::util::http_status_message(status.as_u16()));
+    if status != StatusCode::PARTIAL_CONTENT && !(status == StatusCode::OK && segment.pos == 0) {
+        anyhow::bail!("{}", http_status_message(status.as_u16()));
     }
 
     let mut stream = response.bytes_stream();
     let mut position = segment.pos;
+    let mut end = segment.end;
 
     loop {
         tokio::select! {
@@ -363,14 +463,14 @@ async fn fetch_segment(
                             continue;
                         }
                         let mut take = chunk.len();
-                        if segment.end > 0 {
-                            take = take.min((segment.end - position) as usize);
+                        if end > 0 {
+                            take = take.min(end.saturating_sub(position) as usize);
                         }
                         if take == 0 {
-                            break;
+                            return Ok(());
                         }
 
-                        shared.limiter.consume(take as u64).await;
+                        limiter.consume(take as u64).await;
                         write_at(file, &chunk[..take], position)?;
                         position += take as u64;
 
@@ -381,8 +481,15 @@ async fn fetch_segment(
                             record.downloaded = record.downloaded.saturating_add(take as u64);
                         });
 
-                        if segment.end > 0 && position >= segment.end {
-                            return Ok(());
+                        if end > 0 {
+                            // Another worker may have stolen the tail of this
+                            // range: stop as soon as the new end is reached.
+                            if let Some(current) = shared.segment_end(id, index) {
+                                end = current;
+                            }
+                            if position >= end {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -391,18 +498,22 @@ async fn fetch_segment(
     }
 
     // Unknown length: the stream itself told us where the file ends.
-    if segment.end == 0 {
+    if end == 0 {
         shared.update(id, |record| {
             if let Some(slot) = record.segments.get_mut(index) {
                 slot.end = position;
             }
             record.size = position;
-            record.downloaded = record.segments.iter().map(|s| s.pos.saturating_sub(s.start)).sum();
+            record.downloaded = record
+                .segments
+                .iter()
+                .map(|item| item.pos.saturating_sub(item.start))
+                .sum();
         });
         return Ok(());
     }
 
-    if position < segment.end {
+    if position < end {
         anyhow::bail!("The connection closed before the file finished");
     }
     Ok(())
@@ -411,9 +522,9 @@ async fn fetch_segment(
 fn build_request(
     client: &Client,
     url: &str,
-    record: &crate::types::Download,
+    record: &Download,
     segment: &Segment,
-) -> anyhow::Result<reqwest::RequestBuilder> {
+) -> reqwest::RequestBuilder {
     let mut request = client
         .get(url)
         .header(UA, USER_AGENT)
@@ -439,7 +550,7 @@ fn build_request(
         request = request.header(RANGE, format!("bytes={}-", segment.pos));
     }
 
-    Ok(request)
+    request
 }
 
 async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Result<()> {
@@ -462,8 +573,7 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
             .checksum_type
             .clone()
             .unwrap_or_else(|| "sha256".to_string());
-        let actual =
-            tokio::task::spawn_blocking(move || hash_file(&path, &algorithm)).await??;
+        let actual = tokio::task::spawn_blocking(move || hash_file(&path, &algorithm)).await??;
         let verified = actual.eq_ignore_ascii_case(expected.trim());
         shared.update(id, |record| record.verified = Some(verified));
         if !verified {
@@ -506,7 +616,11 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
 pub fn hash_file(path: &str, algorithm: &str) -> anyhow::Result<String> {
     use std::io::Read;
 
-    fn digest_file<H: Digest>(file: &mut File, hasher: &mut H, buffer: &mut [u8]) -> anyhow::Result<()> {
+    fn digest_file<H: Digest>(
+        file: &mut File,
+        hasher: &mut H,
+        buffer: &mut [u8],
+    ) -> anyhow::Result<()> {
         loop {
             let read = file.read(buffer)?;
             if read == 0 {
@@ -552,6 +666,49 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{
+        default_category, default_priority, default_retries, Download, Status,
+    };
+
+    fn sample(segments: Vec<Segment>) -> Download {
+        Download {
+            id: "test".to_string(),
+            url: "https://example.com/file.bin".to_string(),
+            urls: vec!["https://example.com/file.bin".to_string()],
+            category: default_category(),
+            priority: default_priority(),
+            limit: 0,
+            max_retries: default_retries(),
+            final_url: None,
+            file_name: "file.bin".to_string(),
+            dir: "/tmp".to_string(),
+            file_path: "/tmp/file.bin".to_string(),
+            part_path: "/tmp/file.bin.getwort.part".to_string(),
+            size: 0,
+            downloaded: 0,
+            status: Status::Queued,
+            created_at: 0,
+            started_at: None,
+            completed_at: None,
+            speed: 0.0,
+            eta: None,
+            connections: 8,
+            active_connections: 0,
+            resumable: true,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+            checksum: None,
+            checksum_type: None,
+            verified: None,
+            error: None,
+            attempts: 0,
+            headers: None,
+            manual_start: None,
+            auto_named: None,
+            segments,
+        }
+    }
 
     #[test]
     fn plans_one_segment_for_unknown_size() {
@@ -584,6 +741,67 @@ mod tests {
         let segments = plan_segments(10_000_000, 8, false);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].end, 10_000_000);
+    }
+
+    #[test]
+    fn workers_claim_then_steal_the_largest_tail() {
+        let size = 8 * MIN_SEGMENT;
+        let mut record = sample(vec![Segment {
+            start: 0,
+            end: size,
+            pos: 0,
+        }]);
+        let mut taken = HashSet::new();
+
+        assert_eq!(claim_from(&mut record, &mut taken), Some(0));
+
+        // The second worker has nothing to claim, so it halves the big range.
+        assert_eq!(claim_from(&mut record, &mut taken), Some(1));
+        assert_eq!(record.segments[0].end, 4 * MIN_SEGMENT);
+        assert_eq!(
+            record.segments[1],
+            Segment {
+                start: 4 * MIN_SEGMENT,
+                end: size,
+                pos: 4 * MIN_SEGMENT
+            }
+        );
+
+        // A third worker splits the first range again.
+        assert_eq!(claim_from(&mut record, &mut taken), Some(2));
+        assert_eq!(record.segments[0].end, 2 * MIN_SEGMENT);
+        assert_eq!(record.segments[2].start, 2 * MIN_SEGMENT);
+        assert_eq!(record.segments[2].end, 4 * MIN_SEGMENT);
+
+        // Nothing is left to share once every range is under the floor.
+        while claim_from(&mut record, &mut taken).is_some() {}
+        for segment in &record.segments {
+            assert!(segment.end - segment.start >= MIN_SEGMENT);
+            assert!(segment.pos >= segment.start && segment.pos <= segment.end);
+        }
+        let mut bounds: Vec<(u64, u64)> = record
+            .segments
+            .iter()
+            .map(|segment| (segment.start, segment.end))
+            .collect();
+        bounds.sort();
+        for pair in bounds.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "segments must not overlap");
+        }
+        assert_eq!(bounds.first().unwrap().0, 0);
+        assert_eq!(bounds.last().unwrap().1, size);
+    }
+
+    #[test]
+    fn never_steals_below_the_minimum_segment_size() {
+        let mut record = sample(vec![Segment {
+            start: 0,
+            end: 2 * MIN_SEGMENT,
+            pos: 0,
+        }]);
+        let mut taken = HashSet::new();
+        taken.insert(0);
+        assert_eq!(claim_from(&mut record, &mut taken), None);
     }
 
     #[test]

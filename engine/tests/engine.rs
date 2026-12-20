@@ -129,6 +129,10 @@ fn add_download(
     shared
         .add(AddInput {
             url,
+            mirrors: Vec::new(),
+            priority: None,
+            limit: None,
+            max_retries: None,
             dir: Some(dir.to_string_lossy().to_string()),
             file_name: None,
             connections: Some(connections),
@@ -136,6 +140,35 @@ fn add_download(
             checksum_type: Some("sha256".to_string()),
             headers: None,
             start: true,
+        })
+        .expect("download should be accepted")
+}
+
+
+fn add_with(
+    shared: &Arc<Shared>,
+    url: String,
+    mirrors: Vec<String>,
+    dir: &PathBuf,
+    connections: u32,
+    priority: Option<u8>,
+    limit: Option<u64>,
+    start: bool,
+) -> getwort_engine::types::Download {
+    shared
+        .add(AddInput {
+            url,
+            mirrors,
+            priority,
+            limit,
+            max_retries: None,
+            dir: Some(dir.to_string_lossy().to_string()),
+            file_name: None,
+            connections: Some(connections),
+            checksum: None,
+            checksum_type: None,
+            headers: None,
+            start,
         })
         .expect("download should be accepted")
 }
@@ -439,6 +472,141 @@ async fn broadcasts_events_to_subscribers() {
     }
     assert!(saw_progress, "expected progress events");
     assert!(saw_completed, "expected a completed event");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_a_mirror_when_the_primary_source_is_dead() {
+    let data = payload(700_000);
+    let dead = spawn_source(payload(10), true).await;
+    let good = spawn_source(data.clone(), true).await;
+    let root = work_dir("mirror");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_with(
+        &server.shared,
+        format!("{dead}/gone"),
+        vec![format!("{good}/file.bin")],
+        &target,
+        4,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(download.urls.len(), 2);
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "the mirror should have rescued the download: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+    let finished = server.shared.get(&download.id).unwrap();
+    assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn priority_decides_which_queued_download_starts_first() {
+    let data = payload(4_000_000);
+    let base = spawn_source(data, true).await;
+    let root = work_dir("priority");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    server
+        .shared
+        .update_settings(&json!({ "maxConcurrent": 1, "speedLimit": 262_144 }));
+
+    let low = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(2), None, false);
+    let high = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(0), None, false);
+    let normal = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(1), None, false);
+
+    // Duplicate file names are fine: unique_path appends " (1)" and so on.
+    server.shared.resume_all();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let high_started = server
+        .shared
+        .get(&high.id)
+        .map(|item| item.status.is_active())
+        .unwrap_or(false);
+    assert!(high_started, "the high-priority download must run first");
+    for other in [&low.id, &normal.id] {
+        let status = server.shared.get(other).map(|item| item.status).unwrap();
+        assert_eq!(status, Status::Queued, "the queue must hold the rest");
+    }
+
+    server.shared.pause_all();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_per_download_limit_throttles_only_that_download() {
+    let data = payload(600_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("limit");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let started = std::time::Instant::now();
+    let download = add_with(
+        &server.shared,
+        format!("{base}/file.bin"),
+        vec![],
+        &target,
+        4,
+        None,
+        Some(200_000),
+        true,
+    );
+
+    assert!(wait_for(&server.shared, &download.id, Status::Completed).await);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1200),
+        "600 KB at 200 KB/s should take seconds, took {elapsed:?}"
+    );
+    assert_eq!(std::fs::read(&server.shared.get(&download.id).unwrap().file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_pool_covers_the_file_exactly_once() {
+    let data = payload(6_000_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("pool");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_download(&server.shared, format!("{base}/file.bin"), &target, 8, None);
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "pool download failed: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+
+    let finished = server.shared.get(&download.id).unwrap();
+    assert!(finished.segments.len() > 1);
+    let mut bounds: Vec<(u64, u64)> = finished
+        .segments
+        .iter()
+        .map(|segment| (segment.start, segment.end))
+        .collect();
+    bounds.sort();
+    assert_eq!(bounds.first().unwrap().0, 0);
+    assert_eq!(bounds.last().unwrap().1, data.len() as u64);
+    for pair in bounds.windows(2) {
+        assert!(pair[0].1 <= pair[1].0, "segments must not overlap");
+    }
+    assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
 
     let _ = std::fs::remove_dir_all(&root);
 }
