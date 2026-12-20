@@ -89,6 +89,7 @@ fn apply_cors(headers: &mut axum::http::HeaderMap, origin: &str) {
 
 // --------------------------------------------------------------------- errors
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,

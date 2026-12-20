@@ -6,6 +6,7 @@ import { AddDownloadModal } from './components/AddDownloadModal';
 import { DetailsPanel } from './components/DetailsPanel';
 import { DownloadList } from './components/DownloadList';
 import { SettingsModal } from './components/SettingsModal';
+import { StatsPage } from './components/StatsPage';
 import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
 import { Toasts } from './components/Toasts';
@@ -22,6 +23,9 @@ function computeStats(downloads: Download[]): Stats {
     paused: downloads.filter((d) => d.status === 'paused').length,
     totalDownloaded: downloads.reduce((sum, d) => sum + (d.status === 'completed' ? d.size : d.downloaded), 0),
     currentSpeed: active.reduce((sum, d) => sum + d.speed, 0),
+    // Filled in by the engine's /api/stats; the list only needs the header.
+    sessionDownloaded: 0,
+    allTimeDownloaded: 0,
   };
 }
 
@@ -29,6 +33,7 @@ export default function App() {
   const { downloads, settings, system, connected, ready } = useApp();
   const [filter, setFilter] = useState<Filter>('all');
   const [category, setCategory] = useState<FileKind | null>(null);
+  const [view, setView] = useState<'list' | 'stats'>('list');
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortKey>('newest');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -62,6 +67,35 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.accent = settings?.accent ?? 'violet';
   }, [settings?.accent]);
+
+  // The engine keeps the schedule window in UTC; hand it our offset once.
+  useEffect(() => {
+    if (!settings) return;
+    const offset = -new Date().getTimezoneOffset();
+    if (settings.utcOffsetMinutes !== offset) {
+      void actions.updateSettings({ utcOffsetMinutes: offset });
+    }
+  }, [settings?.utcOffsetMinutes]);
+
+  // Optional clipboard monitoring (Settings → Automation).
+  useEffect(() => {
+    if (!settings?.clipboardWatch) return;
+    let lastSeen = '';
+    const timer = window.setInterval(async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text || text === lastSeen) return;
+        lastSeen = text;
+        const match = text.match(/https?:\/\/\S+/i);
+        if (!match) return;
+        setAddText(match[0]);
+        setAddOpen(true);
+      } catch {
+        /* the browser can refuse clipboard reads without a user gesture */
+      }
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [settings?.clipboardWatch]);
 
   const stats = useMemo(() => computeStats(downloads), [downloads]);
 
@@ -226,6 +260,8 @@ export default function App() {
     <>
       <div className={`app${selected ? ' has-details' : ''}`}>
         <Sidebar
+          view={view}
+          onView={setView}
           filter={filter}
           onFilter={setFilter}
           category={category}
@@ -239,6 +275,21 @@ export default function App() {
         />
 
         <main className="main">
+          {view === 'stats' ? (
+            <>
+              <header className="topbar">
+                <div className="page-head">
+                  <h1 className="page-title">Statistics</h1>
+                  <span className="page-sub">Everything GetWort has pulled down on this machine</span>
+                </div>
+                <span className="spacer" />
+              </header>
+              <div className="list-scroll">
+                <StatsPage downloads={downloads} currentSpeed={stats.currentSpeed} connected={connected} />
+              </div>
+            </>
+          ) : (
+          <>
           <Toolbar
             filter={filter}
             categoryLabel={category ? CATEGORY_LABELS[category] : null}
@@ -280,6 +331,8 @@ export default function App() {
               query={query}
             />
           </div>
+          </>
+          )}
         </main>
 
         {selected ? (

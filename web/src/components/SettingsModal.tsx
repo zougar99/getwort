@@ -4,7 +4,7 @@ import { formatBytes } from '../format';
 import { actions } from '../store';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
-import { Folder, HardDrive, Moon, Server, Settings as SettingsIcon, Sliders, Sun, Zap } from './Icons';
+import { Download, Folder, Globe, HardDrive, Moon, Server, Settings as SettingsIcon, Sliders, Sun, Zap } from './Icons';
 
 interface Props {
   settings: Settings;
@@ -51,6 +51,21 @@ function Switch({
 }
 
 export function SettingsModal({ settings, system, onClose }: Props) {
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const [proxy, setProxy] = useState(settings.proxy);
+  const [agent, setAgent] = useState(settings.userAgent);
+  const [command, setCommand] = useState(settings.onCompleteCommand);
+  const [scheduleLimitMb, setScheduleLimitMb] = useState(
+    settings.scheduleLimit > 0 ? Number((settings.scheduleLimit / (1024 * 1024)).toFixed(1)) : 1,
+  );
+
+  const importFile = async (file: File) => {
+    const text = await file.text();
+    const trimmed = text.trimStart();
+    const format: 'getwort' | 'aria2' = trimmed.startsWith('{') || trimmed.startsWith('[') ? 'getwort' : 'aria2';
+    await actions.importList(text, format);
+  };
+
   const [dir, setDir] = useState(settings.downloadDir);
   const [picking, setPicking] = useState(false);
   const [concurrent, setConcurrent] = useState(settings.maxConcurrent);
@@ -296,6 +311,187 @@ export function SettingsModal({ settings, system, onClose }: Props) {
               ))}
             </div>
           </div>
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-title">Network</div>
+          <div className="field">
+            <div className="label">
+              <Globe size={13} />
+              Proxy
+              <span className="hint">http://host:port — empty means direct</span>
+            </div>
+            <input
+              className="input mono"
+              placeholder="http://127.0.0.1:8080"
+              spellCheck={false}
+              value={proxy}
+              onChange={(event) => setProxy(event.target.value)}
+              onBlur={() => change({ proxy })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') change({ proxy });
+              }}
+            />
+          </div>
+          <div className="field">
+            <div className="label">
+              User-Agent
+              <span className="hint">some sites hand out better speeds to a browser</span>
+            </div>
+            <input
+              className="input mono"
+              placeholder="GetWort (default)"
+              spellCheck={false}
+              value={agent}
+              onChange={(event) => setAgent(event.target.value)}
+              onBlur={() => change({ userAgent: agent })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') change({ userAgent: agent });
+              }}
+            />
+          </div>
+          <div className="field">
+            <div className="label">
+              Retries per download
+              <span className="hint">consecutive failures without progress</span>
+            </div>
+            <div className="slider-row">
+              <input
+                type="range"
+                min={1}
+                max={20}
+                value={settings.maxRetries}
+                aria-label="Retries"
+                onChange={(event) => change({ maxRetries: Number(event.target.value) })}
+                style={{ ['--fill' as string]: `${((settings.maxRetries - 1) / 19) * 100}%` }}
+              />
+              <span className="slider-value">{settings.maxRetries}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-title">Automation</div>
+          <Switch
+            checked={settings.clipboardWatch}
+            onChange={(value) => change({ clipboardWatch: value })}
+            title="Watch the clipboard for links"
+            description="Copy a link anywhere and the new-download dialog opens by itself."
+          />
+          <Switch
+            checked={settings.autoSort}
+            onChange={(value) => change({ autoSort: value })}
+            title="Sort downloads into folders"
+            description="Video, Audio, Archives, Documents and Programs get their own subfolder."
+          />
+          <Switch
+            checked={settings.duplicateCheck}
+            onChange={(value) => change({ duplicateCheck: value })}
+            title="Skip links that are already in the list"
+            description="Stops you from downloading the same file twice."
+          />
+          <Switch
+            checked={settings.scheduleEnabled}
+            onChange={(value) => change({ scheduleEnabled: value })}
+            title="Different speed limit at night"
+            description="During the window below the scheduled limit is used instead of the global one."
+          />
+          {settings.scheduleEnabled ? (
+            <div className="settings-grid">
+              <div className="field">
+                <div className="label">From</div>
+                <input
+                  className="input mono"
+                  type="time"
+                  value={settings.scheduleStart}
+                  onChange={(event) => change({ scheduleStart: event.target.value })}
+                />
+              </div>
+              <div className="field">
+                <div className="label">To</div>
+                <input
+                  className="input mono"
+                  type="time"
+                  value={settings.scheduleEnd}
+                  onChange={(event) => change({ scheduleEnd: event.target.value })}
+                />
+              </div>
+              <div className="field" style={{ gridColumn: '1 / -1' }}>
+                <div className="label">
+                  Speed in that window
+                  <span className="hint">MB/s</span>
+                </div>
+                <div className="slider-row">
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={50}
+                    step={0.2}
+                    value={scheduleLimitMb}
+                    aria-label="Scheduled speed limit"
+                    onChange={(event) => {
+                      const value = Number(event.target.value);
+                      setScheduleLimitMb(value);
+                      change({ scheduleLimit: Math.round(value * 1024 * 1024) });
+                    }}
+                    style={{ ['--fill' as string]: `${((scheduleLimitMb - 0.2) / 49.8) * 100}%` }}
+                  />
+                  <span className="slider-value">{scheduleLimitMb.toFixed(1)} MB/s</span>
+                </div>
+              </div>
+            </div>
+          ) : null}
+          <Switch
+            checked={settings.shutdownWhenDone}
+            onChange={(value) => change({ shutdownWhenDone: value })}
+            title="Shut the computer down when the queue is empty"
+            description="One shot: it turns itself off again after the shutdown."
+          />
+          <div className="field">
+            <div className="label">
+              Command after each download
+              <span className="hint">GETWORT_FILE, GETWORT_DIR and GETWORT_URL are exported</span>
+            </div>
+            <input
+              className="input mono"
+              placeholder="notify-send 'GetWort' &quot;$GETWORT_FILE done&quot;"
+              spellCheck={false}
+              value={command}
+              onChange={(event) => setCommand(event.target.value)}
+              onBlur={() => change({ onCompleteCommand: command })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') change({ onCompleteCommand: command });
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-title">Data</div>
+          <div className="settings-actions">
+            <button className="btn" onClick={() => fileInput.current?.click()} type="button">
+              <Download size={15} />
+              Import list…
+            </button>
+            <button className="btn" onClick={() => void actions.exportList()} type="button">
+              <Server size={15} />
+              Export list
+            </button>
+            <span className="hint-text" style={{ alignSelf: 'center' }}>
+              GetWort JSON or an aria2 input file (one URL per line)
+            </span>
+          </div>
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".json,.txt,.aria2,.conf"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void importFile(file);
+              event.target.value = '';
+            }}
+          />
         </div>
 
         <div className="settings-section">

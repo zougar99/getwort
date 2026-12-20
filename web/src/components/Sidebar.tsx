@@ -17,11 +17,14 @@ import {
   Pause,
   Plus,
   Settings,
+  Sparkle,
   Video,
   Zap,
 } from './Icons';
 
 interface Props {
+  view: 'list' | 'stats';
+  onView: (view: 'list' | 'stats') => void;
   filter: Filter;
   onFilter: (filter: Filter) => void;
   category: FileKind | null;
@@ -55,6 +58,8 @@ const CATEGORY_ICONS: Record<FileKind, typeof Download> = {
 };
 
 export function Sidebar({
+  view,
+  onView,
   filter,
   onFilter,
   category,
@@ -93,12 +98,13 @@ export function Sidebar({
         {ITEMS.map((item) => {
           const Icon = item.icon;
           const count = item.count(stats);
-          const active = filter === item.id && category === null;
+          const active = view === 'list' && filter === item.id && category === null;
           return (
             <button
               key={item.id}
               className={`nav-item${active ? ' active' : ''}`}
               onClick={() => {
+                onView('list');
                 onCategory(null);
                 onFilter(item.id);
               }}
@@ -112,6 +118,16 @@ export function Sidebar({
           );
         })}
 
+        <button
+          className={`nav-item${view === 'stats' ? ' active' : ''}`}
+          onClick={() => onView('stats')}
+          aria-current={view === 'stats' ? 'page' : undefined}
+          type="button"
+        >
+          <Sparkle size={16} />
+          <span>Statistics</span>
+        </button>
+
         {categories.length > 0 ? (
           <>
             <div className="nav-label" style={{ marginTop: 14 }}>
@@ -124,7 +140,10 @@ export function Sidebar({
                 <button
                   key={entry.kind}
                   className={`nav-item${active ? ' active' : ''}`}
-                  onClick={() => onCategory(active ? null : entry.kind)}
+                  onClick={() => {
+                    onView('list');
+                    onCategory(active ? null : entry.kind);
+                  }}
                   aria-current={active ? 'page' : undefined}
                   type="button"
                 >

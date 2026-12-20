@@ -171,6 +171,31 @@ export const actions = {
   start: (id: string) => guard(() => api.action(id, 'start')),
   open: (id: string) => guard(() => api.action(id, 'open')),
   reveal: (id: string) => guard(() => api.action(id, 'reveal')),
+  importList: (data: string, format: 'getwort' | 'aria2', start = true) =>
+    guard(async () => {
+      const result = await api.importList(data, format, start);
+      if (result.errors.length > 0) {
+        pushToast(`${result.added.length} imported, ${result.errors.length} skipped`, 'error');
+      } else {
+        pushToast(`${result.added.length} download${result.added.length === 1 ? '' : 's'} imported`, 'success');
+      }
+      await refresh();
+      return result;
+    }),
+
+  exportList: () =>
+    guard(async () => {
+      const data = await api.exportList();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `getwort-downloads-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      pushToast('Download list exported', 'success');
+    }),
+
   setPriority: (id: string, value: number) => guard(() => api.action(id, 'priority', { value })),
   setLimit: (id: string, value: number) => guard(() => api.action(id, 'limit', { value })),
 

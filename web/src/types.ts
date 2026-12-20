@@ -66,6 +66,31 @@ export interface Settings {
   theme: 'dark' | 'light' | 'system';
   accent: 'violet' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'blue';
   notifyOnComplete: boolean;
+  clipboardWatch: boolean;
+  launchAtLogin: boolean;
+  userAgent: string;
+  proxy: string;
+  maxRetries: number;
+  autoSort: boolean;
+  duplicateCheck: boolean;
+  scheduleEnabled: boolean;
+  scheduleStart: string;
+  scheduleEnd: string;
+  scheduleLimit: number;
+  utcOffsetMinutes: number;
+  shutdownWhenDone: boolean;
+  onCompleteCommand: string;
+}
+
+export interface SpeedSample {
+  t: number;
+  speed: number;
+}
+
+export interface StatsReport {
+  stats: Stats;
+  history: SpeedSample[];
+  uptime: number;
 }
 
 export interface SystemInfo {
@@ -86,6 +111,8 @@ export interface SystemInfo {
 }
 
 export interface Stats {
+  sessionDownloaded: number;
+  allTimeDownloaded: number;
   total: number;
   active: number;
   queued: number;

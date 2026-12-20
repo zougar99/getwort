@@ -1,4 +1,4 @@
-import type { Download, Settings, Stats, SystemInfo } from './types';
+import type { Download, Settings, Stats, StatsReport, SystemInfo } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -47,6 +47,16 @@ export interface BrowseResult {
 }
 
 export const api = {
+  stats: () => request<StatsReport>('/api/stats'),
+
+  exportList: () => request<unknown>('/api/downloads/export'),
+
+  importList: (data: string, format: 'getwort' | 'aria2', start = true) =>
+    request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads/import', {
+      method: 'POST',
+      body: JSON.stringify({ data, format, start }),
+    }),
+
   state: () =>
     request<{ downloads: Download[]; settings: Settings; system: SystemInfo; stats: Stats }>('/api/state'),
 

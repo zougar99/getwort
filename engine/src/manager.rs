@@ -5,7 +5,7 @@ use crate::job;
 use crate::ratelimit::SpeedLimiter;
 use crate::store;
 use crate::types::{
-    default_retries, Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
+    Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
 };
 use crate::util::{
     category_folder, category_of, file_name_from_url, now_ms, sanitize_file_name,
