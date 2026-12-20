@@ -380,6 +380,8 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 
 ### Roadmap
 
+The short list below is the public version of [`docs/IDEAS.md`](docs/IDEAS.md), which carries the concrete method for each one (files, data structures, protocol details, effort).
+
 - A **Finished** page: every completed file with its size, duration, average speed, checksum result and upload status, not just the last toast
 - *Try another mirror* straight from the failure toast, without opening the details panel
 - Auto-extract archives (zip/tar) into a sibling folder after a successful download
