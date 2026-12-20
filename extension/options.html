@@ -19,6 +19,9 @@
       .check small { color: var(--muted); }
       button { padding: 9px 14px; border-radius: 10px; border: none; background: linear-gradient(180deg, #9a6bff, var(--accent)); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
       .status { margin-left: 10px; font-size: 12px; color: var(--muted); }
+      button.ghost { background: transparent; border: 1px solid var(--stroke); color: var(--text); padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+      button.ghost:hover { border-color: rgba(139,92,246,.6); color: #fff; }
+      #find-status { margin-left: 8px; font-size: 12px; color: var(--muted); }
       .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
       .card { border: 1px solid var(--stroke); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
       .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
@@ -29,12 +32,16 @@
   <body>
     <main>
       <h1>GetWort bridge</h1>
-      <p class="sub">The extension talks to the engine on loopback. The desktop app picks a random port — run the engine with a fixed port (or check the app) to use it from the browser.</p>
+      <p class="sub">The extension talks to the engine on loopback. The desktop app listens on 5178 and only walks upwards when that port is taken, so <b>Find my engine</b> below normally just works — the port is remembered once it answers.</p>
 
       <label>
         <span>Engine port</span>
         <input id="port" type="number" min="1" max="65535" />
       </label>
+      <p class="sub">
+        <button id="find" type="button" class="ghost">Find my engine</button>
+        <span id="find-status"></span>
+      </p>
       <label>
         <span>Default download folder (empty = engine default)</span>
         <input id="dir" type="text" placeholder="/home/me/Downloads/GetWort" />

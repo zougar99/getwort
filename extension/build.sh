@@ -23,7 +23,7 @@ mkdir -p "$dist/chrome" "$dist/firefox"
 
 # Everything in the folder is part of the add-on except the build output itself.
 find . -mindepth 1 -maxdepth 1 \
-  ! -name dist ! -name build.sh ! -name README.md ! -name node_modules ! -name .DS_Store \
+  ! -name dist ! -name '*.sh' ! -name README.md ! -name node_modules ! -name .DS_Store \
   -exec cp -r {} "$dist/chrome/" \; \
   -exec cp -r {} "$dist/firefox/" \;
 

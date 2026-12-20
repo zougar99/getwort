@@ -28,7 +28,7 @@ async function activeTab() {
 async function refresh() {
   const result = await send({ type: 'status' });
   if (!result || !result.ok) {
-    status(`offline :${(result && result.port) || 5178}`, false);
+    status('engine not found — open the GetWort app', false);
     return false;
   }
   status(`engine :${result.port}`, true);

@@ -361,7 +361,9 @@ adds CORS headers for `chrome-extension://`, `moz-extension://` and
 
 ## 5. Desktop shell (`src-tauri/`)
 
-`main.rs` builds a Tokio runtime, starts the engine on port `0` (kernel-assigned),
+`main.rs` builds a Tokio runtime, starts the engine on **5178** — walking up to
+5197 and only then falling back to port `0` — because the browser extension has
+to be able to guess where the engine is,
 and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 
 - No IPC surface: the UI uses plain HTTP to the local engine, so there is no

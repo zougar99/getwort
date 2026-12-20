@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.3.0**.
+Current version: **1.3.1**.
 
 ## Build the store packages
 
@@ -14,8 +14,8 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.3.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.3.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.3.1-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.3.1-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
 
@@ -39,7 +39,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.3.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.3.1-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.
@@ -58,13 +58,20 @@ add-on.
 2. Pick `extension/manifest.json`.
 3. Options → engine port.
 
-## Point it at the engine
+## Point it at the engine (usually nothing to do)
 
-The engine listens on `127.0.0.1:5178` by default (`GETWORT_PORT` / `PORT`).
-The desktop app starts the engine on a free random port, so either:
+The desktop app listens on **`127.0.0.1:5178`** and only walks upwards
+(5178 → 5197) when another program owns that port; a random port is the last
+resort. The extension **finds it by itself**: on the first call it probes the
+saved port and then 5178…5197 in parallel, keeps the one that answers, stores it
+and retries once if a request fails — so restarting the app on a different port
+is invisible to you.
 
-- run the engine yourself with a fixed port: `GETWORT_PORT=5178 cargo run -p getwort-engine`, or
-- read the port from the app (Settings → About) and type it in the extension options.
+*Options → **Find my engine*** runs the same scan on demand and prints the port it
+found. If it says *not found*, the app is not running (it lives in the tray — a
+closed window is not a closed app) or another program is on 5178…5197.
+
+Running the engine from a terminal instead: `GETWORT_PORT=5178 cargo run -p getwort-engine`.
 
 ## What it does
 

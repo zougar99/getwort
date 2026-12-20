@@ -35,12 +35,75 @@ function notify(title, message) {
   }
 }
 
-async function engineOnline(port) {
+/** The desktop app binds 5178 first and walks up when it is taken. */
+const PORT_WINDOW = 20;
+
+let cachedPort = 0;
+let warnedOffline = false;
+
+async function probe(port) {
   try {
-    const response = await fetch(`${apiBase(port)}/api/health`, { cache: 'no-store' });
+    const response = await fetch(`${apiBase(port)}/api/health`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(900),
+    });
     return response.ok;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Find the engine: the port saved in the options first, then 5178…5197 in
+ * parallel. The hit is cached in memory and in storage, so a restart of the app
+ * on the same port costs nothing and a restart on a new port is one scan away.
+ */
+async function discoverPort({ force = false } = {}) {
+  if (cachedPort && !force) return cachedPort;
+
+  const { port: saved } = await chrome.storage.local.get({ port: DEFAULT_PORT });
+  const candidates = new Set([Number(saved) || DEFAULT_PORT]);
+  for (let offset = 0; offset < PORT_WINDOW; offset += 1) candidates.add(DEFAULT_PORT + offset);
+
+  const ports = [...candidates];
+  const results = await Promise.all(ports.map(async (port) => ((await probe(port)) ? port : 0)));
+  const found = results.find((port) => port > 0) || 0;
+
+  if (found) {
+    cachedPort = found;
+    if (found !== saved) await chrome.storage.local.set({ port: found });
+  } else {
+    cachedPort = 0;
+  }
+  return found;
+}
+
+async function engineOnline() {
+  return (await discoverPort()) > 0;
+}
+
+/**
+ * Every engine call goes through here: it resolves the port, and when the
+ * request fails outright it re-scans once — this is what makes a restarted app
+ * on a different port work without the user touching the options page.
+ */
+async function engineFetch(config, path, init) {
+  let port = (await discoverPort()) || Number(config.port) || DEFAULT_PORT;
+  try {
+    return await fetch(`${apiBase(port)}${path}`, { cache: 'no-store', ...init });
+  } catch (first) {
+    const retry = await discoverPort({ force: true });
+    if (!retry) {
+      if (!warnedOffline && config.notify) {
+        warnedOffline = true;
+        notify(
+          'GetWort engine not found',
+          'Start the GetWort app (it listens on 127.0.0.1:5178 and up), then try again.',
+        );
+      }
+      throw new Error('GetWort engine not found on 127.0.0.1 — is the app running?');
+    }
+    return fetch(`${apiBase(retry)}${path}`, { cache: 'no-store', ...init });
   }
 }
 
@@ -67,7 +130,7 @@ async function addDownloads(urls, overrides = {}) {
   };
   if (config.dir) payload.dir = config.dir;
 
-  const response = await fetch(`${apiBase(config.port)}/api/downloads`, {
+  const response = await engineFetch(config, '/api/downloads', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -89,10 +152,7 @@ async function addDownloads(urls, overrides = {}) {
 
 async function engineCall(path, options = {}) {
   const config = await getSettings();
-  const response = await fetch(`${apiBase(config.port)}${path}`, {
-    cache: 'no-store',
-    ...options,
-  });
+  const response = await engineFetch(config, path, options);
   if (!response.ok) throw new Error(`engine said ${response.status}`);
   return response.json();
 }
@@ -101,7 +161,7 @@ async function engineCall(path, options = {}) {
 async function refreshBadge() {
   try {
     const config = await getSettings();
-    const state = await fetch(`${apiBase(config.port)}/api/downloads`, { cache: 'no-store' }).then((r) => r.json());
+    const state = await engineFetch(config, '/api/downloads').then((r) => r.json());
     const active = (state.downloads || []).filter(
       (item) => item.status === 'downloading' || item.status === 'probing',
     ).length;
@@ -230,7 +290,7 @@ async function shouldTakeOver(item, config) {
     const [entry] = extensionFilter([{ url }], config.extensions);
     if (!entry) return false;
   }
-  return engineOnline(config.port);
+  return engineOnline();
 }
 
 chrome.downloads.onCreated.addListener(async (item) => {
@@ -275,17 +335,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message.type === 'status') {
-        const config = await getSettings();
-        const online = await engineOnline(config.port);
+        const port = await discoverPort();
         let summary = null;
-        if (online) {
+        if (port) {
           try {
             summary = await engineCall('/api/stats');
           } catch {
             summary = null;
           }
         }
-        sendResponse({ ok: online, port: config.port, summary });
+        sendResponse({ ok: port > 0, port, summary });
+        return;
+      }
+      if (message.type === 'discover') {
+        const port = await discoverPort({ force: true });
+        sendResponse({ ok: port > 0, port });
         return;
       }
       if (message.type === 'bulk') {

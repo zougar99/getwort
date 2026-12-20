@@ -46,17 +46,29 @@ fn main() {
         .build()
         .expect("could not start the async runtime");
 
-    let server = runtime
-        .block_on(async {
+    // The browser extension has to find the engine, and it can only guess a
+    // port: bind the documented 5178 first and only walk upwards when something
+    // else owns it. A random (port 0) bind stays as the last resort.
+    let data_dir = portable_data_dir();
+    let mut started = None;
+    for port in (5178u16..=5197).chain(std::iter::once(0)) {
+        match runtime.block_on(async {
             start_server(StartOptions {
-                port: 0,
+                port,
                 host: "127.0.0.1".to_string(),
-                data_dir: portable_data_dir(),
+                data_dir: data_dir.clone(),
                 desktop: true,
             })
             .await
-        })
-        .expect("could not start the GetWort engine");
+        }) {
+            Ok(server) => {
+                started = Some(server);
+                break;
+            }
+            Err(error) => println!("[getwort] port {port} is unavailable ({error}), trying the next one"),
+        }
+    }
+    let server = started.expect("could not start the GetWort engine");
 
     let url = server.url.clone();
     let shared = server.shared.clone();

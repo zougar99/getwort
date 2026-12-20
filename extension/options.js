@@ -32,11 +32,38 @@ async function check() {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/health`, { cache: 'no-store' });
     const body = await response.json();
-    $('status').textContent = response.ok ? `connected · ${body.name} ${body.version}` : `engine said ${response.status}`;
+    if (response.ok) {
+      $('status').textContent = `connected · ${body.name || 'GetWort'} ${body.version || ''} on port ${port}`;
+      return;
+    }
+    throw new Error(`engine said ${response.status}`);
   } catch {
-    $('status').textContent = 'not reachable';
+    // The remembered port may be stale (the app picked another one): ask the
+    // background worker to scan the window before telling the user it is down.
+    const result = await new Promise((resolve) => chrome.runtime.sendMessage({ type: 'discover' }, resolve));
+    if (result && result.ok) {
+      $('port').value = result.port;
+      await chrome.storage.local.set({ port: result.port });
+      $('status').textContent = `connected on port ${result.port}`;
+    } else {
+      $('status').textContent = 'engine not found — is the GetWort app running?';
+    }
   }
 }
+
+$('find').addEventListener('click', async () => {
+  $('find-status').textContent = 'looking on 127.0.0.1:5178-5197…';
+  const result = await new Promise((resolve) => chrome.runtime.sendMessage({ type: 'discover' }, resolve));
+  if (result && result.ok) {
+    $('port').value = result.port;
+    await chrome.storage.local.set({ port: result.port });
+    $('find-status').textContent = `connected on port ${result.port}`;
+    $('status').textContent = `connected · port ${result.port}`;
+  } else {
+    $('find-status').textContent =
+      'not found — start the GetWort app (it shows its address in Settings → About), then try again';
+  }
+});
 
 $('save').addEventListener('click', async () => {
   await chrome.storage.local.set({
