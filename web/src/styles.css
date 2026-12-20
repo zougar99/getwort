@@ -1828,6 +1828,7 @@ input[type='range']::-moz-range-thumb {
   gap: 8px;
   align-items: flex-end;
   pointer-events: none;
+  max-width: min(560px, calc(100vw - 36px));
 }
 .toast {
   pointer-events: auto;
@@ -1835,7 +1836,7 @@ input[type='range']::-moz-range-thumb {
   align-items: flex-start;
   gap: 9px;
   min-width: 260px;
-  max-width: 380px;
+  max-width: 460px;
   padding: 11px 13px;
   border-radius: var(--radius-md);
   border: 1px solid var(--stroke-strong);
@@ -2967,6 +2968,7 @@ input[type='range']::-moz-range-thumb {
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .toast-action:hover {

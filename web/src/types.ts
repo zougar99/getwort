@@ -96,6 +96,7 @@ export interface Settings {
   soundOnError: boolean;
   soundOnAllDone: boolean;
   soundOnAdd: boolean;
+  openFolderOnComplete: boolean;
   closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
@@ -221,7 +222,14 @@ export interface Toast {
   level: 'info' | 'success' | 'error';
   message: string;
   /** Optional inline button, e.g. "Undo" after a removal. */
-  action?: { label: string; run: () => void };
+  action?: ToastAction;
+  /** Several buttons, e.g. "Open" and "Show in folder" after a finish. */
+  actions?: ToastAction[];
+}
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
 }
 
 export type ServerEvent =

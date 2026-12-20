@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Download } from '../types';
 import {
   formatBytes,
+  formatDuration,
   formatEta,
   formatLimit,
   formatSpeed,
@@ -318,10 +319,29 @@ export function DetailsPanel({ download, onClose, onRemove }: Props) {
               <dd>{new Date(download.createdAt).toLocaleString()}</dd>
             </div>
             {download.completedAt ? (
-              <div>
-                <dt>Finished</dt>
-                <dd>{new Date(download.completedAt).toLocaleString()}</dd>
-              </div>
+              <>
+                <div>
+                  <dt>Finished</dt>
+                  <dd>{new Date(download.completedAt).toLocaleString()}</dd>
+                </div>
+                {download.startedAt ? (
+                  <div>
+                    <dt>Took</dt>
+                    <dd>{formatDuration(download.completedAt - download.startedAt)}</dd>
+                  </div>
+                ) : null}
+                {download.startedAt && download.size > 0 ? (
+                  <div>
+                    <dt>Average</dt>
+                    <dd>
+                      {formatSpeed(
+                        download.size /
+                          Math.max(1, (download.completedAt - download.startedAt) / 1000),
+                      )}
+                    </dd>
+                  </div>
+                ) : null}
+              </>
             ) : null}
           </dl>
         </div>

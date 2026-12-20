@@ -285,6 +285,9 @@ pub struct Settings {
     /// Audio cues for downloads that finish, fail or drain the queue.
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
+    /// Desktop shell/UI: reveal the file in its folder the moment it finishes.
+    #[serde(default)]
+    pub open_folder_on_complete: bool,
     #[serde(default = "default_sound_pack")]
     pub sound_pack: String,
     /// 0-100; the UI slider writes it directly.
@@ -354,6 +357,7 @@ impl Default for Settings {
             adaptive_connections: true,
             max_per_host: default_per_host(),
             sound_enabled: true,
+            open_folder_on_complete: false,
             sound_pack: default_sound_pack(),
             sound_volume: default_sound_volume(),
             sound_on_complete: true,

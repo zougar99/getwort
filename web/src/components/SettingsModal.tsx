@@ -13,6 +13,7 @@ import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
 import { api } from '../api';
 import { SOUND_PACKS, previewCue } from '../sound';
+import { notificationPermission, requestNotificationPermission } from '../notify';
 import { LANGUAGES, useT } from '../i18n';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
@@ -692,11 +693,34 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
                 <div className="settings-card">
                   <div className="card-title">Notifications</div>
-                  <Row title="Notify me when a download finishes" description="A quiet toast, plus a desktop notification.">
+                  <Row
+                    title="Notify me when a download finishes"
+                    description={
+                      notificationPermission() === 'unsupported'
+                        ? 'A toast inside the app, with Open and Folder buttons. This platform has no system notifications.'
+                        : notificationPermission() === 'denied'
+                          ? 'A toast inside the app. System notifications are blocked for this app in the OS settings.'
+                          : 'A toast inside the app, with Open and Folder buttons — plus a system notification when the window is in the background.'
+                    }
+                  >
                     <Switch
                       checked={settings.notifyOnComplete}
-                      onChange={(value) => change({ notifyOnComplete: value })}
+                      onChange={(value) => {
+                        change({ notifyOnComplete: value });
+                        // Permission needs a gesture; toggling the switch is one.
+                        if (value) void requestNotificationPermission();
+                      }}
                       label="Notify me when a download finishes"
+                    />
+                  </Row>
+                  <Row
+                    title="Open the folder when a file finishes"
+                    description="Reveals each finished file in the file manager, as soon as it lands. Off by default: a long queue would open a lot of windows."
+                  >
+                    <Switch
+                      checked={settings.openFolderOnComplete}
+                      onChange={(value) => change({ openFolderOnComplete: value })}
+                      label="Open the folder when a file finishes"
                     />
                   </Row>
                 </div>

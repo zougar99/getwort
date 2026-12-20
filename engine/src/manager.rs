@@ -824,6 +824,9 @@ impl Shared {
         if let Some(value) = patch.get("soundEnabled").and_then(|value| value.as_bool()) {
             settings.sound_enabled = value;
         }
+        if let Some(value) = patch.get("openFolderOnComplete").and_then(|value| value.as_bool()) {
+            settings.open_folder_on_complete = value;
+        }
         if let Some(value) = patch.get("soundPack").and_then(|value| value.as_str()) {
             if matches!(value, "chime" | "soft" | "blip" | "arcade") {
                 settings.sound_pack = value.to_string();

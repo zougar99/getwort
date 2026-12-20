@@ -203,6 +203,27 @@ plays *add* when that switch is on. Audio starts only after the first click or k
 press, because browsers and webviews both require a gesture; queues that finish
 before that are silent rather than queued up.
 
+### 2.5e Finishing a download
+
+The engine finishes with `finish_download()` (atomic rename, checksum, hooks); what
+the user *sees* is decided in `web/src/store.ts` from the SSE `download` events:
+
+| Event | Store reaction |
+|---|---|
+| `downloading` → `completed` | `announceFinish()`: toast with `Open` / `Folder`, size + duration + average speed, `soundOnComplete` cue, `openFolderOnComplete` → `/api/open`, `notifyOnComplete` + window in background → system notification |
+| last running file completes | `announceRun()`: one summary toast (`N files · bytes · transfer time · avg`) with *Open folder*, and the `allDone` cue instead of the single cue |
+| `downloading` → `failed` | error toast with the engine's `error` text and the `error` cue |
+
+Run counters (`runFiles`, `runBytes`, `runSeconds`) are reset by `announceRun()`, so
+each stretch of work reports its own numbers; the transfer time is the sum of the
+per-file durations, not wall-clock time, so a paused queue does not inflate it.
+
+`web/src/notify.ts` owns the platform side: it exposes `requestNotificationPermission()`
+(called only from the Settings switch, because the prompt needs a gesture),
+`notifyDesktop()` (returns `false` when unsupported or denied — the in-app toast has
+already happened) and `appIsInBackground()` (`document.hidden || !hasFocus()`), which
+is what keeps notifications from firing while the user is already looking at the app.
+
 ### 2.6 Automation
 
 Everything here is optional and off by default:

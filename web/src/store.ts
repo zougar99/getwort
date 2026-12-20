@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { api, eventsUrl, type AddPayload } from './api';
 import { configureSounds, playCue } from './sound';
+import { formatBytes, formatDuration, formatSpeed } from './format';
+import { appIsInBackground, notifyDesktop } from './notify';
 import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
 
 export interface AppState {
@@ -50,11 +52,13 @@ export function pushToast(
   message: string,
   level: Toast['level'] = 'info',
   action?: Toast['action'],
+  actions?: Toast['actions'],
 ): void {
   const id = `toast-${(toastCounter += 1)}`;
-  const toast: Toast = { id, level, message, action };
+  const toast: Toast = { id, level, message, action, actions };
   set({ toasts: [...state.toasts, toast].slice(-4) });
-  window.setTimeout(() => dismissToast(id), action ? 9000 : level === 'error' ? 7000 : 4200);
+  const sticky = Boolean(action || (actions && actions.length > 0));
+  window.setTimeout(() => dismissToast(id), sticky ? 10000 : level === 'error' ? 7000 : 4200);
 }
 
 export function dismissToast(id: string): void {
@@ -81,6 +85,66 @@ function runningCount(downloads: Download[]): number {
   return downloads.filter(isRunning).length;
 }
 
+// ----------------------------------------------------------------- run summary
+//
+// A "run" here is one stretch of work: it starts when the first download begins
+// moving bytes and ends when nothing is running anymore. The summary is built
+// from it, so a toast can say how much moved and how fast.
+
+let runFiles = 0;
+let runBytes = 0;
+let runSeconds = 0;
+
+function resetRun(): void {
+  runFiles = 0;
+  runBytes = 0;
+  runSeconds = 0;
+}
+
+function secondsBetween(from: number, to: number): number {
+  return Math.max(1, Math.round((to - from) / 1000));
+}
+
+/** Everything that happens when one file lands: toast, sound, OS, folder. */
+function announceFinish(download: Download): void {
+  const took = download.startedAt
+    ? secondsBetween(download.startedAt, download.completedAt ?? Date.now())
+    : null;
+  const size = download.size || download.downloaded;
+  const average = took ? size / took : 0;
+  const detail = [
+    formatBytes(size),
+    took ? `in ${formatDuration(took * 1000)}` : null,
+    average > 0 ? `avg ${formatSpeed(average)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  pushToast(`${download.fileName} — ${detail}`, 'success', undefined, [
+    { label: 'Open', run: () => void actions.open(download.id) },
+    { label: 'Folder', run: () => void actions.reveal(download.id) },
+  ]);
+
+  if (state.settings?.openFolderOnComplete) void actions.reveal(download.id);
+
+  if (state.settings?.notifyOnComplete && appIsInBackground()) {
+    notifyDesktop('Download finished', `${download.fileName}\n${detail}`);
+  }
+}
+
+/** The last file of a run is done: say what the queue achieved. */
+function announceRun(): void {
+  const elapsed = Math.max(1, Math.round(runSeconds));
+  const average = runBytes / elapsed;
+  const label = `${runFiles} file${runFiles === 1 ? '' : 's'} · ${formatBytes(runBytes)} · ${formatDuration(
+    elapsed * 1000,
+  )} · avg ${formatSpeed(average)}`;
+  pushToast(`Queue finished — ${label}`, 'success', undefined, [
+    { label: 'Open folder', run: () => void actions.openTarget('downloads') },
+  ]);
+  resetRun();
+}
+
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
@@ -98,11 +162,32 @@ function applyEvent(event: ServerEvent): void {
       upsert(event.download);
       const wasRunning = previous ? isRunning(previous) : false;
       const finished = wasRunning && event.download.status === 'completed';
-      // The queue drained: one cue for the whole batch instead of two.
+      const failed = wasRunning && event.download.status === 'failed';
+      // The queue drained: one cue (and one summary) for the whole batch.
       const drained = finished && before > 0 && runningCount(state.downloads) === 0;
-      if (drained) playCue('allDone');
-      else if (finished) playCue('complete');
-      else if (wasRunning && event.download.status === 'failed') playCue('error');
+
+      if (finished) {
+        runFiles += 1;
+        runBytes += event.download.size || event.download.downloaded;
+        if (event.download.startedAt) {
+          runSeconds += secondsBetween(event.download.startedAt, event.download.completedAt ?? Date.now());
+        }
+        announceFinish(event.download);
+      } else if (failed) {
+        pushToast(
+          `${event.download.fileName} failed${event.download.error ? ` — ${event.download.error}` : ''}`,
+          'error',
+        );
+      }
+
+      if (drained) {
+        playCue('allDone');
+        if (runFiles > 0) announceRun();
+      } else if (finished) {
+        playCue('complete');
+      } else if (failed) {
+        playCue('error');
+      }
       break;
     }
     case 'removed':
@@ -143,8 +228,10 @@ export function connect(): () => void {
   source.onmessage = (message) => {
     try {
       applyEvent(JSON.parse(message.data) as ServerEvent);
-    } catch {
-      /* ignore malformed frame */
+    } catch (err) {
+      // A malformed frame must not kill the stream, but a swallowed bug is
+      // worse than a noisy console.
+      console.warn('getwort: could not apply an event', err);
     }
   };
 

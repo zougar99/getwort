@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "getwort-app"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "getwort-engine",
  "tauri",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "getwort-engine"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "axum",
