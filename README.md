@@ -380,6 +380,10 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 
 ### Roadmap
 
+- A **Finished** page: every completed file with its size, duration, average speed, checksum result and upload status, not just the last toast
+- *Try another mirror* straight from the failure toast, without opening the details panel
+- Auto-extract archives (zip/tar) into a sibling folder after a successful download
+- "Tell me when this one is done": pin a download so only it raises a notification in a long queue
 - A *Test* button per host in *Servers in use* (latency, range support) instead of only the counter
 - A usage calendar in Statistics: bytes per day and per host, not just the session total
 - Custom cue files: drop a short WAV next to the four built-in sets
