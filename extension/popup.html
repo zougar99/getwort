@@ -18,18 +18,22 @@
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        width: 340px;
+        width: 348px;
         font: 13px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
         background: var(--bg);
         color: var(--text);
         padding: 14px;
       }
-      header { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; }
+      header { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
       header img { width: 26px; height: 26px; border-radius: 8px; }
       h1 { font-size: 14px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
       .state { margin-left: auto; font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
       .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--bad); }
       .dot.on { background: var(--ok); }
+      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 10px; }
+      .stat { padding: 7px 9px; border-radius: 9px; border: 1px solid var(--stroke); background: var(--surface); }
+      .stat b { display: block; font-size: 13px; }
+      .stat span { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
       input, select, button { font: inherit; }
       input, select {
         width: 100%;
@@ -40,10 +44,9 @@
         color: var(--text);
         margin-bottom: 8px;
       }
-      .row { display: flex; gap: 8px; }
+      .row { display: flex; gap: 8px; margin-bottom: 8px; }
       .row > * { flex: 1; }
       button.primary {
-        width: 100%;
         padding: 9px 12px;
         border-radius: 10px;
         border: none;
@@ -51,10 +54,20 @@
         color: #fff;
         font-weight: 600;
         cursor: pointer;
+        flex: 0 0 auto;
       }
-      button.primary:disabled { opacity: 0.5; cursor: default; }
-      .hint { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
-      ul { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+      button.ghost {
+        padding: 7px 9px;
+        border-radius: 9px;
+        border: 1px solid var(--stroke);
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        font-size: 12px;
+      }
+      button:disabled { opacity: 0.5; cursor: default; }
+      .hint { color: var(--muted); font-size: 11px; margin: 6px 0 0; }
+      ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
       li {
         padding: 7px 9px;
         border-radius: 8px;
@@ -77,6 +90,12 @@
       <span class="state"><i class="dot" id="dot"></i><span id="state">checking…</span></span>
     </header>
 
+    <div class="stats">
+      <div class="stat"><span>Speed</span><b id="speed">—</b></div>
+      <div class="stat"><span>Active</span><b id="active">—</b></div>
+      <div class="stat"><span>Queued</span><b id="queued">—</b></div>
+    </div>
+
     <input id="url" placeholder="https://example.com/file.iso" spellcheck="false" />
     <div class="row">
       <select id="priority" title="Queue priority">
@@ -86,9 +105,16 @@
       </select>
       <button class="primary" id="add">Download</button>
     </div>
+
+    <div class="row">
+      <button class="ghost" id="grab">Grab links<span id="count"></span></button>
+      <button class="ghost" id="pause">Pause all</button>
+      <button class="ghost" id="resume">Resume all</button>
+    </div>
+
     <p class="hint" id="message">Right-click any link → “Download with GetWort”.</p>
     <ul id="recent"></ul>
-    <p class="hint"><a href="#" id="options">Engine port, take-over and folder…</a></p>
+    <p class="hint"><a href="#" id="options">Port, take-over rules and filters…</a></p>
     <script src="popup.js"></script>
   </body>
 </html>

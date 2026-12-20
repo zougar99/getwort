@@ -198,14 +198,20 @@ Everything is bound to loopback and unauthenticated by design.
 | `DELETE /api/downloads/:id?file=1` | – | `{ok, downloads}` |
 | `POST /api/downloads/:id/action` | `{action}`: `pause` `resume` `retry` `start` `cancel` `open` `reveal`, plus `{action: "priority", value: 0-2}` and `{action: "limit", value: bytes/s}` | `{ok, download}` |
 | `POST /api/downloads/actions` | `{action}`: `pause-all` `resume-all` `clear-completed` | `{ok, downloads}` |
-| `GET` / `PATCH /api/settings` | patch of `downloadDir`, `maxConcurrent`, `connections`, `speedLimit`, `autoResume`, `notifyOnComplete`, `theme`, `accent` | `{settings, system}` |
+| `GET` / `PATCH /api/settings` | patch of any setting: `downloadDir`, `maxConcurrent`, `connections`, `speedLimit`, `lowSpeedLimit`, `lowSpeedSeconds`, `lowSpeedAction`, `turboMinutes`, `schedule*`, `theme`, `accent`, … | `{settings, system}` |
 | `GET /api/system` | – | system info |
 | `GET /api/browse?path=` | – | `{path, parent, dirs[]}` (drives on Windows) |
-| `POST /api/open` | `{target: "downloads" \| "data" \| "folder", path?}` | `{ok}` |
+| `POST /api/open` | `{target: "downloads" \| "data" \| "folder" \| "url", path?}` (a `url` target only accepts http/https) | `{ok}` |
 | `GET /api/stats` | – | `{stats, history, uptime}` (counters + speed samples) |
 | `GET /api/downloads/export` | – | portable `{format: "getwort", downloads: []}` |
 | `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2", start}` | `{added, errors, downloads}` |
 | `GET /api/events` | – | SSE stream |
+| `POST /api/turbo` | `{minutes}` | `{ok, until}` — 0 clears it |
+| `GET /api/logs` | – | `{logs: [{at, level, message}]}`, newest last, capped at 300 |
+| `GET /api/update` | – | `{ok, current, latest, url, newer, checkedAt}` or `{ok: false, error}` |
+| `POST /api/tools/hash` | `{path, algorithm: "sha256" \| "sha1" \| "md5"}` | `{path, algorithm, hash}` |
+| `POST /api/tools/check` | `{url}` | `{ok, status, size, resumable, contentType, ms}` |
+| `POST /api/tools/cleanup` | – | `{ok, removed[], bytes}` |
 | `GET /*` | – | the embedded React UI |
 
 ### 3.1 Download object
@@ -233,6 +239,16 @@ Everything is bound to loopback and unauthenticated by design.
 ```
 
 ### 3.2 Event stream
+
+Turbo mode is a single `turbo_until: AtomicU64` in `Shared`: while it is in the
+future, `effective_speed_limit()` returns 0 for every download, so both the
+global limit and the scheduler window are bypassed without touching the saved
+settings. The same field is shipped in `system`, which is how the toolbar knows
+how many minutes are left. The slow-download watchdog keeps a `HashMap<id,
+Instant>` of "has been below `lowSpeedLimit` since", updated by the same
+half-second `measure_speeds` loop that feeds the speed graph; when the timer
+passes `lowSpeedSeconds` the download is paused (bytes kept) or restarted from
+zero, per `lowSpeedAction`.
 
 `GET /api/events` is `text/event-stream`. The first message is `hello` with the
 full state; after that, `download` events carry the whole updated download, so

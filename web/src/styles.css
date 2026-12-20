@@ -1643,7 +1643,8 @@ input[type='range']::-moz-range-thumb {
   cursor: pointer;
 }
 .slider-value {
-  min-width: 46px;
+  min-width: 68px;
+  white-space: nowrap;
   text-align: right;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -2271,6 +2272,11 @@ input[type='range']::-moz-range-thumb {
   background: var(--surface-hover);
   padding: 4px 0 0;
   overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.settings-content-head {
+  flex: 0 0 auto;
 }
 
 .settings-card .card-title {
@@ -2674,4 +2680,26 @@ input[type='range']::-moz-range-thumb {
 
 [data-theme='light'] .log-line.error .log-message {
   color: #b91c1c;
+}
+
+.turbo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 99px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease);
+}
+
+.turbo-pill:hover {
+  background: var(--accent);
+  color: #fff;
 }

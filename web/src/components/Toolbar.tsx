@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Filter, Stats } from '../types';
 import { formatSpeed } from '../format';
-import { Pause, Play, Plus, Search, Settings, Sort } from './Icons';
+import { Pause, Play, Plus, Search, Settings, Sort, Zap } from './Icons';
 
 export type SortKey = 'newest' | 'oldest' | 'name' | 'size' | 'progress';
 
@@ -37,6 +37,8 @@ interface Props {
   onSettings: () => void;
   sort: SortKey;
   onSort: () => void;
+  turboMinutes: number;
+  onTurbo: (minutes: number) => void;
 }
 
 export function Toolbar({
@@ -52,6 +54,8 @@ export function Toolbar({
   onSettings,
   sort,
   onSort,
+  turboMinutes,
+  onTurbo,
 }: Props) {
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -100,6 +104,28 @@ export function Toolbar({
         />
         <kbd>Ctrl F</kbd>
       </div>
+
+      {turboMinutes > 0 ? (
+        <button
+          className="turbo-pill"
+          onClick={() => onTurbo(0)}
+          title="Turbo is on — every limit is lifted. Click to restore."
+          type="button"
+        >
+          <Zap size={13} />
+          Turbo {turboMinutes}m
+        </button>
+      ) : (
+        <button
+          className="icon-btn"
+          onClick={() => onTurbo(30)}
+          title="Turbo: lift every speed limit for 30 minutes"
+          aria-label="Turn on turbo mode"
+          type="button"
+        >
+          <Zap size={15} />
+        </button>
+      )}
 
       <div className="icon-group">
         <button className="icon-btn" onClick={onPauseAll} title="Pause all" aria-label="Pause all" type="button">

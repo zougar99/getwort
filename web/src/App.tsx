@@ -41,12 +41,21 @@ export default function App() {
   const [addText, setAddText] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [clock, setClock] = useState(() => Date.now());
 
   useEffect(() => {
     const disconnect = connect();
     void refresh();
     return disconnect;
   }, []);
+
+  // Turbo counts down in the engine; this only refreshes the readout.
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const turboMinutes = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - clock) / 60_000)) : 0;
 
   // Theme + accent are applied on the document so the whole UI reacts.
   useEffect(() => {
@@ -301,6 +310,8 @@ export default function App() {
             onPauseAll={() => void actions.pauseAll()}
             onResumeAll={() => void actions.resumeAll()}
             onSettings={() => setSettingsOpen(true)}
+            turboMinutes={turboMinutes}
+            onTurbo={(minutes) => void actions.turbo(minutes)}
             sort={sort}
             onSort={() => {
               const index = SORT_ORDER.indexOf(sort);

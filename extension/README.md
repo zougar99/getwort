@@ -28,13 +28,17 @@ The desktop app starts the engine on a free random port, so either:
 
 | | |
 |---|---|
-| Context menu | Right-click a link, image, video, audio or page → **Download with GetWort**. |
-| Popup | Adds the current tab's URL with a priority, shows whether the engine is up, lists the last five downloads. |
-| Take-over | Optional: cancels a download the browser just started and sends the same URL to GetWort. |
-| Options | Engine port, default folder, priority, take-over on/off. |
+| Context menu | Right-click a link, image, video, audio, selection or page → **Download with GetWort**, **Download this page** or **Send every link on this page**. |
+| Popup | Engine state (with a coloured dot), live speed, active and queued counts, an URL field with a priority picker, *Grab links · N*, pause-all / resume-all, and the last five downloads with progress. |
+| Link grabber | Collects every `http(s)` anchor plus `video` / `audio` / `source` / `img` sources, de-duplicates them, filters by extension (see Options) and sends up to *links-per-grab* in one batched `POST /api/downloads`. |
+| Badge | The toolbar icon shows how many downloads are running, refreshed every minute and after every action. |
+| Keyboard | `Alt+Shift+D` sends the current page, `Alt+Shift+L` grabs every link on it. Rebind under `chrome://extensions/shortcuts`. |
+| Take-over | Optional: cancels a download the browser just started and sends the same URL to GetWort — only while the engine answers, only above a size floor, and only for the extensions you list. |
+| Options | Engine port, default folder, priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension allow-list. |
 
 The extension calls the same REST API the app uses (`POST /api/downloads`,
-`GET /api/health`, `GET /api/downloads`). The engine only answers CORS for
+`GET /api/health`, `GET /api/downloads`, `GET /api/stats`,
+`POST /api/downloads/actions`). The engine only answers CORS for
 `chrome-extension://` and `moz-extension://` origins, so ordinary web pages still
 cannot reach it.
 
@@ -47,4 +51,6 @@ cannot reach it.
 | `storage` | Remember the port, folder and priority. |
 | `notifications` | Tell you when a link was handed over or the engine is down. |
 | `activeTab` | Fill the popup with the current URL. |
+| `scripting` | Read the links out of the active tab for the grabber (only when you ask). |
+| `alarms` | Refresh the download-count badge every minute while the browser runs. |
 | `host_permissions` (localhost) | Talk to the engine on loopback. |

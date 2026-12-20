@@ -115,6 +115,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 |---|---|
 | ![Downloads](docs/screenshots/hero.png) | ![Details](docs/screenshots/details.png) |
 | ![New download](docs/screenshots/add-download.png) | ![Settings](docs/screenshots/settings.png) |
+| ![Speed & queues](docs/screenshots/settings-speed.png) | ![Tools](docs/screenshots/settings-tools.png) |
+| ![About](docs/screenshots/settings-about.png) | ![About, light](docs/screenshots/settings-about-light.png) |
 
 <p align="center"><img src="docs/screenshots/light.png" width="820" alt="Light theme"></p>
 
@@ -126,13 +128,15 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Pause / resume without losing bytes** — segment offsets are checkpointed to disk, `If-Range` protects against changed files.
 - **Queue with a concurrency limit**, ordered by priority then age; pause-all / resume-all, retry failed downloads.
 - **Global and per-file speed limits** (token bucket) applied per chunk, so they stay honest even when a chunk is larger than the bucket.
+- **Turbo mode**: lift every limit (global and scheduled) for 15 or 30 minutes from the toolbar, then it expires on its own — the timer lives in the engine, not the window.
+- **Slow-download watchdog**: if a file stays under a KB/s threshold for N seconds, GetWort pauses it (keeping the bytes) or restarts it from scratch, instead of waiting on a dead server forever.
 - **Categories by file type** (video, audio, image, archive, document, program) computed by the engine and used for the sidebar filters.
 - **Atomic finish**: everything is written to `<name>.getwort.part` and renamed to the final name only when complete.
 - **Checksum verification** (SHA-256, SHA-1, MD5) after the last byte.
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
-- **Browser extension** (`extension/`, Manifest V3): right-click any link → *Download with GetWort*, optionally take over the browser's own downloads; works in Chrome, Edge and Firefox.
+- **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge with the number of running downloads, take-over rules by size and extension, and a popup with speed, queue and recent items; works in Chrome, Edge and Firefox.
 - **Proxy and custom User-Agent** applied to every request (rebuilt from settings, no restart).
 - **Night schedule**: a different speed limit inside a time window, in your own timezone.
 - **Auto-sort** finished files into `Video/`, `Audio/`, `Archives/`, `Documents/`, `Programs/`.
@@ -140,6 +144,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Duplicate check** so the same link is not queued twice.
 - **Statistics page**: all-time and per-session bytes, a live total-speed graph, and a breakdown by file type.
 - **Import / export**: move a list between machines as GetWort JSON, or import an aria2 input file (`-i`) with `dir=`, `out=`, `split=`, `max-download-limit=`, `header=` options.
+- **Built-in tools**: a HEAD link checker (status, size, range support, latency), a checksum tool (SHA-256 / SHA-1 / MD5 for any local file), stray `*.getwort.part` cleanup, and a live activity log — all from Settings → Tools, no terminal.
+- **About that tells you something**: version, engine and shell, uptime, CPU threads, state-file size, links, keyboard shortcuts and a one-click **update check** against the latest GitHub release, plus *copy a bug report* for issues.
 - **One binary** for the API and the UI: `getwort-engine` works on a headless box too.
 
 ### Requirements
@@ -217,7 +223,7 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
-Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states.
+Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
 
 ### How it works
 
@@ -249,11 +255,17 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the engine internals (prob
 | `POST /api/downloads/actions` | `pause-all`, `resume-all`, `clear-completed` |
 | `GET`/`PATCH /api/settings` | Read or change settings |
 | `GET /api/browse?path=` | Folder picker backend |
-| `POST /api/open` | Open or reveal a path with the OS |
+| `POST /api/open` | `{path}` to open a file, `{target: "downloads" \| "data"}` for a folder, `{target: "url", path}` for an http(s) link |
 | `GET /api/stats` | `{stats, history, uptime}` — counter totals and the speed graph |
 | `GET /api/downloads/export` | Portable JSON of the list (URLs, mirrors, priorities, limits) |
 | `POST /api/downloads/import` | `{data, format: "getwort" \| "aria2", start}` |
-| `GET /api/events` | Server-Sent Events: `hello`, `download`, `removed`, `settings`, `toast` |
+| `GET /api/events` | Server-Sent Events: `hello`, `download`, `removed`, `settings`, `toast`, `turbo` |
+| `POST /api/turbo` | `{minutes}` — lift every speed limit until the timer ends (`0` cancels) |
+| `GET /api/logs` | Recent engine activity: `{logs: [{at, level, message}]}` |
+| `GET /api/update` | Latest GitHub release vs. the running version |
+| `POST /api/tools/hash` | `{path, algorithm}` → SHA-256 / SHA-1 / MD5 of a local file |
+| `POST /api/tools/check` | `{url}` → status, size, range support, content type, latency |
+| `POST /api/tools/cleanup` | Delete stray `*.getwort.part` files nobody owns |
 
 ### Project layout
 
