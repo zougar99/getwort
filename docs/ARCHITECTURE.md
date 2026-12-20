@@ -224,6 +224,51 @@ per-file durations, not wall-clock time, so a paused queue does not inflate it.
 already happened) and `appIsInBackground()` (`document.hidden || !hasFocus()`), which
 is what keeps notifications from firing while the user is already looking at the app.
 
+### 2.5f What a finish leaves behind
+
+`finish_download()` (in `job.rs`) is the single tail every successful download
+runs through, so exactly one hook records the outcome:
+`Shared::record_finished()` → `engine/src/history.rs`.
+
+| Where | What |
+|---|---|
+| `history.entries` | newest first, capped at `CAP = 500`, each with size, duration, average speed, checksum state and host |
+| `history.daily` | `YYYY-MM-DD` (UTC) → bytes, computed with the civil-from-days algorithm (no date crate), pruned to 400 keys |
+| `history.hosts` | host → `{bytes, files}`, the Statistics panel |
+| `history.json` | the three above, written atomically (temp file + rename) on every finish |
+
+`GET /api/history` returns the lot, `DELETE /api/history` clears only the entry
+list — the day and host counters are totals, not a log the user asked to delete.
+`GET /api/stats/daily` is the small version the Statistics page polls.
+
+### 2.5g Webhook
+
+`engine/src/webhook.rs` implements HMAC-SHA256 by hand on top of `sha2`
+(`ipad`/`opad`, keys longer than the 64-byte block hashed first) so no new crate
+enters the tree; three RFC 4231 vectors keep it honest. `deliver()` POSTs the
+payload with `X-GetWort-Signature: sha256=<hex>`, retries twice with a growing
+pause, stops immediately on a 4xx that is not `429`, and always returns a
+`Delivery` instead of an error — `Shared::deliver_webhook()` runs it on a detached
+task so a slow receiver never holds a finished download. Events: `finished`,
+`failed`, and `test` from `POST /api/webhook/test`.
+
+### 2.5h `Retry-After` and parked hosts
+
+`HostLimits::park(host, wait)` stores a deadline (clamped to `MAX_PARK = 5 min`,
+never shortened once set). `acquire()` checks it before the slot count: a parked
+host hands out nothing, and the waiter sleeps until either the deadline or a
+release, whichever comes first. `fetch_segment` parks the host when a `429`/`503`
+carries `Retry-After`, and `/api/hosts` reports `parkedSeconds` so the UI can show
+the wait next to the socket bars.
+
+### 2.5i Inbox folder
+
+`check_inbox()` runs from the same ticker as the watchers, at most once a minute:
+every `.txt`/`.url`/`.list`/`.m3u`/`.m3u8` in the inbox is read line by line,
+http(s) lines go through `Shared::add()`, and the file is renamed into
+`inbox/.done/` either way (so a bad line cannot be re-imported forever). It is
+disabled by default; `inboxDir` empty means `<downloadDir>/inbox`.
+
 ### 2.6 Automation
 
 Everything here is optional and off by default:

@@ -8,6 +8,10 @@ and how big the rock is. Effort is **S** (an afternoon), **M** (a round of its o
 Nothing here is started unless it is picked; the roadmap in `README.md` stays the
 short public version of this file.
 
+**Shipped so far:** 1.5 `Retry-After` + parked hosts · 2.1 finished history and the
+*Finished* page · 2.2 usage calendar and per-host totals · 3.1 signed webhook ·
+3.2 inbox folder. Everything else below is still open.
+
 ---
 
 ## 1. Download core
@@ -85,7 +89,7 @@ in `limiter_for(id, limit)` (`engine/src/manager.rs`), which today returns one l
 **Risk:** low, but the tick loop must not deadlock while holding a group lock — take the
 tokens top-down with a fixed order.
 
-### 1.5 Retry-After, jitter and per-status policy — S
+### 1.5 Retry-After, jitter and per-status policy — S · **shipped**
 **What:** `429` with `Retry-After: 120` should wait 120 s on that host, not retry in
 200 ms; `503` should rotate the mirror; `404` should not retry at all.
 
@@ -133,7 +137,7 @@ final file starts at offset 0 of the payload.
 
 ## 2. Data and insight
 
-### 2.1 A real Finished page — M
+### 2.1 A real Finished page — M · **shipped**
 **What:** what the toast says, but for every file, and after a restart.
 
 **How:** `engine/src/store.rs` grows `history.json` (capped, e.g. 500 entries:
@@ -142,7 +146,7 @@ uploaded}`), appended in `finish_download`. API: `GET /api/history?limit=`,
 `DELETE /api/history`. UI: a *Finished* row under Library, columns for size, duration,
 average, checksum, and buttons Open / Folder / Copy URL.
 
-### 2.2 Usage calendar and per-host totals — S/M
+### 2.2 Usage calendar and per-host totals — S/M · **shipped**
 **What:** *Statistics* gains a month grid (bytes per day) and a table of hosts with
 bytes, sockets and average speed.
 
@@ -165,7 +169,7 @@ fingerprint matches, so the cost is one read of 128 KiB per file.
 
 ## 3. Automation and integrations
 
-### 3.1 Webhook with HMAC and retries — S
+### 3.1 Webhook with HMAC and retries — S · **shipped**
 **What:** `POST https://…` with a JSON body when a download finishes, signed so the
 receiver can trust it.
 
@@ -175,7 +179,7 @@ Header `X-GetWort-Signature: sha256=<hex hmac>` over the raw body. Send from a s
 task with the shared client, 3 attempts with backoff, log one line per attempt. The
 shell command hook already exists; this is its HTTP sibling.
 
-### 3.2 Watch folder for link files — S
+### 3.2 Watch folder for link files — S · **shipped**
 **What:** drop `links.txt` (or `.url`, `.metalink`, `.m3u`) into `~/Downloads/GetWort/inbox`
 and it is queued, then the file is archived to `inbox/.done/`.
 
@@ -283,6 +287,7 @@ metalink reader; they eat attacker-controlled text today.
 
 ## Recommended next round
 
+0. ~~1.5, 2.1, 2.2, 3.1, 3.2~~ — done in 1.1.0.
 1. **1.2 parallel stream segments** + **1.8 stream checkpointing** — one visible win
    ("HLS downloads finish 3-4× faster and resume") built entirely on the per-host
    budget that already exists.

@@ -3542,3 +3542,11 @@ input[type='range']::-moz-range-thumb {
   height: 11px;
   white-space: nowrap;
 }
+
+/* Host names are long: keep them out of the bars. */
+.category-name.host-name {
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
