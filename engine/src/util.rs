@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn sanitizes_windows_hostile_names() {
-        assert_eq!(sanitize_file_name("a/b:c*d?.zip", "x"), "c*d_.zip");
+        assert_eq!(sanitize_file_name("a/b:c*d?.zip", "x"), "b_c_d_.zip");
         assert_eq!(sanitize_file_name("..", "fallback"), "fallback");
         assert_eq!(sanitize_file_name("CON.txt", "x"), "_CON.txt");
     }

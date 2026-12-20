@@ -1,239 +1,257 @@
 # GetWort — Architecture
 
-GetWort is a download manager with a clear split between an **engine** that owns every byte and
-a **UI** that only talks to it through HTTP + Server-Sent Events:
+GetWort is three thin layers around one idea: **a tiny Rust engine that does the
+downloading, and a UI that only ever talks to it over local HTTP.**
 
 ```
-┌──────────────────────────── Browser / Electron window ────────────────────────────┐
-│  React UI                                                                          │
-│    fetch() ── REST commands ─────────────┐        ┌── EventSource (SSE) ◀────────┐ │
-└──────────────────────────────────────────┼────────┼───────────────────────────────┘
-                                           ▼        │
-┌──────────────────────────────────── Node.js process ────────────────────────────┐
-│  http.Server                                                                     │
-│    ├── /api/*        REST handlers ──────► Manager                              │
-│    ├── /api/events   SSE stream ◄──────── Manager events                        │
-│    └── /*            static web/dist (production)                                │
-│                                                                                  │
-│  Manager                                                                         │
-│    ├── queue / scheduler (maxConcurrent)                                        │
-│    ├── DownloadJob × N ──► net.ts (http/https, keep-alive agents)               │
-│    │                       rate limiter (token bucket)                          │
-│    │                       fs.FileHandle positioned writes                      │
-│    └── Store ──► state.json (temp file + rename)                                │
-└──────────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────── webview window (Tauri) or browser ──────────────────────┐
+│  React 19 UI (web/)                                                           │
+│    REST  →  commands                     SSE  →  progress, toasts, removal    │
+└───────────────┬───────────────────────────────────────────────▲───────────────┘
+                │                                               │
+┌───────────────▼──────────────────  engine/ (Rust)  ────────────┴───────────────┐
+│  api.rs      axum router: REST, SSE, embedded static files                     │
+│  manager.rs  Shared state: downloads, settings, queue, scheduler, events        │
+│  job.rs      one download: probe → segments → workers → fsync → rename          │
+│  probe.rs    1-byte Range probe (size, range support, filename)                 │
+│  ratelimit.rs token bucket (global speed limit)                                 │
+│  store.rs    state.json, written atomically                                     │
+│  config.rs   paths, defaults, disk info                                         │
+└────────────────────────────────────────────────────────────────────────────────┘
 ```
-
-There are **no runtime dependencies** in the engine. It only uses `node:http`, `node:https`,
-`node:fs`, `node:crypto`, `node:url`, `node:os` and `node:child_process`. That keeps the desktop
-bundle tiny, avoids native modules (no rebuilds between Electron versions) and makes the engine
-easy to test in isolation.
 
 ## 1. Process model
 
-| Mode | What runs | UI served from |
+| Mode | How it runs | Where state lives |
 |---|---|---|
-| `npm run dev` | `tsx watch` engine on `:5178`, Vite on `:5173` | Vite, proxying `/api` (SSE included) |
-| `npm start` | engine on `:5178`, `web/dist` served by the engine | the engine |
-| `npm run desktop` / installers | Electron main process starts the engine on a **random loopback port**, then loads it in a `BrowserWindow` | the engine inside the app |
+| `cargo run -p getwort-engine` | one process: axum serves the UI, the API and the downloads on `127.0.0.1:5178` | `GETWORT_DATA_DIR`, else the OS config dir |
+| `cargo run --release -p getwort-engine` | same, optimised binary | same |
+| `cargo tauri dev` / `cargo tauri build` | Tauri shell starts the engine in-process on a **free loopback port** and opens a window at `http://127.0.0.1:<port>` | OS config dir (`%APPDATA%\GetWort`, `~/.config/GetWort`) |
+| `npm run dev` (UI only) | Vite on `:5173`, proxying `/api` (and the SSE stream) to `:5178` | engine's |
 
-In the desktop build the engine runs **inside the Electron main process** — no child process, no
-port file, no extra binary to ship. The window is created after `startServer()` resolves, so the
-UI can never race the API.
-
-Data locations:
-
-| Platform | `state.json` |
-|---|---|
-| Windows | `%APPDATA%\GetWort\state.json` |
-| Linux | `~/.config/getwort/state.json` |
-| Desktop (any) | Electron `app.getPath('userData')` |
+The desktop shell embeds the engine as a library — there is no sidecar process
+and no Node runtime. The React build is compiled into the binary with
+`include_dir!`, so the engine is self-contained: one file that serves the UI,
+the API and the downloads.
 
 ## 2. Download lifecycle
 
 ```
-Manager.add(url)
-  └─ record { status: queued, segments: [] } persisted
-       │  (scheduler starts it when a slot is free)
-       ▼
-DownloadJob.start()
-  ├─ prepare()
-  │    ├─ Probe: GET Range: bytes=0-0
-  │    │    206 + Content-Range  → size, resumable=true, ETag/Last-Modified
-  │    │    200                  → size, resumable=false (single stream)
-  │    │    416                  → empty file / total from Content-Range
-  │    ├─ filename from Content-Disposition → URL basename → "download"
-  │    ├─ uniquePath() to avoid overwriting ("file (1).zip")
-  │    └─ planSegments(size, connections, resumable)
-  ├─ openFile()   <name>.getwort.part  (r+ when resuming, w+ otherwise)
-  ├─ Promise.all(segments.map(runSegment))
-  └─ finish()     fsync → optional checksum → atomic rename → status = completed
+queued ─ probe ─ plan segments ─ downloading ─ fsync ─ rename ─ completed
+   ▲                                  │  ▲
+   └────────────── paused ◀───────────┘  └── retry (backoff + jitter)
 ```
+
+`Shared::tick()` runs every 400 ms from a scheduler task. It starts queued
+downloads while fewer than `maxConcurrent` are active, recomputes speed/ETA and
+flushes dirty state. Every mutation also calls `tick()` immediately, so adding a
+download starts it without waiting for the next beat.
 
 ### 2.1 Probing without downloading twice
 
-The probe request asks for a **single byte**. A `206` response proves range support and its
-`Content-Range` header carries the total size:
+`probe()` sends `GET` with `Range: bytes=0-0`:
 
-```
-Content-Range: bytes 0-0/17122494
-```
+- **206** → `Content-Range: bytes 0-0/17122494` gives the real size and proves
+  ranges work → *resumable*.
+- **200** → the server ignored the range; size comes from `Content-Length` and
+  the download uses a single stream.
+- **416** → we asked for bytes that do not exist; the total from `Content-Range`
+  is still trustworthy (usually an empty file).
 
-Servers that answer `200` are treated as non-resumable: the engine downloads them in one stream
-and a network failure means starting over (the UI shows `Resumable: No`). The probe also captures
-`ETag`, `Last-Modified`, `Content-Type` and `Content-Disposition`.
+The filename comes from `Content-Disposition` (`filename*=` RFC 5987 first, then
+`filename=`), falling back to the decoded last path segment, then the hostname.
+Names are sanitised for the **stricter** platform (Windows): `\ / : * ? " < > |`
+and control characters become `_`, trailing dots/spaces are trimmed, reserved
+device names (`CON`, `NUL`, `COM1`…) get a `_` prefix, and the whole thing is
+capped at 180 bytes. Collisions get ` (1)`, ` (2)`… like a browser.
 
 ### 2.2 Segmentation
 
-`planSegments()` balances the file into `connections` ranges, but never creates a range smaller
-than 512 KiB (a 300 KB file gets one connection, however many the user selected). Ranges are
-`{ start, end, pos }` with an exclusive `end`; `pos` is persisted so a resume knows exactly where
-each worker stopped.
+`plan_segments(size, connections, resumable)`:
+
+- unknown size or single-stream → one segment `{start: 0, end: 0}`
+- otherwise `count = min(connections, size / 512 KiB, 32)`, `chunk = size / count`,
+  the last segment absorbs the remainder.
+
+The plan is persisted, so a resume reuses exactly the same ranges; each segment
+tracks `{start, end, pos}` where `pos` is the next byte to write.
 
 ### 2.3 Workers and backpressure
 
-Each range is fetched with its own request on its own socket (`http.Agent` with
-`maxSockets = connections`, keep-alive enabled). Data is consumed with `for await (const chunk of
-res)`, which applies natural backpressure: the socket pauses while the disk write is pending.
-Writes are positioned (`fileHandle.write(buffer, 0, length, position)`), so workers never fight
-over a file offset and no merge step is needed at the end.
+One `tokio` task per segment. Each task loops: build a request for
+`bytes=pos-(end-1)` → stream `resp.bytes_stream()` → for every chunk:
 
-A worker stops at `end`. If a server sends more than requested, the extra bytes are dropped. A
-short read (connection closed early) raises an error that goes through the retry path.
+1. `limiter.consume(len)` (awaits until the token bucket allows it),
+2. positioned write `write_at()` / `seek_write()` at absolute offset `pos`,
+3. `pos += len`, update the shared record.
+
+Writes are positioned (`FileExt::write_at` on Unix, `seek_write` on Windows)
+because `seek` + `write` from several tasks would interleave garbage. The part
+file is pre-allocated with `set_len(size)`, so offsets are always valid.
 
 ### 2.4 Resume correctness
 
-On a resume the request carries `Range: bytes=<pos>-<end-1>` plus `If-Range: <ETag>` when the
-server gave a strong validator. If the file changed on the server, the server answers `200`
-instead of `206`; the engine refuses to mix two versions and fails the download with a clear
-message ("The server did not honour the resume request — restart the download"). A `200` on a
-non-zero offset is always treated that way.
+Resuming re-reads `pos` from state and asks for `bytes=pos-…` again — nothing is
+re-downloaded and nothing is skipped. When the validator is known, the request
+carries `If-Range: <ETag>` (or `Last-Modified`): if the remote file changed, the
+server answers **200** instead of **206** and the worker fails with a clear
+"server ignored the resume request" message instead of writing mismatched bytes.
+
+Pause is a `tokio::sync::watch` channel per job. The streaming loop is a
+`select!` on `stop.changed()` and `stream.next()`, so a pause interrupts a stalled
+connection immediately; already-written bytes stay on disk.
 
 ### 2.5 Retries
 
-Any transient error (reset, timeout, short read, 5xx, 429) is retried with exponential backoff
-`min(0.5s · 2^n, 15s)` plus jitter, resetting the counter whenever bytes arrive. After 8
-consecutive failures **without progress** the download is marked `failed` with a human-readable
-reason (`ENOSPC` → "Not enough disk space", `404` → "File not found (404)", …). Nothing restarts
-from zero: the next attempt reuses the segment state.
+A segment failure is retried while it keeps making progress, with exponential
+backoff (`0.5 s · 2^n`, capped at 15 s, plus jitter) and a hard limit of 8
+consecutive failures without progress. HTTP status errors (404, 403, 5xx) surface
+as friendly messages; transport errors are mapped through `describe_error()`
+(disk full, permission denied, DNS, timeout, connection reset…).
+
+The first worker to fail sets an `abort` flag; the others stop at their next
+chunk, all workers are joined, and only then does the job report `failed`. That
+ordering means no task can still hold the file when the state is written.
 
 ### 2.6 Rate limiting
 
-`RateLimiter` is a token bucket: capacity `max(rate/4, 64 KiB)`, refilled on demand. Every chunk
-waits for its tokens before being written, which slows the socket through the existing
-backpressure instead of buffering. The limit applies globally (`settings.speedLimit`) and can be
-changed live from the Settings dialog.
+`SpeedLimiter` is a token bucket: capacity `max(rate/4, 64 KiB)`, refilled by
+elapsed time, and `consume(bytes)` sleeps the exact deficit when the bucket is
+empty. It is shared by every worker of every download, so the limit is global —
+`0` disables it. Changing the setting resets the bucket.
 
 ### 2.7 Finishing safely
 
-`finish()` verifies that every segment reached its `end`, `fsync`s the part file, optionally
-streams it through `crypto.createHash()` for checksum verification, then **renames** it to the
-final path (handling Windows' refusal to rename onto an existing file). The final filename
-therefore never exists with partial content: a crash leaves a `.getwort.part` behind, which the
-next start resumes.
+When every segment reaches `pos == end`:
+
+1. `file.sync_all()` — data is on disk before the name changes,
+2. the checksum is verified if one was requested (`sha256`, `sha1`, `md5`,
+   streamed in 1 MiB blocks on a blocking thread),
+3. `rename(<name>.getwort.part → <name>)` — atomic on both target filesystems,
+4. status becomes `completed`, and a toast/notification event is emitted.
+
+If the checksum fails the part file is kept (`verified: false`) so the user can
+see what happened and retry; nothing is renamed.
 
 ### 2.8 Crash safety
 
-`state.json` is written atomically (`state.json.tmp` → rename) and throttled to at most once per
-1.5 s, plus forced writes on every status change. On boot, any record that was `downloading` or
-`probing` is downgraded to `queued` (when `autoResume` is on) or `paused`, with speeds reset. If
-the JSON is corrupt it is kept as `state.json.broken-<timestamp>` and the app starts clean.
+- `state.json` is written to `state.json.tmp` and renamed over the real file.
+- A corrupt `state.json` is moved aside as `state.json.broken-<timestamp>`.
+- On start, anything left `probing`/`downloading`/`queued` becomes `queued` when
+  `autoResume` is on, else `paused` — segments and offsets are preserved, so the
+  download continues from the exact byte.
+- Removing a download signals its job, deletes the `.part` file after a short
+  grace period (Windows keeps handles open), and optionally deletes the finished
+  file.
 
 ## 3. API reference
 
-All responses are JSON. Errors are `{ "error": "message" }` with a 4xx/5xx status.
+All responses are JSON; errors are `{"error": "…"}` with a 4xx/5xx status.
+Everything is bound to loopback and unauthenticated by design.
 
-| Method & path | Body / query | Response |
+| Method & path | Body | Result |
 |---|---|---|
-| `GET /api/health` | — | `{ ok, name, version }` |
-| `GET /api/state` | — | `{ downloads, settings, system, stats }` |
-| `GET /api/downloads` | — | `{ downloads, stats }` |
-| `GET /api/downloads/:id` | — | a single download |
-| `POST /api/downloads` | `{ url \| urls[], dir?, fileName?, connections?, checksum?, checksumType?, headers?, start? }` | `{ added, errors }` |
-| `POST /api/downloads/:id/action` | `{ action }` — `pause` `resume` `retry` `start` `cancel` `open` `reveal` | `{ ok, download }` |
-| `DELETE /api/downloads/:id` | `?file=1` deletes the finished file too | `{ ok }` |
-| `POST /api/downloads/actions` | `{ action }` — `pause-all` `resume-all` `clear-completed` | `{ ok }` |
-| `GET /api/settings` | — | settings |
-| `PATCH /api/settings` | any subset of settings | settings |
-| `GET /api/system` | — | platform, memory, disk, paths |
-| `GET /api/browse` | `?path=` (empty = drives on Windows, `/` elsewhere) | `{ path, parent, dirs[] }` |
-| `POST /api/open` | `{ path, reveal? }` | `{ ok }` |
-| `GET /api/events` | — | `text/event-stream` |
+| `GET /api/health` | – | `{ok, name, version, engine}` |
+| `GET /api/state` | – | `{downloads, settings, system, stats}` |
+| `GET /api/downloads` | – | `{downloads, stats}` |
+| `POST /api/downloads` | `{url}` or `{urls: []}`, plus `dir`, `fileName`, `connections`, `checksum`, `checksumType`, `headers`, `start` | `{added, errors, downloads}` |
+| `GET /api/downloads/:id` | – | one download |
+| `DELETE /api/downloads/:id?file=1` | – | `{ok, downloads}` |
+| `POST /api/downloads/:id/action` | `{action}`: `pause` `resume` `retry` `start` `cancel` `open` `reveal` | `{ok, download}` |
+| `POST /api/downloads/actions` | `{action}`: `pause-all` `resume-all` `clear-completed` | `{ok, downloads}` |
+| `GET` / `PATCH /api/settings` | patch of `downloadDir`, `maxConcurrent`, `connections`, `speedLimit`, `autoResume`, `notifyOnComplete`, `theme`, `accent` | `{settings, system}` |
+| `GET /api/system` | – | system info |
+| `GET /api/browse?path=` | – | `{path, parent, dirs[]}` (drives on Windows) |
+| `POST /api/open` | `{target: "downloads" \| "data" \| "folder", path?}` | `{ok}` |
+| `GET /api/events` | – | SSE stream |
+| `GET /*` | – | the embedded React UI |
 
-### 3.1 Event stream
+### 3.1 Download object
+
+```jsonc
+{
+  "id": "…", "url": "…", "finalUrl": "…",
+  "fileName": "report final.pdf", "dir": "/home/me/Downloads/GetWort",
+  "filePath": "…/report final.pdf", "partPath": "…/report final.pdf.getwort.part",
+  "size": 17122494, "downloaded": 8192000,
+  "status": "downloading",            // queued probing downloading paused completed failed canceled
+  "createdAt": 1700000000000, "startedAt": 1700000001000,
+  "speed": 2359296.0, "eta": 3.8,
+  "connections": 8, "activeConnections": 8,
+  "resumable": true, "etag": "\"abc\"", "lastModified": "…", "contentType": "application/pdf",
+  "checksum": null, "checksumType": null, "verified": null, "error": null,
+  "attempts": 1, "headers": null, "manualStart": false, "autoNamed": false,
+  "segments": [{"start": 0, "end": 2140311, "pos": 1024000}]
+}
+```
+
+### 3.2 Event stream
+
+`GET /api/events` is `text/event-stream`. The first message is `hello` with the
+full state; after that, `download` events carry the whole updated download, so
+the UI never needs a follow-up request.
 
 ```
-data: {"type":"hello","downloads":[…],"settings":{…},"system":{…}}
-data: {"type":"download","download":{…},"reason":"progress"}
+data: {"type":"hello","downloads":[…],"settings":{…},"system":{…},"stats":{…}}
+
+data: {"type":"download","download":{…},"reason":"progress"}   # progress | started | paused | status | completed | added
 data: {"type":"removed","id":"…"}
 data: {"type":"settings","settings":{…}}
-data: {"type":"toast","level":"success","message":"ubuntu.iso finished downloading"}
+data: {"type":"toast","level":"success","message":"…"}
+data: {"type":"notify","title":"Download complete","body":"…"}
 ```
 
-The UI opens one `EventSource`, merges `download` events by id, and reconnects on its own
-(`EventSource` retries; the server sends `retry: 2000`). A heartbeat comment every 15 s keeps
-proxies from closing the stream. `GET /api/state` gives the same snapshot for the first paint or
-a cold reconnect.
+## 4. Frontend (`web/`)
 
-## 4. Frontend
+- `store.ts` — a tiny store: `fetch('/api/state')` once, then an `EventSource` on
+  `/api/events` applies events to the state. `EventSource` reconnects on its own;
+  the UI shows "Reconnecting…" when the engine goes away.
+- `App.tsx` — layout, drag & drop, paste, keyboard shortcuts.
+- `components/` — `Sidebar` (filters + totals), `Toolbar` (search, bulk actions),
+  `DownloadList`/`DownloadRow` (progress, speed, actions), `DetailsPanel`
+  (segment map, speed graph, metadata), `AddDownloadModal`, `SettingsModal`,
+  `FolderPicker`, `Toast`.
+- The UI is a static single-page app: no server-side rendering, no globals, and
+  all URLs are relative (`/api/...`) so the same build works in a browser, behind
+  the Tauri window, or behind the dev proxy.
 
-- **State**: a tiny external store (`web/src/store.ts`) with `useSyncExternalStore`. Downloads are
-  keyed by id; the stream patches single records instead of re-sending the list.
-- **Rendering**: the list is a plain mapped list (fine into the thousands), rows animate in with a
-  single keyframe, progress bars use `width` transitions so no layout thrash.
-- **Details panel**: donut progress, per-segment map, and a speed sparkline sampled from the store
-  every 500 ms (70 samples).
-- **Styling**: hand-written CSS with design tokens (colours, radii, shadows), `data-theme` and
-  `data-accent` on `<html>`. The theme follows the OS when set to `system`.
-- **Commands**: every button calls the API and never mutates a download locally — the server is
-  the single source of truth.
+## 5. Desktop shell (`src-tauri/`)
 
-## 5. Desktop shell
+`main.rs` builds a Tokio runtime, starts the engine on port `0` (kernel-assigned),
+and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 
-`desktop/main.mjs`:
+- No IPC surface: the UI uses plain HTTP to the local engine, so there is no
+  command allowlist to widen.
+- The webview is the OS one (WebView2 on Windows, WebKitGTK on Linux) — nothing
+  Chromium-shaped is bundled, which is where the RAM saving comes from.
+- Icons live in `src-tauri/icons/` (generated from `build/icon.png`).
+- `cargo tauri build` produces an AppImage + `.deb` on Linux and an NSIS
+  installer on Windows.
 
-1. takes the single-instance lock (a second launch focuses the existing window),
-2. builds the engine's data path from `app.getPath('userData')`,
-3. imports `server/dist/index.js` and calls `startServer({ port: 0, host: '127.0.0.1', desktop: true })`,
-4. subscribes to manager events for **native notifications** (completion, clipboard adds),
-5. applies `launchAtLogin` (`app.setLoginItemSettings` on Windows, a `.desktop` file on Linux),
-6. starts/stop a **clipboard watcher** when `clipboardWatch` is on,
-7. opens a `BrowserWindow` with `contextIsolation`, `sandbox`, no node integration, and blocks
-   in-app navigation (external links go to the system browser).
+## 6. Tests and CI
 
-Packaging (`scripts/build-desktop.mjs`) stages a minimal app folder:
-
-```
-dist-desktop/app/
-├── main.mjs
-├── package.json        (type: module, main: main.mjs)
-├── build/icon.png
-├── server/dist/        compiled engine
-└── web/dist/           compiled UI
-```
-
-and runs electron-builder with `desktop/electron-builder.yml` (`asar: false` so the ESM engine is
-loaded straight from disk). Targets: `AppImage` + `deb` on Linux, `nsis` + `portable` on Windows.
-
-## 6. Tests
-
-`server/test/engine.test.ts` starts local HTTP servers that behave like real (and badly behaved)
-CDNs:
-
-| Scenario | Assertion |
+| Job | What it does |
 |---|---|
-| 3 MB file, ranges on | 4 segments, correct SHA-256, part file renamed |
-| Server without range support | single stream, `resumable: false`, correct bytes |
-| Throttled server, pause → resume | no byte movement while paused, `Range` resumes mid-file, checksum matches |
-| Connection dropped mid-response | retried and completed, bytes intact |
-| 404 | status `failed`, message contains the code |
-| `maxConcurrent: 1` | second download stays `queued`, starts when the first is paused |
+| `Engine · tests` | `cargo test -p getwort-engine --all-targets` on Ubuntu |
+| `App · compile` | `cargo check -p getwort-app` on Ubuntu **and** Windows (Tauri needs real system webview headers) |
+| `UI · typecheck + build` | `npm ci`, `npm run typecheck`, `npm run build`, then fails if the committed `web/dist` is stale |
+| `Installers` | on `v*` tags: `cargo tauri build` on both OSes, artifacts uploaded |
+
+Unit tests cover filename sanitising, `Content-Range`/`Content-Disposition`
+parsing, percent decoding, byte formatting, segment planning (unknown size,
+balanced splits, 512 KiB minimum, single-stream fallback), state persistence and
+hex encoding.
+
+When a job fails, CI posts the tail of the compiler output as a pull-request
+comment, so the failure is readable from the PR instead of only in the logs.
 
 ## 7. Limits and next steps
 
-- HTTP(S) only — no FTP, HLS/DASH, torrents or `yt-dlp` integration yet.
-- One URL = one file; no site grabber or batch patterns beyond a pasted list.
-- No proxy/authentication UI (the API accepts custom `headers` for the engine, so auth is possible).
-- Resuming is per app instance: two instances pointed at the same data folder would conflict
-  (the desktop app prevents this with a single-instance lock).
-- The event stream is permissive by design because the API is loopback-only; do not expose it.
+- Segmentation is **static**: ranges are decided once per download. Prism's
+  dynamic work-stealing (splitting a slow segment when another finishes) is the
+  next engine improvement.
+- No FTP, no HLS/DASH, no BitTorrent yet.
+- The API has no authentication; it is loopback-only on purpose. A browser
+  extension bridge (like Prism's native messaging host) would need a bearer token.
+- `totalMemory`/`freeMemory` are reported as 0: reading them portably would need
+  another platform-specific dependency, and the UI treats 0 as "unknown".

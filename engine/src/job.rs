@@ -141,7 +141,7 @@ async fn run_inner(
     id: &str,
     stop: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let mut download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
+    let download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
 
     // 1. Probe once: size, range support and the real filename.
     if download.final_url.is_none() {
@@ -173,7 +173,6 @@ async fn run_inner(
                 record.auto_named = Some(false);
             }
         });
-        download = shared.get(id).ok_or_else(|| anyhow!("Download not found"))?;
     }
 
     if *stop.borrow() {
