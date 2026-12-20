@@ -252,7 +252,7 @@ If the icon is not visible on Windows 11, it is in the tray overflow: Windows hi
 
 1. **Chrome / Edge** — `chrome://extensions` → *Developer mode* → *Load unpacked* → pick `extension/`.
 2. **Firefox** — `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `extension/manifest.json`.
-3. **Store packages** — `./extension/build.sh` writes `extension/dist/GetWort-1.3.1-chrome.zip` and `…-firefox.zip` (the Firefox one swaps `background.service_worker` for the event-page `background.scripts`, which is what AMO accepts). The `extension` workflow signs and uploads to addons.mozilla.org with the `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets; see [`extension/README.md`](extension/README.md).
+3. **Store packages** — `./extension/build.sh` writes `extension/dist/GetWort-1.4.0-chrome.zip` and `…-firefox.zip` (the Firefox one swaps `background.service_worker` for the event-page `background.scripts`, which is what AMO accepts). The `extension` workflow signs and uploads to addons.mozilla.org with the `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets; see [`extension/README.md`](extension/README.md).
 3. Open the extension options and set the engine port (default `5178`; the desktop app picks a random port, so run `GETWORT_PORT=5178 cargo run -p getwort-engine` if you want the browser bridge next to the window).
 
 What it does:
@@ -261,6 +261,8 @@ What it does:
 - optionally **take over** the browser's own downloads (cancel + hand the URL to the engine);
 - the popup adds the current tab's URL with a priority, and lists the last five tasks;
 - the engine answers CORS only for `chrome-extension://` / `moz-extension://` origins, so a random web page still cannot drive it.
+
+**How a click becomes a download.** The extension does not rely on one hook: a content script stops clicks on file links *before* the browser starts anything (and replays the click if the engine declines), Chromium's `downloads.onDeterminingFilename` holds a download that slipped past it so the engine can accept or refuse it after the response headers, and Firefox's `downloads.onCreated` cancels the download immediately and hands it back with `downloads.download()` if the engine was not there. Hold `Alt` (or `Ctrl`/`Shift`/`Cmd`) on a link to leave it to the browser.
 
 **The extension finds the engine by itself.** The desktop app listens on `127.0.0.1:5178` and only walks up to 5197 when that port is taken; the extension probes 5178…5197 (plus the port it remembers), caches the answer and rescans when a call fails — so you never have to type a port, even after a restart on a different one. *Options → Find my engine* runs the scan on demand.
 

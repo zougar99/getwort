@@ -3,6 +3,38 @@ const DEFAULT_PORT = 5178;
 const BADGE_COLOR = '#8b5cf6';
 const LINK_LIMIT = 50;
 
+const SETTING_DEFAULTS = {
+  port: DEFAULT_PORT,
+  takeover: false,
+  priority: 1,
+  dir: '',
+  interrupt: true,
+  minSizeMb: 0,
+  extensions: '',
+  notify: true,
+  batchLimit: LINK_LIMIT,
+};
+
+/**
+ * The download hooks have to decide in milliseconds — a Chrome download is held
+ * for as long as `onDeterminingFilename` says so, and a Firefox one is already
+ * being written. So the settings live in memory, refreshed on start and on every
+ * change, and the decision itself never awaits.
+ */
+let cachedSettings = { ...SETTING_DEFAULTS };
+
+async function loadState() {
+  cachedSettings = await chrome.storage.local.get(SETTING_DEFAULTS);
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  for (const [key, change] of Object.entries(changes)) {
+    if (key in SETTING_DEFAULTS) cachedSettings[key] = change.newValue;
+  }
+});
+void loadState().catch(() => {});
+
 async function getSettings() {
   return chrome.storage.local.get({
     port: DEFAULT_PORT,
@@ -276,44 +308,198 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-/** Take-over rules: engine must be up, size big enough, extension allowed. */
-async function shouldTakeOver(item, config) {
+// --------------------------------------------------------------- take-over
+//
+// Two hooks, because the browsers differ (the same split a download manager with
+// a native helper uses):
+//
+// * Chromium: `downloads.onDeterminingFilename` fires after the response headers
+//   and *before* the file is opened. Returning `true` holds the download until we
+//   call `suggest()`, which is the only moment a manager can take a download over
+//   without a race. Accept → cancel + suggest; anything else → suggest and the
+//   browser saves it (fail open).
+// * Firefox has no `onDeterminingFilename`, so a download that exists is already
+//   being written: `downloads.onCreated` is the hook, the decision is made from
+//   the cached settings without awaiting anything, and a download the engine
+//   refuses is handed back to the browser with `downloads.download()`.
+//
+// On top of both, a content script stops the click before the browser even starts
+// a download: that is the fastest path and the one that never loses a byte.
+
+const CAPTURE_TIMEOUT_MS = 1200;
+
+/** Was this download already offered to the engine (both hooks can see it)? */
+const decided = new Map();
+
+function markDecided(id) {
+  decided.set(id, Date.now());
+  for (const [key, at] of decided) if (Date.now() - at > 30_000) decided.delete(key);
+}
+
+function alreadyDecided(id) {
+  return decided.has(id);
+}
+
+/** Rules that do not need the network — everything the cached settings can answer. */
+function captureRules(url, size) {
+  const config = cachedSettings;
   if (!config.takeover) return false;
-  const url = item.finalUrl || item.url;
   if (!/^https?:/i.test(url)) return false;
   const minSize = Number(config.minSizeMb) || 0;
-  if (minSize > 0) {
-    const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
-    if (!size || size < minSize * 1024 * 1024) return false;
-  }
+  if (minSize > 0 && size > 0 && size < minSize * 1024 * 1024) return false;
   if (config.extensions) {
     const [entry] = extensionFilter([{ url }], config.extensions);
     if (!entry) return false;
   }
-  return engineOnline();
+  return true;
 }
 
-chrome.downloads.onCreated.addListener(async (item) => {
-  const config = await getSettings();
-  if (!(await shouldTakeOver(item, config))) return;
-  try {
-    await chrome.downloads.cancel(item.id);
-    if (config.interrupt) {
-      try {
-        await chrome.downloads.erase({ id: item.id });
-      } catch {
-        /* erasing is best effort */
-      }
-    }
-    await addDownloads([item.finalUrl || item.url]);
-  } catch {
-    /* better to leave the browser download alone than lose the file */
+/** Port lookups are cached too: a probe must never sit in the download's way. */
+async function enginePortNow() {
+  if (cachedPort) {
+    if (await probe(cachedPort)) return cachedPort;
+    cachedPort = 0;
   }
+  return discoverPort();
+}
+
+/** Ask the engine to take the URL. Resolves `true` only when it accepted. */
+async function offerToEngine({ url, filename, referrer }) {
+  const port = await enginePortNow();
+  if (!port) return false;
+  const payload = { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
+  if (cachedSettings.dir) payload.dir = cachedSettings.dir;
+  if (filename) payload.fileName = filename;
+  try {
+    const response = await fetch(`${apiBase(port)}/api/downloads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function dropBrowserCopy(id) {
+  try {
+    await chrome.downloads.cancel(id);
+  } catch {
+    try {
+      const [item] = await chrome.downloads.search({ id });
+      if (item && item.state === 'complete') await chrome.downloads.removeFile(id);
+    } catch {
+      /* already gone */
+    }
+  }
+  if (cachedSettings.interrupt) {
+    try {
+      await chrome.downloads.erase({ id });
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/** Chromium: hold the download, ask, then either cancel it or let it through. */
+async function onDetermining(item, suggest) {
+  let settled = false;
+  const release = () => {
+    if (settled) return;
+    settled = true;
+    try {
+      suggest();
+    } catch {
+      /* the download was already handled */
+    }
+  };
+
+  const url = item.finalUrl || item.url;
+  const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
+  if (!captureRules(url, size)) {
+    release();
+    return;
+  }
+
+  markDecided(item.id);
+  // Never hold the browser hostage: if the engine is slow, the browser saves it.
+  const guard = setTimeout(release, CAPTURE_TIMEOUT_MS);
+
+  const accepted = await offerToEngine({
+    url,
+    filename: item.filename ? item.filename.split(/[\\/]/).pop() : undefined,
+    referrer: item.referrer,
+  });
+  clearTimeout(guard);
+
+  if (!accepted) {
+    release();
+    return;
+  }
+  release();
+  await dropBrowserCopy(item.id);
+  if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
+}
+
+/** Firefox: the download already started, so cancel it right away. */
+chrome.downloads.onCreated.addListener((item) => {
+  const url = item.finalUrl || item.url;
+  const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
+  if (alreadyDecided(item.id) || !captureRules(url, size)) return;
+
+  // Cancel first, decide after: every awaited millisecond is a byte on disk.
+  const cancelled = chrome.downloads.cancel(item.id).catch(() => {});
+  markDecided(item.id);
+
+  void cancelled
+    .then(() => offerToEngine({ url, referrer: item.referrer }))
+    .then(async (accepted) => {
+      if (accepted) {
+        if (cachedSettings.interrupt) {
+          try {
+            await chrome.downloads.erase({ id: item.id });
+          } catch {
+            /* ignore */
+          }
+        }
+        if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
+        return;
+      }
+      // Fail open: the engine said no, so give the download back to the browser.
+      try {
+        await chrome.downloads.download({ url, conflictAction: 'uniquify' });
+      } catch {
+        /* the browser may refuse; the user can click again */
+      }
+    });
 });
+
+// Chromium-only API (Firefox has no equivalent, hence the property lookup rather
+// than a static member access — the AMO linter flags the latter as unsupported).
+const filenameHook = chrome.downloads['onDeterminingFilename'];
+if (filenameHook) {
+  filenameHook.addListener((item, suggest) => {
+    void onDetermining(item, suggest);
+    return true; // suggest() is called later
+  });
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
+      if (message.type === 'takeover-click') {
+        const url = String(message.url || '');
+        const filename = message.filename ? String(message.filename) : undefined;
+        if (!captureRules(url, 0)) {
+          sendResponse({ accepted: false, reason: 'rules' });
+          return;
+        }
+        const accepted = await offerToEngine({ url, filename });
+        sendResponse({ accepted });
+        return;
+      }
       if (message.type === 'add') {
         const added = await addDownloads([message.url], message.overrides || {});
         sendResponse({ ok: true, added });

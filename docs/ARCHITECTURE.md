@@ -327,6 +327,34 @@ Because a normal web page must not be able to drive the engine, the API only
 adds CORS headers for `chrome-extension://`, `moz-extension://` and
 `safari-web-extension://` origins (plus a `OPTIONS` preflight short-circuit).
 
+### 3.4 Capturing a download (extension)
+
+`browser.downloads.onCreated` alone is not enough: in Chromium it fires while the
+file is already being written and in Firefox there is no way to hold anything, so
+a manager that only listens there loses races on small files. GetWort uses the
+same three-stage split a native-messaging bridge does:
+
+1. **`clickguard.js`** (content script, `document_start`, every page) intercepts a
+   click whose anchor has `download` or whose URL ends in a known file extension,
+   `preventDefault()`s it and asks the background worker. If the answer is
+   `accepted` the engine has the download and nothing was written; otherwise the
+   script replays the click, so the browser's own behaviour is preserved. A held
+   modifier (`Alt`/`Ctrl`/`Shift`/`Cmd`) skips the guard.
+2. **`downloads.onDeterminingFilename`** (Chromium only) fires between the
+   response headers and the file being opened. Returning `true` holds the download
+   until `suggest()` is called, which is the only race-free moment: the worker asks
+   the engine with a 1.2 s watchdog, cancels the download when the engine accepts
+   it, and always releases the hold so a slow or dead engine can never freeze the
+   browser.
+3. **`downloads.onCreated`** (Firefox; Chromium backstop) cancels first and decides
+   second — the settings live in a memory snapshot refreshed through
+   `storage.onChanged`, so the decision costs no `await`. If the engine refuses, the
+   download is restored with `downloads.download()`. A shared `decided` map keeps
+   the hooks from offering the same download twice.
+
+Every path fails open: no engine, no engine answer, or a rule that says no, and the
+browser keeps the file.
+
 ## 4. Frontend (`web/`)
 
 - `store.ts` — a tiny store: `fetch('/api/state')` once, then an `EventSource` on

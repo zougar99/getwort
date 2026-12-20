@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GetWort Download Manager",
-  "version": "1.3.1",
-  "description": "Send downloads to the local GetWort engine: context menu, grab every link on a page, optional take-over of the browser downloader, a live badge and a floating video button.",
+  "version": "1.4.0",
+  "description": "Hand every download to the local GetWort engine: click capture, take-over of the browser downloader, link grabber, live badge and a floating video button.",
   "permissions": [
     "contextMenus",
     "storage",
@@ -58,6 +58,15 @@
     }
   },
   "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "clickguard.js"
+      ],
+      "run_at": "document_start"
+    },
     {
       "matches": [
         "<all_urls>"

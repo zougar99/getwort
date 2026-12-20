@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.3.1**.
+Current version: **1.4.0**.
 
 ## Build the store packages
 
@@ -14,8 +14,8 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.3.1-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.3.1-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.4.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.4.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
 
@@ -39,7 +39,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.3.1-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.4.0-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.
@@ -73,6 +73,20 @@ closed window is not a closed app) or another program is on 5178…5197.
 
 Running the engine from a terminal instead: `GETWORT_PORT=5178 cargo run -p getwort-engine`.
 
+## How a download is captured
+
+Three paths, because the browsers differ — the same split a download manager with
+a native helper uses:
+
+| Path | When | What happens |
+|---|---|---|
+| **Click capture** (`clickguard.js`, all pages) | You click a link that looks like a file (or carries `download`) | The click is stopped **before** the browser starts anything, the URL goes to the engine; if the engine declines or is closed, the click is replayed as a normal navigation, so the browser saves it. Hold **Alt/Ctrl/Shift/Cmd** to skip the guard entirely. |
+| **`downloads.onDeterminingFilename`** (Chromium) | The download bypassed the click guard (redirect, `Content-Disposition`, JS-initiated) | Its document is held after the response headers: the engine is asked, and an accepted download is cancelled; a refused one is released with `suggest()` and the browser keeps it. A 1.2 s watchdog releases everything if the engine stalls. |
+| **`downloads.onCreated`** (Firefox, and Chromium as a backstop) | The download already exists | Cancelled immediately — the decision is made from an in-memory copy of the settings, so nothing is awaited first — then offered to the engine; if the engine says no, the download is handed back with `downloads.download()`. |
+
+Both download hooks share one `decided` map, so a download that the filename hook
+already handled is never offered twice.
+
 ## What it does
 
 | | |
@@ -82,7 +96,7 @@ Running the engine from a terminal instead: `GETWORT_PORT=5178 cargo run -p getw
 | Link grabber | Collects every `http(s)` anchor plus `video` / `audio` / `source` / `img` sources, de-duplicates them, filters by extension (see Options) and sends up to *links-per-grab* in one batched `POST /api/downloads`. |
 | Badge | The toolbar icon shows how many downloads are running, refreshed every minute and after every action. |
 | Keyboard | `Alt+Shift+D` sends the current page, `Alt+Shift+L` grabs every link on it. Rebind under `chrome://extensions/shortcuts`. |
-| Take-over | Optional: cancels a download the browser just started and sends the same URL to GetWort — only while the engine answers, only above a size floor, and only for the extensions you list. |
+| Take-over | Optional: GetWort takes the download instead of the browser — see *How a download is captured* below. Per-download rules: only while the engine answers, only above a size floor, only for the extensions you list. |
 | Options | Engine port, default folder, priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension allow-list. |
 
 The extension calls the same REST API the app uses (`POST /api/downloads`,
