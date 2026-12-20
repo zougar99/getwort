@@ -15,6 +15,7 @@ pub mod history;
 pub mod hosts;
 pub mod job;
 pub mod manager;
+pub mod native;
 pub mod net;
 pub mod probe;
 pub mod ratelimit;

@@ -27,6 +27,12 @@ pub const LEARNED_TTL: Duration = Duration::from_secs(30 * 60);
 /// A `Retry-After` longer than this is clamped: five minutes is already a lot.
 pub const MAX_PARK: Duration = Duration::from_secs(300);
 
+/// Clean requests a host must answer before we probe upward by one socket.
+pub const PROBE_AFTER: u32 = 12;
+
+/// ...and how long to wait between two upward probes.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// `usize::MAX` means "no cap".
 const UNLIMITED: usize = usize::MAX;
 
@@ -38,6 +44,11 @@ struct Entry {
     active: usize,
     /// The host asked us to come back later (`Retry-After`).
     parked_until: Option<Instant>,
+    /// Requests answered without a refusal since the limit last moved — the
+    /// "additive increase" half of the loop.
+    clean: u32,
+    /// When the learned limit was last raised (None = never since learning).
+    raised_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -65,6 +76,12 @@ pub struct HostBudget {
     pub learned_seconds: Option<u64>,
     /// Seconds left before the host accepts connections again (`Retry-After`).
     pub parked_seconds: Option<u64>,
+    /// Clean requests towards the next upward probe.
+    pub clean: u32,
+    /// Seconds since the learned limit was last raised.
+    pub raised_seconds: Option<u64>,
+    /// Clean requests needed for the next probe (`PROBE_AFTER`).
+    pub probe_after: u32,
 }
 
 /// One connection slot for a host; released on drop.
@@ -192,7 +209,47 @@ impl HostLimits {
             // One connection refused means the host is down, not crowded.
             return;
         }
+        {
+            // The next upward probe has to earn its way back from zero.
+            let mut table = self.inner.lock().expect("host limit lock");
+            if let Some(entry) = table.get_mut(host) {
+                entry.clean = 0;
+            }
+        }
         self.learn(host, active - 1);
+    }
+
+    /// A request to `host` finished cleanly. Enough of them in a row, spaced
+    /// out, raise a learned limit by one connection (AIMD: the decrease is
+    /// `record_refusal`, the increase is this). The configured cap is never
+    /// exceeded, and a fresh refusal resets the count.
+    pub fn record_success(&self, host: &str) -> Option<usize> {
+        let raised = {
+            let mut table = self.inner.lock().expect("host limit lock");
+            let entry = table.entry(host.to_string()).or_default();
+            let Some((learned, learned_at)) = entry.learned else {
+                return None;
+            };
+            if learned_at.elapsed() >= LEARNED_TTL || learned >= self.configured_cap() {
+                entry.clean = 0;
+                return None;
+            }
+            entry.clean = entry.clean.saturating_add(1);
+            let spaced_out = entry
+                .raised_at
+                .map(|at| at.elapsed() >= PROBE_INTERVAL)
+                .unwrap_or(true);
+            if entry.clean < PROBE_AFTER || !spaced_out {
+                return None;
+            }
+            let next = (learned + 1).min(self.configured_cap());
+            entry.learned = Some((next, learned_at));
+            entry.clean = 0;
+            entry.raised_at = Some(Instant::now());
+            next
+        };
+        self.changed.notify_waiters();
+        Some(raised)
     }
 
     /// The host answered `429`/`503` with a `Retry-After`: nobody talks to it
@@ -233,6 +290,9 @@ impl HostLimits {
                 .map(|(connections, _)| connections)
                 .unwrap_or(UNLIMITED);
             entry.learned = Some((connections.max(1).min(current), Instant::now()));
+            // A fresh limit starts a fresh count: the requests that pushed the
+            // host over the edge are not evidence that it recovered.
+            entry.clean = 0;
         }
         self.changed.notify_waiters();
     }
@@ -279,6 +339,9 @@ impl HostLimits {
                     learned: learned.map(|(connections, _)| connections),
                     learned_seconds: learned.map(|(_, seconds)| seconds),
                     parked_seconds: parked,
+                    clean: entry.clean,
+                    raised_seconds: entry.raised_at.map(|at| at.elapsed().as_secs()),
+                    probe_after: PROBE_AFTER,
                 }
             })
             .collect();
@@ -294,6 +357,8 @@ impl HostLimits {
             match table.get_mut(host) {
                 Some(entry) if entry.learned.is_some() => {
                     entry.learned = None;
+                    entry.clean = 0;
+                    entry.raised_at = None;
                     true
                 }
                 _ => false,
@@ -312,6 +377,8 @@ impl HostLimits {
             let mut count = 0;
             for entry in table.values_mut() {
                 if entry.learned.take().is_some() {
+                    entry.clean = 0;
+                    entry.raised_at = None;
                     count += 1;
                 }
             }
@@ -467,6 +534,73 @@ mod tests {
         assert_eq!(limits.park("x.example", Duration::from_secs(9_000)), MAX_PARK);
         limits.park("x.example", Duration::from_secs(1));
         assert!(limits.parked_for("x.example").unwrap_or(0) >= 299);
+    }
+
+    #[tokio::test]
+    async fn success_raises_a_learned_limit_one_socket_at_a_time() {
+        let limits = HostLimits::new(8);
+        let held: Vec<HostPermit> = {
+            let mut permits = Vec::new();
+            for _ in 0..4 {
+                permits.push(limits.acquire("slow.example").await);
+            }
+            permits
+        };
+        limits.record_refusal("slow.example");
+        assert_eq!(limits.limit_for("slow.example"), Some(3));
+
+        // The decrease happened; now the increase has to be earned.
+        for _ in 0..PROBE_AFTER - 1 {
+            assert_eq!(limits.record_success("slow.example"), None);
+        }
+        assert_eq!(limits.limit_for("slow.example"), Some(3));
+        assert_eq!(limits.record_success("slow.example"), Some(4), "twelve clean requests");
+        assert_eq!(limits.limit_for("slow.example"), Some(4));
+
+        // The next raise needs time as well as requests.
+        for _ in 0..PROBE_AFTER * 2 {
+            assert_eq!(limits.record_success("slow.example"), None);
+        }
+        assert_eq!(limits.limit_for("slow.example"), Some(4), "one probe per minute");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_restarts_the_clean_count() {
+        let limits = HostLimits::new(8);
+        let held: Vec<HostPermit> = {
+            let mut permits = Vec::new();
+            for _ in 0..3 {
+                permits.push(limits.acquire("mixed.example").await);
+            }
+            permits
+        };
+        limits.record_refusal("mixed.example");
+        assert_eq!(limits.limit_for("mixed.example"), Some(2));
+
+        for _ in 0..PROBE_AFTER - 1 {
+            limits.record_success("mixed.example");
+        }
+        // A new refusal wipes the progress instead of resuming it.
+        limits.record_refusal("mixed.example");
+        assert_eq!(limits.record_success("mixed.example"), None);
+        assert_eq!(limits.list()[0].clean, 1);
+        drop(held);
+    }
+
+    #[test]
+    fn the_probe_never_passes_the_configured_cap() {
+        let limits = HostLimits::new(4);
+        limits.learn("fast.example", 4);
+        for _ in 0..PROBE_AFTER * 3 {
+            assert_eq!(limits.record_success("fast.example"), None);
+        }
+        assert_eq!(limits.limit_for("fast.example"), Some(4));
+        assert_eq!(limits.list()[0].probe_after, PROBE_AFTER);
+
+        // No learned limit at all: a clean request has nothing to raise.
+        limits.forget("fast.example");
+        assert_eq!(limits.record_success("fast.example"), None);
     }
 
     #[test]

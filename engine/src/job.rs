@@ -496,6 +496,9 @@ async fn fetch_segment(
         anyhow::bail!("{}", http_status_message(status.as_u16()));
     }
 
+    // The host served us: that is the signal the AIMD loop climbs on.
+    shared.hosts.record_success(&host);
+
     let mut stream = response.bytes_stream();
     let mut position = segment.pos;
     let mut end = segment.end;
@@ -1214,6 +1217,7 @@ async fn run_plan(
                 // One slot per host, exactly like a chunked download.
                 let _permit = shared.hosts.acquire(&host).await;
                 let response = client.get(segment.uri).send().await?.error_for_status()?;
+                shared.hosts.record_success(&host);
                 let mut bytes = response.bytes().await?.to_vec();
                 if let Some(key) = key {
                     let iv = segment
@@ -1577,6 +1581,140 @@ mod tests {
         let text = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\"\n#EXTINF:4,\nseg1.ts\n";
         let error = parse_media_playlist(text, &playlist).unwrap_err().to_string();
         assert!(error.contains("SAMPLE-AES"), "got: {error}");
+    }
+
+    /// A tiny deterministic PRNG: property tests here need a spread of sizes and
+    /// connection counts, not cryptographic randomness (and no new dependency).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            let mut state = self.0;
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            self.0 = state;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    #[test]
+    fn every_plan_covers_the_file_exactly_once() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..2_000u64 {
+            let size = rng.next() % (512 * 1024 * 1024);
+            let connections = (rng.next() % 40) as u32;
+            let resumable = round % 7 != 0;
+            let plan = plan_segments(size, connections, resumable);
+
+            assert!(!plan.is_empty(), "a plan always has work in it");
+            let mut cursor = 0u64;
+            for segment in &plan {
+                assert_eq!(segment.start, cursor, "no gap and no overlap");
+                assert_eq!(segment.pos, segment.start, "a fresh plan starts where it begins");
+                assert!(segment.end >= segment.start, "no backwards range");
+                cursor = segment.end;
+            }
+            assert_eq!(cursor, size, "the plan reaches the last byte");
+        }
+    }
+
+    #[test]
+    fn a_plan_never_fragments_a_small_file() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        for _ in 0..1_000 {
+            let size = rng.next() % (64 * 1024 * 1024);
+            let connections = (rng.next() % 64) as u32;
+            let plan = plan_segments(size, connections, true);
+            assert!(
+                plan.len() as u64 <= connections.max(1) as u64,
+                "never more ranges than connections"
+            );
+            assert!(plan.len() as u64 <= MAX_CONNECTIONS as u64);
+            if size >= MIN_SEGMENT {
+                let useful = (size / MIN_SEGMENT).max(1);
+                assert!(plan.len() as u64 <= useful, "each range is at least MIN_SEGMENT");
+                for segment in &plan {
+                    assert!(
+                        segment.end - segment.start >= MIN_SEGMENT,
+                        "size {size} with {connections} connections made a {}-byte range",
+                        segment.end - segment.start
+                    );
+                }
+            } else {
+                assert_eq!(plan.len(), 1, "a file under MIN_SEGMENT is one range");
+            }
+        }
+    }
+
+    #[test]
+    fn claiming_never_hands_out_bytes_twice() {
+        let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+        for _ in 0..300 {
+            let size = rng.next() % (256 * 1024 * 1024);
+            if size < MIN_SEGMENT {
+                // A file with no room to split is covered by the planner test.
+                continue;
+            }
+            let connections = (rng.next() % 32) as u32;
+            let window = connections.clamp(1, 8) as usize;
+            let plan = plan_segments(size, connections, true);
+            let mut record = sample(plan);
+            let mut taken = HashSet::new();
+            let mut in_flight: Vec<usize> = Vec::new();
+            let mut claims = 0usize;
+
+            loop {
+                // Fill the worker pool.
+                while in_flight.len() < window {
+                    match claim_from(&mut record, &mut taken) {
+                        Some(index) => {
+                            assert!(index < record.segments.len(), "a claim is a real range");
+                            let segment = &record.segments[index];
+                            assert!(
+                                segment.end > segment.start,
+                                "a claim always has bytes in it"
+                            );
+                            in_flight.push(index);
+                            claims += 1;
+                            assert!(claims < 100_000, "claiming has to terminate");
+                        }
+                        None => break,
+                    }
+                }
+                if in_flight.is_empty() {
+                    break;
+                }
+                // One worker finishes its slot; the range is done.
+                let index = in_flight.remove(0);
+                record.segments[index].pos = record.segments[index].end;
+                taken.remove(&index);
+
+                let covered: u64 = record
+                    .segments
+                    .iter()
+                    .map(|segment| segment.end - segment.start)
+                    .sum();
+                assert_eq!(covered, size, "stealing redistributes bytes, never invents them");
+            }
+
+            let mut bounds: Vec<(u64, u64)> = record
+                .segments
+                .iter()
+                .map(|segment| (segment.start, segment.end))
+                .collect();
+            bounds.sort();
+            for pair in bounds.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "stolen tails never overlap");
+            }
+            assert_eq!(bounds.first().unwrap().0, 0);
+            assert_eq!(bounds.last().unwrap().1, size);
+            assert!(
+                record.segments.iter().all(|segment| segment.pos >= segment.end),
+                "every range ends up downloaded"
+            );
+        }
     }
 
     #[test]

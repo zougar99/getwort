@@ -37,6 +37,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/webhook/test", post(test_webhook))
         .route("/api/hosts", get(list_hosts))
         .route("/api/hosts/forget", post(forget_host))
+        .route("/api/native", get(native_status))
+        .route("/api/native/install", post(native_install))
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
         .route("/api/tools/check", post(tool_check))
@@ -307,6 +309,41 @@ async fn test_webhook(State(shared): State<Arc<Shared>>) -> Result<Json<Value>, 
 
 /// Sockets held per host right now and the limit in force (`hosts.rs`), so the
 /// UI can show what a server actually allows instead of guessing.
+/// Where the browser-side native messaging manifests live, and whether they are
+/// there right now. The extension does not need this to work — it is how the
+/// *Browser integration* panel can say "installed" instead of guessing.
+async fn native_status() -> Json<Value> {
+    Json(json!(crate::native::status()))
+}
+
+/// Write the manifests for one extension id. Chrome derives the origin from the
+/// id, so the user has to paste it; Firefox matches the gecko id and is always
+/// included.
+async fn native_install(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let extension_id = body
+        .get("extensionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    match crate::native::install(&extension_id) {
+        Ok(report) => {
+            shared.log(
+                "info",
+                format!(
+                    "native messaging host installed for {} ({})",
+                    report.extension_id,
+                    report.written.len()
+                ),
+            );
+            Ok(Json(json!(report)))
+        }
+        Err(error) => Err(ApiError::bad_request(error.to_string())),
+    }
+}
+
 async fn list_hosts(State(shared): State<Arc<Shared>>) -> Json<Value> {
     let (sockets, granted, waits) = shared.hosts.snapshot();
     Json(json!({
