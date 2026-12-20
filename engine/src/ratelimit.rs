@@ -33,6 +33,10 @@ impl SpeedLimiter {
         }
     }
 
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
     pub fn set_rate(&self, rate: u64) {
         self.rate.store(rate, Ordering::Relaxed);
         let mut bucket = self.bucket.lock().unwrap();

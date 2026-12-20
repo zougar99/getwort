@@ -23,8 +23,8 @@ use crate::types::{Settings, Status};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -55,7 +55,10 @@ pub struct RunningServer {
 
 pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
     let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
-    let (settings, mut downloads) = store::load(&data_dir);
+    let snapshot = store::load(&data_dir);
+    let settings = snapshot.settings;
+    let mut downloads = snapshot.downloads;
+    let all_time = snapshot.all_time_downloaded;
 
     // Anything that was still running when we quit is resumed (or paused).
     for record in downloads.iter_mut() {
@@ -73,13 +76,17 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
 
     let (events, _) = broadcast::channel::<String>(512);
     let limiter = Arc::new(ratelimit::SpeedLimiter::new(settings.speed_limit));
+    let client = net::build_client(&settings.user_agent, &settings.proxy);
 
     let shared = Arc::new(Shared {
         downloads: Mutex::new(downloads),
         settings: Mutex::new(settings.clone()),
         events,
         limiter,
-        client: net::build_client(),
+        client: RwLock::new(client),
+        all_time: AtomicU64::new(all_time),
+        session: AtomicU64::new(0),
+        history: Mutex::new(Vec::new()),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
         dirty: AtomicBool::new(false),

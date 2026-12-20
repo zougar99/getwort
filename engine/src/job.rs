@@ -199,7 +199,8 @@ async fn run_inner(
         let mut info = None;
         let mut last_error = None;
         for source in &sources {
-            match probe(&shared.client, source, download.headers.as_ref()).await {
+            let client = shared.client();
+            match probe(&client, source, download.headers.as_ref()).await {
                 Ok(found) => {
                     info = Some(found);
                     break;
@@ -428,7 +429,7 @@ async fn fetch_segment(
     let url = mirror_url(&record, mirror);
 
     let limiter = shared.limiter_for(id, record.limit);
-    let request = build_request(&shared.client, &url, &record, &segment);
+    let request = build_request(&shared.client(), &url, &record, &segment);
     let response = request.send().await?;
     let status = response.status();
 
@@ -601,6 +602,14 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
     });
     shared.emit_download(id, "completed");
 
+    shared.add_finished_bytes(record.size);
+
+    let settings = shared.settings();
+    if !settings.on_complete_command.trim().is_empty() {
+        let finished = shared.get(id).unwrap_or(record.clone());
+        crate::manager::run_completion_command(&settings.on_complete_command, &finished);
+    }
+
     if shared.settings().notify_on_complete {
         shared.toast(&format!("{} finished downloading", record.file_name), "success");
         shared.emit(json!({
@@ -608,6 +617,23 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
             "title": "Download complete",
             "body": record.file_name,
         }));
+    }
+
+    // Power off only when this was the last thing in the queue, and never in
+    // tests/headless runs by accident: it needs the explicit setting.
+    if settings.shutdown_when_done {
+        let pending = {
+            let items = shared.downloads.lock().unwrap();
+            items
+                .iter()
+                .any(|item| item.status.is_active() || item.status == Status::Queued)
+        };
+        if !pending {
+            shared.toast("Queue finished — shutting down in a minute", "info");
+            crate::manager::shutdown_machine();
+            // One shot: never surprise the user on the next run.
+            shared.update_settings(&json!({ "shutdownWhenDone": false }));
+        }
     }
 
     Ok(())

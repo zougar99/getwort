@@ -320,3 +320,49 @@ mod tests {
         assert_eq!(format_bytes(17_122_494), "16.3 MB");
     }
 }
+
+/// `"HH:MM"` → minutes since midnight. Returns `None` for anything else.
+pub fn minutes_of_day(text: &str) -> Option<i64> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    let hours: i64 = hours.trim().parse().ok()?;
+    let minutes: i64 = minutes.trim().parse().ok()?;
+    if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+        return None;
+    }
+    Some(hours * 60 + minutes)
+}
+
+/// Folder name used by the auto-sort feature.
+pub fn category_folder(category: &str) -> &'static str {
+    match category {
+        "video" => "Video",
+        "audio" => "Audio",
+        "image" => "Images",
+        "archive" => "Archives",
+        "document" => "Documents",
+        "program" => "Programs",
+        _ => "Other",
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn parses_hh_mm() {
+        assert_eq!(minutes_of_day("00:00"), Some(0));
+        assert_eq!(minutes_of_day("7:5"), Some(425));
+        assert_eq!(minutes_of_day("23:59"), Some(1439));
+        assert_eq!(minutes_of_day("24:00"), None);
+        assert_eq!(minutes_of_day("12"), None);
+        assert_eq!(minutes_of_day("noon"), None);
+    }
+
+    #[test]
+    fn maps_categories_to_folders() {
+        assert_eq!(category_folder("video"), "Video");
+        assert_eq!(category_folder("archive"), "Archives");
+        assert_eq!(category_folder("nope"), "Other");
+    }
+}

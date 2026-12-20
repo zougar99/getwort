@@ -8,15 +8,16 @@ use crate::types::{
     default_retries, Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
 };
 use crate::util::{
-    category_of, file_name_from_url, now_ms, sanitize_file_name, unique_path_avoiding,
+    category_folder, category_of, file_name_from_url, now_ms, sanitize_file_name,
+    unique_path_avoiding,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
@@ -41,7 +42,14 @@ pub struct Shared {
     pub settings: Mutex<Settings>,
     pub events: broadcast::Sender<String>,
     pub limiter: Arc<SpeedLimiter>,
-    pub client: Client,
+    /// Rebuilt when the proxy or user agent changes.
+    pub client: RwLock<Client>,
+    /// Lifetime bytes, mirrored into state.json.
+    pub all_time: AtomicU64,
+    /// Bytes finished since this process started.
+    pub session: AtomicU64,
+    /// (timestamp ms, total speed B/s) samples for the statistics chart.
+    pub history: Mutex<Vec<(u64, f64)>>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -61,6 +69,43 @@ impl Shared {
 
     pub fn settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Cheap clone of the HTTP client (reqwest clients are `Arc` inside).
+    pub fn client(&self) -> Client {
+        self.client.read().unwrap().clone()
+    }
+
+    pub fn rebuild_client(&self) {
+        let settings = self.settings();
+        let client = crate::net::build_client(&settings.user_agent, &settings.proxy);
+        *self.client.write().unwrap() = client;
+    }
+
+    /// Byte total that survives restarts.
+    pub fn all_time(&self) -> u64 {
+        self.all_time.load(Ordering::Relaxed)
+    }
+
+    pub fn session_total(&self) -> u64 {
+        self.session.load(Ordering::Relaxed)
+    }
+
+    /// Record finished bytes: bumps both counters and persists lazily.
+    pub fn add_finished_bytes(&self, bytes: u64) {
+        self.all_time.fetch_add(bytes, Ordering::Relaxed);
+        self.session.fetch_add(bytes, Ordering::Relaxed);
+        self.mark_dirty();
+    }
+
+    /// Speed history, newest last.
+    pub fn history(&self) -> Vec<Value> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, speed)| json!({ "t": at, "speed": speed }))
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Download> {
@@ -104,6 +149,8 @@ impl Shared {
         let items = self.downloads.lock().unwrap();
         let mut stats = Stats {
             total: items.len() as u64,
+            session_downloaded: self.session_total(),
+            all_time_downloaded: self.all_time(),
             ..Stats::default()
         };
         for download in items.iter() {
@@ -156,7 +203,8 @@ impl Shared {
     pub fn save(&self) {
         let settings = self.settings();
         let downloads = self.downloads.lock().unwrap().clone();
-        store::save(&self.data_dir, &settings, &downloads);
+        let all_time = self.all_time();
+        store::save(&self.data_dir, &settings, &downloads, all_time);
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();
     }
@@ -181,10 +229,26 @@ impl Shared {
         }
         let url = parsed.to_string();
         let settings = self.settings();
-        let dir = input
+
+        if settings.duplicate_check {
+            let existing = self.downloads.lock().unwrap().iter().any(|download| {
+                download.url == url
+                    && !matches!(
+                        download.status,
+                        Status::Completed | Status::Failed | Status::Canceled
+                    )
+            });
+            if existing {
+                return Err("Already in the list".to_string());
+            }
+        }
+
+        let explicit_dir = input
             .dir
             .clone()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| !value.trim().is_empty());
+        let dir = explicit_dir
+            .clone()
             .unwrap_or_else(|| settings.download_dir.clone());
 
         let requested = match input.file_name.as_deref() {
@@ -196,6 +260,18 @@ impl Shared {
             .as_deref()
             .map(|name| name.trim().is_empty())
             .unwrap_or(true);
+        // Auto-sort puts each file in a per-category folder (JDownloader/FDM
+        // style). Only when the user did not pick a folder themselves.
+        let dir = match (settings.auto_sort, explicit_dir.is_some()) {
+            (true, false) => {
+                let folder = category_folder(category_of(&requested, None));
+                let target = std::path::Path::new(&dir).join(folder);
+                let _ = std::fs::create_dir_all(&target);
+                target.to_string_lossy().to_string()
+            }
+            _ => dir,
+        };
+
         let reserved = self.reserved_paths(None);
         let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
         let connections = input
@@ -230,7 +306,10 @@ impl Shared {
             category: category_of(&file_name, None).to_string(),
             priority: input.priority.unwrap_or(PRIORITY_NORMAL).min(PRIORITY_LOW),
             limit: input.limit.unwrap_or(0),
-            max_retries: input.max_retries.unwrap_or_else(default_retries).max(1),
+            max_retries: input
+                .max_retries
+                .unwrap_or(settings.max_retries)
+                .max(1),
             final_url: None,
             file_name,
             dir,
@@ -511,6 +590,8 @@ impl Shared {
 
     pub fn update_settings(&self, patch: &Value) -> Settings {
         let mut settings = self.settings();
+        let previous_agent = settings.user_agent.clone();
+        let previous_proxy = settings.proxy.clone();
         if let Some(dir) = patch.get("downloadDir").and_then(|value| value.as_str()) {
             if !dir.trim().is_empty() {
                 settings.download_dir = dir.trim().to_string();
@@ -545,12 +626,89 @@ impl Shared {
                 settings.accent = value.to_string();
             }
         }
+        if let Some(value) = patch.get("clipboardWatch").and_then(|value| value.as_bool()) {
+            settings.clipboard_watch = value;
+        }
+        if let Some(value) = patch.get("launchAtLogin").and_then(|value| value.as_bool()) {
+            settings.launch_at_login = value;
+        }
+        if let Some(value) = patch.get("userAgent").and_then(|value| value.as_str()) {
+            settings.user_agent = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("proxy").and_then(|value| value.as_str()) {
+            settings.proxy = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("maxRetries").and_then(|value| value.as_u64()) {
+            settings.max_retries = (value as u32).clamp(1, 50);
+        }
+        if let Some(value) = patch.get("autoSort").and_then(|value| value.as_bool()) {
+            settings.auto_sort = value;
+        }
+        if let Some(value) = patch.get("duplicateCheck").and_then(|value| value.as_bool()) {
+            settings.duplicate_check = value;
+        }
+        if let Some(value) = patch.get("scheduleEnabled").and_then(|value| value.as_bool()) {
+            settings.schedule_enabled = value;
+        }
+        if let Some(value) = patch.get("scheduleStart").and_then(|value| value.as_str()) {
+            if crate::util::minutes_of_day(value).is_some() || value.is_empty() {
+                settings.schedule_start = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("scheduleEnd").and_then(|value| value.as_str()) {
+            if crate::util::minutes_of_day(value).is_some() || value.is_empty() {
+                settings.schedule_end = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("scheduleLimit") {
+            let limit = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.schedule_limit);
+            settings.schedule_limit = limit;
+        }
+        if let Some(value) = patch.get("utcOffsetMinutes").and_then(|value| value.as_i64()) {
+            settings.utc_offset_minutes = value.clamp(-14 * 60, 14 * 60);
+        }
+        if let Some(value) = patch.get("shutdownWhenDone").and_then(|value| value.as_bool()) {
+            settings.shutdown_when_done = value;
+        }
+        if let Some(value) = patch.get("onCompleteCommand").and_then(|value| value.as_str()) {
+            settings.on_complete_command = value.to_string();
+        }
 
-        self.limiter.set_rate(settings.speed_limit);
+        let network_changed = settings.user_agent != previous_agent
+            || settings.proxy != previous_proxy;
         *self.settings.lock().unwrap() = settings.clone();
+        self.limiter.set_rate(self.effective_speed_limit());
+        if network_changed {
+            self.rebuild_client();
+        }
         self.save();
         self.emit(json!({ "type": "settings", "settings": settings }));
         settings
+    }
+
+    /// Speed limit that should be in force right now: the schedule window can
+    /// override the plain global limit (FDM-style "slow at night").
+    pub fn effective_speed_limit(&self) -> u64 {
+        let settings = self.settings();
+        if !settings.schedule_enabled || settings.schedule_limit == 0 {
+            return settings.speed_limit;
+        }
+        let start = crate::util::minutes_of_day(&settings.schedule_start).unwrap_or(60);
+        let end = crate::util::minutes_of_day(&settings.schedule_end).unwrap_or(420);
+        let local = (now_ms() as i64 / 60_000 + settings.utc_offset_minutes).rem_euclid(1440);
+        let inside = if start <= end {
+            local >= start && local < end
+        } else {
+            local >= start || local < end
+        };
+        if inside {
+            settings.schedule_limit
+        } else {
+            settings.speed_limit
+        }
     }
 
     pub fn set_priority(self: &Arc<Self>, id: &str, priority: u8) -> Result<Download, String> {
@@ -586,6 +744,10 @@ impl Shared {
     // ---------------------------------------------------------------- queue
 
     pub fn tick(self: &Arc<Self>) {
+        let desired = self.effective_speed_limit();
+        if self.limiter.rate() != desired {
+            self.limiter.set_rate(desired);
+        }
         loop {
             let max_concurrent = self.settings().max_concurrent.max(1) as usize;
             let (active, next) = {
@@ -612,7 +774,31 @@ impl Shared {
             self.start_job(id);
         }
         self.measure_speeds();
+        self.record_history();
         self.maybe_save();
+    }
+
+    /// One sample every ~2 seconds, capped at five minutes of history.
+    fn record_history(&self) {
+        let speed = {
+            let items = self.downloads.lock().unwrap();
+            items
+                .iter()
+                .filter(|download| download.status.is_active())
+                .map(|download| download.speed)
+                .sum::<f64>()
+        };
+        let mut history = self.history.lock().unwrap();
+        if let Some((at, _)) = history.last() {
+            if now_ms().saturating_sub(*at) < 1_900 {
+                return;
+            }
+        }
+        history.push((now_ms(), speed));
+        let len = history.len();
+        if len > 150 {
+            history.drain(0..len - 150);
+        }
     }
 
     fn start_job(self: &Arc<Self>, id: String) {
@@ -720,6 +906,48 @@ fn launch(candidates: Vec<(String, Vec<String>)>) {
             match Command::new(&program).args(&args).status() {
                 Ok(status) if status.success() => return,
                 _ => continue,
+            }
+        }
+    });
+}
+
+/// Run the user's post-download command with the file in the environment
+/// (aria2's `--on-download-complete`, JDownloader's "run script").
+pub fn run_completion_command(command: &str, download: &Download) {
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return;
+    }
+    let download = download.clone();
+    std::thread::spawn(move || {
+        let mut process = if cfg!(target_os = "windows") {
+            let mut process = Command::new("cmd");
+            process.arg("/C").arg(&command);
+            process
+        } else {
+            let mut process = Command::new("sh");
+            process.arg("-c").arg(&command);
+            process
+        };
+        let _ = process
+            .env("GETWORT_FILE", &download.file_path)
+            .env("GETWORT_NAME", &download.file_name)
+            .env("GETWORT_DIR", &download.dir)
+            .env("GETWORT_URL", &download.url)
+            .env("GETWORT_SIZE", download.size.to_string())
+            .status();
+    });
+}
+
+/// Ask the OS to power off. The caller decides *when* (empty queue only).
+pub fn shutdown_machine() {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("shutdown").args(["/s", "/t", "60"]).status();
+        #[cfg(not(target_os = "windows"))]
+        {
+            if Command::new("systemctl").arg("poweroff").status().is_err() {
+                let _ = Command::new("shutdown").arg("-h").arg("now").status();
             }
         }
     });

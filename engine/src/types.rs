@@ -56,6 +56,14 @@ pub fn default_retries() -> u32 {
     8
 }
 
+pub fn default_schedule_start() -> String {
+    "01:00".to_string()
+}
+
+pub fn default_schedule_end() -> String {
+    "07:00".to_string()
+}
+
 pub fn default_category() -> String {
     "other".to_string()
 }
@@ -133,6 +141,39 @@ pub struct Settings {
     pub notify_on_complete: bool,
     pub clipboard_watch: bool,
     pub launch_at_login: bool,
+    /// Custom `User-Agent`; empty means the built-in one.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Proxy URL (`http://host:port`, `socks5://…`); empty means direct.
+    #[serde(default)]
+    pub proxy: String,
+    /// Retry budget applied to new downloads.
+    #[serde(default = "default_retries")]
+    pub max_retries: u32,
+    /// Put finished files into a per-category subfolder.
+    #[serde(default)]
+    pub auto_sort: bool,
+    /// Refuse a URL that is already queued or downloading.
+    #[serde(default)]
+    pub duplicate_check: bool,
+    /// Time window (local minutes) where a different speed limit applies.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default = "default_schedule_start")]
+    pub schedule_start: String,
+    #[serde(default = "default_schedule_end")]
+    pub schedule_end: String,
+    #[serde(default)]
+    pub schedule_limit: u64,
+    /// Minutes east of UTC, sent by the UI so the schedule follows the clock.
+    #[serde(default)]
+    pub utc_offset_minutes: i64,
+    /// Power the machine off once the queue is empty.
+    #[serde(default)]
+    pub shutdown_when_done: bool,
+    /// Shell command run after a download completes.
+    #[serde(default)]
+    pub on_complete_command: String,
 }
 
 impl Default for Settings {
@@ -148,6 +189,18 @@ impl Default for Settings {
             notify_on_complete: true,
             clipboard_watch: false,
             launch_at_login: false,
+            user_agent: String::new(),
+            proxy: String::new(),
+            max_retries: default_retries(),
+            auto_sort: false,
+            duplicate_check: false,
+            schedule_enabled: false,
+            schedule_start: default_schedule_start(),
+            schedule_end: default_schedule_end(),
+            schedule_limit: 0,
+            utc_offset_minutes: 0,
+            shutdown_when_done: false,
+            on_complete_command: String::new(),
         }
     }
 }
@@ -174,6 +227,12 @@ pub struct SystemInfo {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
+    /// Bytes finished since the engine started.
+    #[serde(default)]
+    pub session_downloaded: u64,
+    /// Bytes finished across every run, persisted in state.json.
+    #[serde(default)]
+    pub all_time_downloaded: u64,
     pub total: u64,
     pub active: u64,
     pub queued: u64,

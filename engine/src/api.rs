@@ -1,8 +1,10 @@
 //! Local REST API + the embedded React UI.
 
 use crate::manager::{AddInput, Shared};
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, Method, Request, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +27,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/system", get(system))
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/actions", post(bulk_action))
+        .route("/api/downloads/export", get(export_downloads))
+        .route("/api/downloads/import", post(import_downloads))
+        .route("/api/stats", get(stats))
         .route("/api/downloads/:id", get(get_download).delete(delete_download))
         .route("/api/downloads/:id/action", post(download_action))
         .route("/api/settings", get(get_settings).patch(patch_settings))
@@ -33,6 +38,53 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/events", get(events))
         .fallback(get(static_file))
         .with_state(shared)
+        // Browser-extension origins only: a normal web page still cannot poke
+        // the API (the engine has no authentication).
+        .layer(axum::middleware::from_fn(allow_extensions))
+}
+
+async fn allow_extensions(request: Request<Body>, next: Next) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let allowed = origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("safari-web-extension://");
+
+    if allowed && request.method() == Method::OPTIONS {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        apply_cors(response.headers_mut(), &origin);
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    if allowed {
+        apply_cors(response.headers_mut(), &origin);
+    }
+    response
+}
+
+fn apply_cors(headers: &mut axum::http::HeaderMap, origin: &str) {
+    let Ok(origin) = origin.parse() else {
+        return;
+    };
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("content-type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
 }
 
 // --------------------------------------------------------------------- errors
@@ -105,6 +157,258 @@ async fn get_download(
         .get(&id)
         .map(|download| Json(json!(download)))
         .ok_or_else(|| ApiError::not_found("Download not found"))
+}
+
+
+async fn stats(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    Json(json!({
+        "stats": shared.stats(),
+        "history": shared.history(),
+        "uptime": shared.started.elapsed().as_secs(),
+    }))
+}
+
+/// Portable copy of the download list (settings-free), for backup or moving to
+/// another machine.
+async fn export_downloads(State(shared): State<Arc<Shared>>) -> Json<Value> {
+    let downloads: Vec<Value> = shared
+        .list()
+        .into_iter()
+        .map(|download| {
+            json!({
+                "url": download.url,
+                "urls": download.urls,
+                "fileName": download.file_name,
+                "dir": download.dir,
+                "connections": download.connections,
+                "priority": download.priority,
+                "limit": download.limit,
+                "maxRetries": download.max_retries,
+                "checksum": download.checksum,
+                "checksumType": download.checksum_type,
+                "headers": download.headers,
+                "status": download.status.as_str(),
+                "size": download.size,
+                "downloaded": download.downloaded,
+                "createdAt": download.created_at,
+            })
+        })
+        .collect();
+    Json(json!({
+        "format": "getwort",
+        "version": 1,
+        "exportedAt": crate::util::now_ms(),
+        "downloads": downloads,
+    }))
+}
+
+async fn import_downloads(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let data = body
+        .get("data")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| ApiError::bad_request("Missing the file contents"))?;
+    let format = body
+        .get("format")
+        .and_then(|value| value.as_str())
+        .unwrap_or("getwort");
+    let start = body.get("start").and_then(|value| value.as_bool()).unwrap_or(true);
+
+    let inputs = if format == "aria2" {
+        parse_aria2_input(data, start)?
+    } else {
+        parse_getwort_export(data, start)?
+    };
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request("Nothing to import"));
+    }
+
+    let mut added = Vec::new();
+    let mut errors = Vec::new();
+    for input in inputs {
+        let url = input.url.clone();
+        match shared.add(input) {
+            Ok(download) => added.push(json!(download)),
+            Err(error) => errors.push(json!({ "url": url, "error": error })),
+        }
+    }
+    Ok(Json(json!({
+        "added": added,
+        "errors": errors,
+        "downloads": shared.list(),
+    })))
+}
+
+fn parse_getwort_export(data: &str, start: bool) -> Result<Vec<AddInput>, ApiError> {
+    let parsed: Value = serde_json::from_str(data)
+        .map_err(|_| ApiError::bad_request("That is not a GetWort export file"))?;
+    let list = parsed
+        .get("downloads")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .or_else(|| parsed.as_array().cloned())
+        .ok_or_else(|| ApiError::bad_request("That is not a GetWort export file"))?;
+
+    Ok(list
+        .into_iter()
+        .filter_map(|entry| {
+            let url = entry.get("url").and_then(|value| value.as_str())?.to_string();
+            let mut mirrors: Vec<String> = entry
+                .get("urls")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(|item| item.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            mirrors.retain(|mirror| mirror != &url);
+            Some(AddInput {
+                url,
+                mirrors,
+                priority: entry
+                    .get("priority")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as u8),
+                limit: entry.get("limit").and_then(|value| value.as_u64()),
+                max_retries: entry
+                    .get("maxRetries")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as u32),
+                dir: entry
+                    .get("dir")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string()),
+                file_name: entry
+                    .get("fileName")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string()),
+                connections: entry
+                    .get("connections")
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value as u32),
+                checksum: entry
+                    .get("checksum")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string()),
+                checksum_type: entry
+                    .get("checksumType")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string()),
+                headers: entry.get("headers").and_then(|value| {
+                    value.as_object().map(|object| {
+                        object
+                            .iter()
+                            .filter_map(|(key, value)| {
+                                value.as_str().map(|value| (key.clone(), value.to_string()))
+                            })
+                            .collect()
+                    })
+                }),
+                start,
+            })
+        })
+        .collect())
+}
+
+/// aria2's `-i` input file: bare URLs plus indented `key=value` options.
+fn parse_aria2_input(data: &str, start: bool) -> Result<Vec<AddInput>, ApiError> {
+    let mut inputs: Vec<AddInput> = Vec::new();
+    for raw in data.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented && (line.starts_with("http://") || line.starts_with("https://")) {
+            inputs.push(AddInput {
+                url: line.trim().to_string(),
+                mirrors: Vec::new(),
+                priority: None,
+                limit: None,
+                max_retries: None,
+                dir: None,
+                file_name: None,
+                connections: None,
+                checksum: None,
+                checksum_type: None,
+                headers: None,
+                start,
+            });
+            continue;
+        }
+        let Some(entry) = inputs.last_mut() else {
+            continue;
+        };
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "dir" => entry.dir = Some(value.to_string()),
+            "out" => entry.file_name = Some(value.to_string()),
+            "split" | "max-connection-per-server" => {
+                entry.connections = value.parse::<u32>().ok().map(|value| value.clamp(1, 32));
+            }
+            "max-download-limit" => {
+                entry.limit = parse_rate(value);
+            }
+            "max-tries" => {
+                entry.max_retries = value.parse::<u32>().ok().map(|value| value.clamp(1, 50));
+            }
+            "checksum" => {
+                // aria2 writes "sha-256=<hex>"
+                if let Some((kind, hash)) = value.split_once('=') {
+                    entry.checksum = Some(hash.trim().to_string());
+                    entry.checksum_type = Some(kind.trim().replace('-', "").to_lowercase());
+                }
+            }
+            "referer" | "http-referer" => {
+                let headers = entry.headers.get_or_insert_with(HashMap::new);
+                headers.insert("Referer".to_string(), value.to_string());
+            }
+            "user-agent" => {
+                let headers = entry.headers.get_or_insert_with(HashMap::new);
+                headers.insert("User-Agent".to_string(), value.to_string());
+            }
+            "header" => {
+                if let Some((name, header_value)) = value.split_once(':') {
+                    let headers = entry.headers.get_or_insert_with(HashMap::new);
+                    headers.insert(name.trim().to_string(), header_value.trim().to_string());
+                }
+            }
+            "pause" => {
+                if value == "true" {
+                    entry.start = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(inputs)
+}
+
+/// aria2 accepts `1M`, `500K`, `2M`… for rates.
+fn parse_rate(value: &str) -> Option<u64> {
+    let text = value.trim();
+    if text.is_empty() || text == "0" {
+        return Some(0);
+    }
+    let (number, scale) = match text.chars().last()? {
+        'k' | 'K' => (&text[..text.len() - 1], 1024f64),
+        'm' | 'M' => (&text[..text.len() - 1], 1024f64 * 1024.0),
+        'g' | 'G' => (&text[..text.len() - 1], 1024f64 * 1024.0 * 1024.0),
+        _ => (text, 1.0),
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|number| (number * scale).max(0.0) as u64)
 }
 
 async fn create_download(
@@ -496,5 +800,49 @@ fn mime_for(path: &str) -> &'static str {
         "txt" => "text/plain; charset=utf-8",
         "webmanifest" => "application/manifest+json",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_aria2_input_files() {
+        let text = "https://example.com/a.iso\n  dir=/tmp/x\n  out=a.iso\n  split=8\n  max-download-limit=2M\n  header=Referer: https://example.com\n# a comment\nhttps://example.com/b.zip\n  pause=true\n";
+        let inputs = parse_aria2_input(text, true).expect("should parse");
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].dir.as_deref(), Some("/tmp/x"));
+        assert_eq!(inputs[0].file_name.as_deref(), Some("a.iso"));
+        assert_eq!(inputs[0].connections, Some(8));
+        assert_eq!(inputs[0].limit, Some(2 * 1024 * 1024));
+        assert_eq!(
+            inputs[0]
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get("Referer"))
+                .map(String::as_str),
+            Some("https://example.com")
+        );
+        assert!(!inputs[1].start);
+    }
+
+    #[test]
+    fn parses_getwort_exports() {
+        let text = r#"{"downloads":[{"url":"https://e.com/a.bin","urls":["https://e.com/a.bin","https://m.com/a.bin"],"priority":0,"limit":1048576,"connections":4}]}"#;
+        let inputs = parse_getwort_export(text, true).expect("should parse");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].mirrors, vec!["https://m.com/a.bin".to_string()]);
+        assert_eq!(inputs[0].priority, Some(0));
+        assert_eq!(inputs[0].connections, Some(4));
+    }
+
+    #[test]
+    fn parses_aria2_rates() {
+        assert_eq!(parse_rate("2M"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_rate("500K"), Some(500 * 1024));
+        assert_eq!(parse_rate("0"), Some(0));
+        assert_eq!(parse_rate("123"), Some(123));
+        assert_eq!(parse_rate("nope"), None);
     }
 }
