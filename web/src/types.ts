@@ -86,6 +86,23 @@ export interface Settings {
   rules: Rule[];
   minFreeDisk: number;
   language: 'en' | 'ar' | 'fr';
+  adaptiveConnections: boolean;
+  watchers: Watcher[];
+  apiToken: string;
+  allowLan: boolean;
+  uploadUrl: string;
+  uploadUser: string;
+  uploadPassword: string;
+}
+
+export interface Watcher {
+  name: string;
+  url: string;
+  pattern: string;
+  dir: string;
+  enabled: boolean;
+  seen: string[];
+  lastCheck: number;
 }
 
 export interface Rule {

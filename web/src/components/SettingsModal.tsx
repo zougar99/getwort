@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { LinkCheck, LogLine, Rule, Settings, SystemInfo, UpdateReport } from '../types';
+import type { LinkCheck, LogLine, Rule, Settings, SystemInfo, UpdateReport, Watcher } from '../types';
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
 import { api } from '../api';
@@ -54,7 +54,8 @@ type SectionId =
   | 'data'
   | 'tools'
   | 'about'
-  | 'rules';
+  | 'rules'
+  | 'watchers';
 
 interface Section {
   id: SectionId;
@@ -97,6 +98,14 @@ const SECTIONS: Section[] = [
     title: 'Rules',
     subtitle: 'Route downloads by host, name or extension — the first match wins.',
     keywords: 'rules packagizer route host extension folder priority limit pattern automation',
+  },
+  {
+    id: 'watchers',
+    label: 'Watchers',
+    icon: <Refresh size={15} />,
+    title: 'Watchers',
+    subtitle: 'Feeds and pages that keep feeding the queue on their own.',
+    keywords: 'watch rss feed atom crawler poll auto episode series',
   },
   {
     id: 'speed',
@@ -184,6 +193,14 @@ function Row({
   );
 }
 
+function formatAgo(at: number): string {
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (seconds < 90) return 'just now';
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 86_400) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86_400)} days ago`;
+}
+
 function formatUptime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '—';
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -233,6 +250,9 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [hashResult, setHashResult] = useState('');
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [rules, setRules] = useState<Rule[]>(settings.rules ?? []);
+  const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
+  const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
+  const [uploadDraft, setUploadDraft] = useState(settings.uploadUrl ?? '');
   const [now, setNow] = useState(() => Date.now());
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirty = useRef(false);
@@ -310,6 +330,17 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
   const updateRule = (index: number, patch: Partial<Rule>) => {
     saveRules(rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)));
+  };
+
+  const saveWatchers = (next: Watcher[]) => {
+    setWatchers(next);
+    change({ watchers: next });
+  };
+
+  const updateWatcher = (index: number, patch: Partial<Watcher>) => {
+    saveWatchers(
+      watchers.map((watcher, position) => (position === index ? { ...watcher, ...patch } : watcher)),
+    );
   };
 
   const runLinkCheck = async () => {
@@ -864,6 +895,119 @@ export function SettingsModal({ settings, system, onClose }: Props) {
               </>
             ) : null}
 
+            {section === 'watchers' ? (
+              <>
+                <div className="settings-card">
+                  <div className="card-title">How it works</div>
+                  <div className="card-note">
+                    GetWort re-reads each source every ten minutes (and whenever you press
+                    <b> Check now</b>), picks the links that match the pattern and adds the ones it has
+                    never queued before. Point it at an RSS/Atom feed for a series, or at any page that
+                    lists files.
+                  </div>
+                  <Row title="Run every watcher now" description="Same as waiting for the next poll.">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => {
+                        void api.checkWatchers().then(
+                          () => pushToast('Watchers polled', 'success'),
+                          (error: Error) => pushToast(error.message, 'error'),
+                        );
+                      }}
+                    >
+                      Check now
+                    </button>
+                  </Row>
+                </div>
+
+                {watchers.length === 0 ? (
+                  <div className="settings-card">
+                    <div className="card-note">
+                      No watchers yet. A good first one is a podcast or a release feed with a
+                      <span className="mono"> .mp3</span> or <span className="mono"> .zip</span> pattern.
+                    </div>
+                  </div>
+                ) : null}
+
+                {watchers.map((watcher, index) => (
+                  <div className="settings-card rule-card" key={`watcher-${index}`}>
+                    <div className="rule-head">
+                      <Switch
+                        checked={watcher.enabled}
+                        onChange={(value) => updateWatcher(index, { enabled: value })}
+                        label={`Watcher ${index + 1} enabled`}
+                      />
+                      <input
+                        className="input"
+                        placeholder="Name (podcast, ubuntu nightly…)"
+                        value={watcher.name}
+                        aria-label="Watcher name"
+                        onChange={(event) => updateWatcher(index, { name: event.target.value })}
+                      />
+                      <button
+                        className="icon-btn danger"
+                        aria-label={`Delete watcher ${index + 1}`}
+                        title="Delete this watcher"
+                        type="button"
+                        onClick={() => saveWatchers(watchers.filter((_, position) => position !== index))}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <div className="rule-grid watcher-grid">
+                      <label className="rule-field">
+                        <span className="field-label">Feed or page URL</span>
+                        <input
+                          className="input mono"
+                          placeholder="https://example.com/feed.xml"
+                          spellCheck={false}
+                          value={watcher.url}
+                          onChange={(event) => updateWatcher(index, { url: event.target.value })}
+                        />
+                      </label>
+                      <label className="rule-field">
+                        <span className="field-label">Only links containing</span>
+                        <input
+                          className="input mono"
+                          placeholder=".mp3"
+                          value={watcher.pattern}
+                          onChange={(event) => updateWatcher(index, { pattern: event.target.value })}
+                        />
+                      </label>
+                      <label className="rule-field">
+                        <span className="field-label">Save to (empty = default)</span>
+                        <input
+                          className="input mono"
+                          placeholder="/mnt/media/podcasts"
+                          value={watcher.dir}
+                          onChange={(event) => updateWatcher(index, { dir: event.target.value })}
+                        />
+                      </label>
+                    </div>
+                    <div className="card-note">
+                      {watcher.lastCheck
+                        ? `Last checked ${formatAgo(watcher.lastCheck)} · ${watcher.seen.length} link(s) remembered`
+                        : 'Never checked yet.'}
+                    </div>
+                  </div>
+                ))}
+
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() =>
+                    saveWatchers([
+                      ...watchers,
+                      { name: '', url: '', pattern: '', dir: '', enabled: true, seen: [], lastCheck: 0 },
+                    ])
+                  }
+                >
+                  Add a watcher
+                </button>
+              </>
+            ) : null}
+
             {section === 'speed' ? (
               <>
                 <div className="settings-card">
@@ -945,6 +1089,20 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     <span className={`hint-text${turboLeft > 0 ? ' turbo-text' : ''}`}>
                       {turboLeft > 0 ? `${turboLeft} min left — no limit` : 'off'}
                     </span>
+                  </Row>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Connections</div>
+                  <Row
+                    title="Adapt connections to the server"
+                    description="When the throughput collapses against its own peak, GetWort trims the parallel connections instead of hammering a busy origin."
+                  >
+                    <Switch
+                      checked={settings.adaptiveConnections}
+                      onChange={(value) => change({ adaptiveConnections: value })}
+                      label="Adapt connections to the server"
+                    />
                   </Row>
                 </div>
 
@@ -1036,6 +1194,59 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       }}
                     />
                   </div>
+                </div>
+
+                <div className="settings-card">
+                  <div className="card-title">API access</div>
+                  <Row
+                    title="Require a token"
+                    description="Every /api call then needs Authorization: Bearer <token>. The UI asks once and remembers it. Leave empty to keep the loopback API open."
+                  >
+                    <span className={`hint-text${settings.apiToken ? ' turbo-text' : ''}`}>
+                      {settings.apiToken ? 'enabled' : 'open'}
+                    </span>
+                  </Row>
+                  <div className="card-field">
+                    <div className="btn-row">
+                      <input
+                        className="input mono"
+                        placeholder="paste or generate a token"
+                        spellCheck={false}
+                        value={tokenDraft}
+                        aria-label="API token"
+                        onChange={(event) => setTokenDraft(event.target.value)}
+                        onBlur={() => change({ apiToken: tokenDraft.trim() })}
+                      />
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        onClick={() => {
+                          const generated = Array.from(
+                            crypto.getRandomValues(new Uint8Array(16)),
+                            (byte) => byte.toString(16).padStart(2, '0'),
+                          ).join('');
+                          setTokenDraft(generated);
+                          change({ apiToken: generated });
+                        }}
+                      >
+                        Generate
+                      </button>
+                    </div>
+                    <small className="hint-text">
+                      Stored in state.json in clear text — it is a local-network convenience, not a
+                      vault.
+                    </small>
+                  </div>
+                  <Row
+                    title="Listen on the local network"
+                    description="Binds 0.0.0.0 instead of 127.0.0.1 so a phone or another machine can open the UI. Restart the engine to apply."
+                  >
+                    <Switch
+                      checked={settings.allowLan}
+                      onChange={(value) => change({ allowLan: value })}
+                      label="Listen on the local network"
+                    />
+                  </Row>
                 </div>
 
                 <div className="settings-card">
@@ -1152,6 +1363,50 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
             {section === 'automation' ? (
               <>
+                <div className="settings-card">
+                  <div className="card-title">Upload after finishing</div>
+                  <Row
+                    title="Send finished files to a WebDAV folder"
+                    description="Nextcloud, ownCloud, a NAS… One PUT per file, with optional basic auth. Leave empty to keep everything local."
+                  >
+                    <span className="hint-text">{settings.uploadUrl ? 'on' : 'off'}</span>
+                  </Row>
+                  <div className="card-field">
+                    <input
+                      className="input mono"
+                      placeholder="https://cloud.example.com/remote.php/dav/files/me/GetWort"
+                      spellCheck={false}
+                      value={uploadDraft}
+                      aria-label="WebDAV folder"
+                      onChange={(event) => setUploadDraft(event.target.value)}
+                      onBlur={() => change({ uploadUrl: uploadDraft.trim() })}
+                    />
+                    <div className="card-grid" style={{ marginTop: 8 }}>
+                      <div className="card-field">
+                        <span className="field-label">User</span>
+                        <input
+                          className="input"
+                          placeholder="me"
+                          autoComplete="off"
+                          value={settings.uploadUser}
+                          onChange={(event) => change({ uploadUser: event.target.value })}
+                        />
+                      </div>
+                      <div className="card-field">
+                        <span className="field-label">Password / app token</span>
+                        <input
+                          className="input"
+                          type="password"
+                          placeholder="••••••"
+                          autoComplete="new-password"
+                          value={settings.uploadPassword}
+                          onChange={(event) => change({ uploadPassword: event.target.value })}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="settings-card">
                   <div className="card-title">When a file finishes</div>
                   <div className="card-field">

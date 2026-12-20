@@ -3166,3 +3166,127 @@ input[type='range']::-moz-range-thumb {
 [dir='rtl'] .storage-text {
   text-align: start;
 }
+
+/* ------------------------------------------------------------- mini widget */
+.mini {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  background: var(--bg);
+  border: 1px solid var(--stroke-strong);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.mini-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mini-speed {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  margin-inline-start: auto;
+}
+
+.mini-dot.on {
+  background: var(--success);
+}
+
+.mini-close {
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px;
+  line-height: 0;
+}
+
+.mini-close:hover {
+  color: var(--text);
+}
+
+.mini-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mini-name {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--surface-active);
+  overflow: hidden;
+}
+
+.mini-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-bright));
+  transition: width 0.4s var(--ease);
+}
+
+.mini-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.mini-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke);
+  background: var(--surface-solid);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.mini-btn.primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-bright);
+}
+
+/* --------------------------------------------------------- watcher helpers */
+.watcher-grid {
+  grid-template-columns: 1.4fr 0.8fr 1fr;
+}
+
+@media (max-width: 980px) {
+  .watcher-grid {
+    grid-template-columns: 1fr;
+  }
+}

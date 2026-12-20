@@ -9,14 +9,43 @@ import type {
   UpdateReport,
 } from './types';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const TOKEN_KEY = 'getwort.token';
+
+function storedToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function authHeaders(): Record<string, string> {
+  const token = storedToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders(),
       ...(init?.headers ?? {}),
     },
   });
+
+  if (res.status === 401 && retry) {
+    // Ask once, then retry with the new token.
+    const token = window.prompt('This GetWort engine needs its API token:');
+    if (token && token.trim()) {
+      try {
+        localStorage.setItem(TOKEN_KEY, token.trim());
+      } catch {
+        /* storage may be unavailable */
+      }
+      return request<T>(path, init, false);
+    }
+  }
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -79,6 +108,8 @@ export const api = {
   checkLink: (url: string) =>
     request<LinkCheck>('/api/tools/check', { method: 'POST', body: JSON.stringify({ url }) }),
 
+  checkWatchers: () => request<{ ok: true }>('/api/watchers/check', { method: 'POST', body: '{}' }),
+
   cleanup: () =>
     request<{ ok: true; removed: string[]; bytes: number }>('/api/tools/cleanup', {
       method: 'POST',
@@ -136,4 +167,8 @@ export const api = {
     }),
 };
 
-export const eventsUrl = '/api/events';
+/** EventSource cannot set headers, so the token rides in the query string. */
+export function eventsUrl(): string {
+  const token = storedToken();
+  return token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+}

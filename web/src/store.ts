@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { api, type AddPayload } from './api';
+import { api, eventsUrl, type AddPayload } from './api';
 import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
 
 export interface AppState {
@@ -115,7 +115,7 @@ export async function refresh(): Promise<void> {
 /** Live updates over Server-Sent Events; EventSource reconnects on its own. */
 export function connect(): () => void {
   if (source) return () => undefined;
-  source = new EventSource('/api/events');
+  source = new EventSource(eventsUrl());
 
   source.onopen = () => set({ connected: true });
 
