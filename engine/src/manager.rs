@@ -812,6 +812,9 @@ impl Shared {
         if let Some(value) = patch.get("allowLan").and_then(|value| value.as_bool()) {
             settings.allow_lan = value;
         }
+        if let Some(value) = patch.get("closeToTray").and_then(|value| value.as_bool()) {
+            settings.close_to_tray = value;
+        }
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
             settings.api_token = value.trim().to_string();
         }

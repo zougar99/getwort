@@ -586,6 +586,26 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     />
                   </Row>
                 </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Window and tray</div>
+                  <Row
+                    title="Keep running when the window is closed"
+                    description="Closing the window hides it to the system tray instead of quitting, so downloads keep going. Left-click the tray icon to bring it back; Quit lives in the tray menu."
+                  >
+                    <Switch
+                      checked={settings.closeToTray}
+                      onChange={(value) => change({ closeToTray: value })}
+                      label="Keep running when the window is closed"
+                    />
+                  </Row>
+                  <div className="card-note">
+                    Portable build: put a file named <span className="mono">getwort.portable</span> next to the
+                    executable (the portable archives already have one) and GetWort keeps its settings and
+                    <span className="mono"> state.json</span> in a <span className="mono">data</span> folder beside
+                    it — nothing is written to your profile, so the whole folder can be copied on a USB stick.
+                  </div>
+                </div>
               </>
             ) : null}
 

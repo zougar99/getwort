@@ -123,6 +123,27 @@ jobs:
         run: |
           { echo "### Installer build failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - name: Portable build (Linux)
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Linux'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf portable && mkdir -p portable
+          cp target/release/getwort portable/GetWort
+          chmod +x portable/GetWort
+          : > portable/getwort.portable
+          tar -czf "GetWort_${VERSION}_amd64_portable.tar.gz" -C portable .
+          ls -l GetWort_*_portable.tar.gz
+      - name: Portable build (Windows)
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf portable && mkdir -p portable
+          cp target/release/getwort.exe portable/GetWort.exe
+          : > portable/getwort.portable
+          powershell -NoProfile -Command "Compress-Archive -Path 'portable/*' -DestinationPath 'GetWort_${VERSION}_x64_portable.zip' -Force"
+          ls -l GetWort_*_portable.zip
       - name: Attach the installers to the release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -132,6 +153,7 @@ jobs:
           find target/release/bundle -type f \
             \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.msi' \) \
             ! -name 'linuxdeploy*' > installers.txt || true
+          ls GetWort_*_portable.* >> installers.txt 2>/dev/null || true
           if [ ! -s installers.txt ]; then
             echo "no installer was produced on this runner"
             exit 0

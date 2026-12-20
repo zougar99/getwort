@@ -163,6 +163,7 @@ Everything here is optional and off by default:
 | `duplicateCheck` | A URL already queued/probing/downloading/paused is refused with "Already in the list". |
 | `scheduleEnabled` + `scheduleStart/End/Limit` | `tick()` recomputes the effective limit every 400 ms: inside the window (compared in local minutes using `utcOffsetMinutes`, which the UI sends once) the scheduled limit is used, otherwise the global one. |
 | `onCompleteCommand` | After `finish()` the command runs through `sh -c` / `cmd /C` with `GETWORT_FILE`, `GETWORT_NAME`, `GETWORT_DIR`, `GETWORT_URL`, `GETWORT_SIZE` exported. |
+| `closeToTray` | Read by the desktop shell, not the engine: `true` (default) makes the window's close button hide it to the tray; `false` quits. |
 | `watchers[]` | Each entry is `{name, url, pattern, dir, enabled, seen[], lastCheck}`. `tick()` calls `check_watchers()` at most once a minute; a watcher is polled when ten minutes have passed since `lastCheck`. `poll_watcher` GETs the page, runs `extract_links` (RSS `<link>`, Atom `href=`, `<enclosure url=`, any `href=`, `http(s)` only, de-duplicated), keeps the links containing `pattern`, skips everything in `seen` and queues up to 20 new ones per poll. `seen` is capped so `state.json` cannot grow forever, and `POST /api/watchers/check` polls immediately. |
 | `adaptiveConnections` | `measure_speeds()` (every second) compares the current total throughput of a download with the peak it already reached (`Shared::peaks`). Under 40 % of that peak for three consecutive samples, the job's connection count is halved (never below 1) — a busy origin gets fewer sockets instead of more. When the throughput comes back above 80 % of the peak, the count climbs back toward the configured value. |
 | `uploadUrl` + `uploadUser` + `uploadPassword` | After `finish_download` the file is PUT to `<uploadUrl>/<file name>` with the shared client, adding basic auth when a user is set. Failures are logged and never roll back a completed download. |
@@ -368,6 +369,15 @@ and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 - The webview is the OS one (WebView2 on Windows, WebKitGTK on Linux) — nothing
   Chromium-shaped is bundled, which is where the RAM saving comes from.
 - Icons live in `src-tauri/icons/` (generated from `build/icon.png`).
+- **Close to tray.** `on_window_event(CloseRequested)` asks the engine's
+  `Settings.close_to_tray` (default `true`): when it is on, `api.prevent_close()`
+  plus `window.hide()` keep the process — and the downloads — alive; the tray
+  menu's *Quit GetWort* calls `app.exit(0)`. With the setting off, the close
+  button quits as usual.
+- **Portable mode.** `portable_data_dir()` looks for a `getwort.portable` marker
+  next to the executable (or `GETWORT_PORTABLE=1`) and passes
+  `<exe dir>/data` as `StartOptions::data_dir`, so `state.json` travels with the
+  folder instead of living in the OS config directory.
 - The shell owns a **tray icon** (`TrayIconBuilder`, feature `tray-icon`): left
   click shows the main window, and the menu offers *Show*, *Mini speed widget*,
   *Pause all*, *Resume all* and *Quit*. Pause/resume call `Manager::pause_all` /
@@ -377,6 +387,10 @@ and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
   global hotkey would need the `global-shortcut` plugin, which is not wired yet).
 - The mini widget is a second window pointing at `{url}/?mini=1`, 336×148,
   always on top, no decorations; the webview renders the same React build.
+- The tray is built with an explicit icon taken from `default_window_icon()`
+  (the RGBA PNGs listed in `bundle.icon`); a tray without an icon registers on
+  Windows/Linux but draws nothing, which is why setup fails loudly instead of
+  building an invisible entry.
 - `cargo tauri build` produces an AppImage + `.deb` on Linux and an NSIS
   installer on Windows.
 
@@ -387,7 +401,7 @@ and opens a `WebviewWindow` at `WebviewUrl::External(http://127.0.0.1:<port>)`.
 | `Engine · tests` | `cargo test -p getwort-engine --all-targets` on Ubuntu |
 | `App · compile` | `cargo check -p getwort-app` on Ubuntu **and** Windows (Tauri needs real system webview headers) |
 | `UI · typecheck + build` | `npm ci`, `npm run typecheck`, `npm run build`, then fails if the committed `web/dist` is stale |
-| `Installers` | on `v*` tags or `workflow_dispatch`: `cargo tauri build` on both OSes, artifacts uploaded |
+| `Installers` | on `v*` tags or `workflow_dispatch`: `cargo tauri build` on both OSes, the bundle uploaded as a workflow artifact **and** attached to the matching release (`gh release upload --clobber`), plus the portable `tar.gz` / `zip` |
 
 Unit tests cover filename sanitising, `Content-Range`/`Content-Disposition`
 parsing, percent decoding, byte formatting, segment planning (unknown size,

@@ -272,6 +272,9 @@ pub struct Settings {
     /// Bind on every interface instead of loopback (pair it with a token).
     #[serde(default)]
     pub allow_lan: bool,
+    /// Desktop shell: closing the window hides it to the tray instead of quitting.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     /// WebDAV collection to upload finished files to (empty = off).
     #[serde(default)]
     pub upload_url: String,
@@ -316,6 +319,7 @@ impl Default for Settings {
             watchers: Vec::new(),
             api_token: String::new(),
             allow_lan: false,
+            close_to_tray: true,
             upload_url: String::new(),
             upload_user: String::new(),
             upload_password: String::new(),

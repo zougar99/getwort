@@ -181,8 +181,12 @@ Prebuilt binaries are attached to every [release](https://github.com/zougar99/ge
 | Linux (any) | `GetWort_<version>_amd64.AppImage` | `chmod +x` and run, nothing to install |
 | Windows 10/11 | `GetWort_<version>_x64-setup.exe` | NSIS installer; WebView2 is preinstalled on current Windows |
 | Windows 10/11 | `GetWort_<version>_x64_en-US.msi` | Same build as an MSI, for `msiexec /i` deployments |
+| **Windows (portable)** | `GetWort_<version>_x64_portable.zip` | Unzip anywhere and run `GetWort.exe` — no installer, settings stay in the folder |
+| **Linux (portable)** | `GetWort_<version>_amd64_portable.tar.gz` | Extract, run `./GetWort` — no package manager involved |
 
-The installers are built by CI on every `v*` tag (`.github/workflows/ci.yml`, job *Installers*) and uploaded to the matching release.
+The installers are built by CI on every `v*` tag (`.github/workflows/ci.yml`, job *Installers*) and uploaded to the matching release, together with the two portable archives.
+
+**Portable mode.** The portable archives ship a `getwort.portable` marker next to the executable. When that file is present (or `GETWORT_PORTABLE=1` is set), GetWort keeps `state.json`, the logs and the settings in a `data/` folder beside the binary instead of the OS config directory — copy the folder to a USB stick and it works on the next machine. Without the marker the app behaves like a normal installed app.
 
 ### Requirements
 
@@ -233,10 +237,14 @@ cargo tauri build                  # installers into target/release/bundle/
 
 | Platform | Artifacts |
 |---|---|
-| Linux | `target/release/bundle/appimage/GetWort_1.0.0_amd64.AppImage`, `target/release/bundle/deb/getwort_1.0.0_amd64.deb` |
-| Windows | `target/release/bundle/nsis/GetWort_1.0.0_x64-setup.exe` |
+| Linux | `target/release/bundle/appimage/GetWort_<version>_amd64.AppImage`, `target/release/bundle/deb/getwort_<version>_amd64.deb` |
+| Windows | `target/release/bundle/nsis/GetWort_<version>_x64-setup.exe` |
 
 Installers have to be built on their own OS — CI does exactly that on every `v*` tag (see `.github/workflows/ci.yml`).
+
+Once running, the desktop app lives in the **system tray**: closing the window hides it (the downloads keep going) and the tray icon brings it back. The tray menu has *Show GetWort*, *Mini speed widget*, *Pause all*, *Resume all* and *Quit GetWort*; left-clicking the icon shows the window. `Settings → General → Window and tray` has the switch if you would rather have the close button quit.
+
+If the icon is not visible on Windows 11, it is in the tray overflow: Windows hides new tray icons by default — open **Settings → Personalisation → Taskbar → Other system tray icons** and switch GetWort on (or drag it onto the taskbar). On Linux the tray needs `libayatana-appindicator3`, which the `.deb` pulls in.
 
 ### Browser extension
 

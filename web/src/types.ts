@@ -87,6 +87,7 @@ export interface Settings {
   minFreeDisk: number;
   language: 'en' | 'ar' | 'fr';
   adaptiveConnections: boolean;
+  closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
   allowLan: boolean;
