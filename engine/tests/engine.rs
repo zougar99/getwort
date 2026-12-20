@@ -1,0 +1,443 @@
+//! End-to-end tests: a real engine against a real (local) HTTP server.
+//!
+//! Each test spins up its own engine on port 0 and its own source server, so
+//! they can run in parallel.
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, Response, StatusCode};
+use axum::routing::get;
+use axum::Router;
+use getwort_engine::manager::{AddInput, Shared};
+use getwort_engine::types::Status;
+use getwort_engine::{start_server, StartOptions};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+// ------------------------------------------------------------ source server
+
+struct TestFile {
+    data: Vec<u8>,
+    honor_ranges: bool,
+}
+
+async fn serve_file(State(file): State<Arc<TestFile>>, headers: HeaderMap) -> Response {
+    let total = file.data.len();
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+
+    if let (Some(range), true) = (range, file.honor_ranges) {
+        if let Some(spec) = range.trim().strip_prefix("bytes=") {
+            let (start, end) = spec.split_once('-').unwrap_or((spec, ""));
+            let start: usize = start.trim().parse().unwrap_or(0);
+            let last = total.saturating_sub(1);
+            let end: usize = if end.trim().is_empty() {
+                last
+            } else {
+                end.trim().parse::<usize>().unwrap_or(last).min(last)
+            };
+
+            if start >= total {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .body(Body::empty())
+                    .unwrap();
+            }
+
+            let slice = file.data[start..=end].to_vec();
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, slice.len())
+                .header(header::USER_AGENT, "")
+                .body(Body::from(slice))
+                .unwrap();
+        }
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, total)
+        .body(Body::from(file.data.clone()))
+        .unwrap()
+}
+
+async fn missing() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+async fn spawn_source(data: Vec<u8>, honor_ranges: bool) -> String {
+    let file = Arc::new(TestFile { data, honor_ranges });
+    let router = Router::new()
+        .route("/file.bin", get(serve_file))
+        .with_state(file);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{address}")
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn work_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "getwort-it-{name}-{}-{}",
+        std::process::id(),
+        getwort_engine::util::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn payload(size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|index| ((index as u64).wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+async fn engine(root: &PathBuf) -> getwort_engine::RunningServer {
+    start_server(StartOptions {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        data_dir: Some(root.join("data")),
+        desktop: false,
+    })
+    .await
+    .expect("engine should start")
+}
+
+fn add_download(
+    shared: &Arc<Shared>,
+    url: String,
+    dir: &PathBuf,
+    connections: u32,
+    checksum: Option<String>,
+) -> getwort_engine::types::Download {
+    shared
+        .add(AddInput {
+            url,
+            dir: Some(dir.to_string_lossy().to_string()),
+            file_name: None,
+            connections: Some(connections),
+            checksum,
+            checksum_type: Some("sha256".to_string()),
+            headers: None,
+            start: true,
+        })
+        .expect("download should be accepted")
+}
+
+async fn wait_for(shared: &Arc<Shared>, id: &str, wanted: Status) -> bool {
+    for _ in 0..1200 {
+        if let Some(download) = shared.get(id) {
+            if download.status == wanted {
+                return true;
+            }
+            if matches!(download.status, Status::Failed | Status::Canceled)
+                && wanted != Status::Failed
+            {
+                return false;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+async fn wait_until(predicate: impl Fn() -> bool) -> bool {
+    for _ in 0..1200 {
+        if predicate() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+// -------------------------------------------------------------------- tests
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_a_file_over_parallel_segments() {
+    let data = payload(2_500_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("segments");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let source = root.join("source.bin");
+    std::fs::write(&source, &data).unwrap();
+    let expected =
+        getwort_engine::job::hash_file(source.to_string_lossy().as_ref(), "sha256").unwrap();
+
+    let download = add_download(
+        &server.shared,
+        format!("{base}/file.bin"),
+        &target,
+        8,
+        Some(expected.clone()),
+    );
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "download did not complete: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+
+    let finished = server.shared.get(&download.id).unwrap();
+    assert_eq!(finished.size, data.len() as u64);
+    assert_eq!(finished.downloaded, data.len() as u64);
+    assert_eq!(finished.verified, Some(true));
+    assert!(finished.segments.len() > 1, "expected parallel segments");
+    assert!(finished.resumable);
+    assert!(
+        !std::path::Path::new(&finished.part_path).exists(),
+        "the .part file should be renamed away"
+    );
+
+    let written = std::fs::read(&finished.file_path).unwrap();
+    assert_eq!(written.len(), data.len());
+    assert_eq!(
+        getwort_engine::job::hash_file(&finished.file_path, "sha256").unwrap(),
+        expected
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pauses_and_resumes_without_losing_bytes() {
+    let data = payload(4_000_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("pause");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    // Slow the engine down so the pause lands mid-download.
+    server.shared.update_settings(&json!({ "speedLimit": 1_048_576 }));
+
+    let download = add_download(&server.shared, format!("{base}/file.bin"), &target, 4, None);
+
+    let shared = server.shared.clone();
+    let id = download.id.clone();
+    let started = wait_until(|| {
+        shared
+            .get(&id)
+            .map(|item| item.status == Status::Downloading && item.downloaded > 0)
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(started, "download never started moving bytes");
+
+    server.shared.pause(&download.id).expect("pause");
+    assert!(wait_for(&server.shared, &download.id, Status::Paused).await);
+    let paused = server.shared.get(&download.id).unwrap();
+    assert!(paused.downloaded > 0);
+    assert!(paused.downloaded < data.len() as u64);
+
+    // Lift the limit so the resumed part finishes quickly.
+    server.shared.update_settings(&json!({ "speedLimit": 0 }));
+    server.shared.resume(&download.id).expect("resume");
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "download did not resume: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+
+    let finished = server.shared.get(&download.id).unwrap();
+    assert_eq!(finished.downloaded, data.len() as u64);
+    let written = std::fs::read(&finished.file_path).unwrap();
+    assert_eq!(written, data, "resumed bytes must match the source exactly");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_one_connection_when_ranges_are_ignored() {
+    let data = payload(900_000);
+    let base = spawn_source(data.clone(), false).await;
+    let root = work_dir("single");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_download(&server.shared, format!("{base}/file.bin"), &target, 8, None);
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "download did not complete: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+
+    let finished = server.shared.get(&download.id).unwrap();
+    assert!(!finished.resumable);
+    assert_eq!(finished.segments.len(), 1);
+    assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_http_errors_without_crashing() {
+    let base = spawn_source(payload(1024), true).await;
+    let root = work_dir("missing");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_download(&server.shared, format!("{base}/missing"), &target, 4, None);
+
+    assert!(wait_for(&server.shared, &download.id, Status::Failed).await);
+    let failed = server.shared.get(&download.id).unwrap();
+    let message = failed.error.unwrap_or_default();
+    assert!(
+        message.contains("404"),
+        "unexpected error message: {message}"
+    );
+
+    // The engine must still answer after a failed download.
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{}/api/state", server.url))
+        .send()
+        .await
+        .expect("engine should still be alive");
+    assert!(response.status().is_success());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejects_a_checksum_mismatch() {
+    let data = payload(600_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("checksum");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_download(
+        &server.shared,
+        format!("{base}/file.bin"),
+        &target,
+        4,
+        Some("0".repeat(64)),
+    );
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Failed).await,
+        "a wrong checksum must fail the download"
+    );
+    let failed = server.shared.get(&download.id).unwrap();
+    assert_eq!(failed.verified, Some(false));
+    assert!(failed
+        .error
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("checksum"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_api_serves_state_and_the_embedded_ui() {
+    let root = work_dir("api");
+    let server = engine(&root).await;
+    let client = reqwest::Client::new();
+
+    let health = client
+        .get(format!("{}/api/health", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(health["ok"], true);
+
+    let state = client
+        .get(format!("{}/api/state", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(state["downloads"].is_array());
+    assert!(state["settings"]["downloadDir"].is_string());
+    assert!(state["system"]["engine"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("Rust engine"));
+
+    let index = client
+        .get(format!("{}/", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert!(index.status().is_success());
+    let html = index.text().await.unwrap();
+    assert!(html.contains("<div id=\"root\">"), "the UI should be embedded");
+
+    // A missing asset falls back to the SPA shell, an unknown API path does not.
+    let missing_api = client
+        .get(format!("{}/api/nope", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_api.status().as_u16(), 404);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broadcasts_events_to_subscribers() {
+    let data = payload(1_500_000);
+    let base = spawn_source(data, true).await;
+    let root = work_dir("events");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    // Slow enough that the progress tick fires before the file is done.
+    server.shared.update_settings(&json!({ "speedLimit": 1_048_576 }));
+
+    let mut events: broadcast::Receiver<String> = server.shared.events.subscribe();
+    let download = add_download(&server.shared, format!("{base}/file.bin"), &target, 4, None);
+
+    let mut saw_completed = false;
+    let mut saw_progress = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(message)) => {
+                if message.contains(&download.id) && message.contains("\"progress\"") {
+                    saw_progress = true;
+                }
+                if message.contains(&download.id) && message.contains("\"completed\"") {
+                    saw_completed = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_progress, "expected progress events");
+    assert!(saw_completed, "expected a completed event");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

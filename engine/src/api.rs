@@ -404,6 +404,16 @@ async fn events(
 
 async fn static_file(uri: Uri) -> Response {
     let requested = uri.path().trim_start_matches('/');
+
+    // Unknown API routes are errors, not the UI shell.
+    if requested.starts_with("api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Unknown endpoint" })),
+        )
+            .into_response();
+    }
+
     let requested = if requested.is_empty() {
         "index.html"
     } else {
