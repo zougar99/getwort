@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatBytes, timeAgo } from '../format';
 import { pushToast } from '../store';
@@ -17,12 +17,21 @@ export function MissionControl({ onOpenList }: { onOpenList: () => void }) {
   const [report, setReport] = useState<MissionReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** The last ~2 minutes of throughput, sampled on every refresh. */
+  const [samples, setSamples] = useState<number[]>([]);
+  const lastSample = useRef(0);
 
   const load = useCallback(async () => {
     try {
       const next = await api.mission();
       setReport(next);
       setError(null);
+      const at = Date.now();
+      // One point per refresh, but never two within a second.
+      if (at - lastSample.current > 1000) {
+        lastSample.current = at;
+        setSamples((current) => [...current, next.speed.now].slice(-72));
+      }
     } catch (err) {
       setError((err as Error).message);
     }
@@ -51,10 +60,32 @@ export function MissionControl({ onOpenList }: { onOpenList: () => void }) {
   };
 
   const queue = report?.queue;
+  // The ring fills against the busiest moment of the last two minutes (or the
+  // limit, when one is set), so it moves instead of sitting at 100%.
   const peak = useMemo(() => {
-    if (!report) return 1;
-    return Math.max(report.speed.now, report.speed.limit, 1);
-  }, [report]);
+    const highest = samples.reduce((best, value) => Math.max(best, value), 0);
+    return Math.max(highest, report?.speed.limit ?? 0, 1);
+  }, [samples, report]);
+
+  // A smooth polyline over the samples, scaled to the panel.
+  const spark = useMemo(() => {
+    if (samples.length < 2) return null;
+    const high = Math.max(...samples, 0);
+    const low = Math.min(...samples, high);
+    // A steady link would look like a flat block if the chart always started at
+    // zero, so the axis starts just under the quietest sample. The peak is
+    // printed under the chart, so nothing is hidden.
+    const floor = low > 0 ? low * 0.9 : 0;
+    const top = Math.max(high * 1.06, floor + 1);
+    const step = 100 / (samples.length - 1);
+    const y = (value: number) => (100 - ((value - floor) / (top - floor)) * 96).toFixed(2);
+    const points = samples.map((value, index) => `${(index * step).toFixed(2)},${y(value)}`);
+    return {
+      line: points.join(' '),
+      area: `0,100 ${points.join(' ')} 100,100`,
+      top: high,
+    };
+  }, [samples]);
 
   if (!report) {
     return (
@@ -321,6 +352,36 @@ export function MissionControl({ onOpenList }: { onOpenList: () => void }) {
             <Download size={13} /> Go to downloads
           </button>
         </div>
+
+        {/* Throughput over the last couple of minutes: the live map of the link. */}
+        <div className="panel mission-radar">
+          <div className="mission-head">
+            <span className="mission-label">Link radar · last 2 minutes</span>
+            <span className="hint-text">sampled every 2.5s</span>
+          </div>
+          {spark ? (
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="radar-chart" aria-hidden="true">
+              <defs>
+                <linearGradient id="radarFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.42" />
+                  <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+              <polygon points={spark.area} fill="url(#radarFill)" />
+              <polyline points={spark.line} fill="none" stroke="var(--accent)" strokeWidth="1.4" vectorEffect="non-scaling-stroke" />
+            </svg>
+          ) : (
+            <div className="hint-text">Watching the link — the first samples land within a few seconds.</div>
+          )}
+          <div className="radar-foot">
+            <span>
+              <i className="q-active" /> now {formatBytes(report.speed.now)}/s
+            </span>
+            <span>peak {spark ? `${formatBytes(spark.top)}/s` : '—'}</span>
+            <span>{samples.length} samples</span>
+          </div>
+        </div>
+
       </div>
     </div>
   );

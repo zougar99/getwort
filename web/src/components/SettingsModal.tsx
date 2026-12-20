@@ -13,6 +13,7 @@ import type {
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
 import { api } from '../api';
+import { AutoPilotCard } from './AutoPilotCard';
 import { SOUND_PACKS, previewCue } from '../sound';
 import { notificationPermission, requestNotificationPermission } from '../notify';
 import { LANGUAGES, useT } from '../i18n';
@@ -1587,6 +1588,8 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
             {section === 'automation' ? (
               <>
+                <AutoPilotCard />
+
                 <div className="settings-card">
                   <div className="card-title">Upload after finishing</div>
                   <Row

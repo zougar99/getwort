@@ -106,6 +106,7 @@ export interface Settings {
   apiToken: string;
   /** Short code the browser extension trades for the API token. */
   pairingCode: string;
+  pipelines?: Pipeline[];
   allowLan: boolean;
   uploadUrl: string;
   uploadUser: string;
