@@ -379,6 +379,11 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 
 ### Roadmap
 
+- A *Test* button per host in *Servers in use* (latency, range support) instead of only the counter
+- A usage calendar in Statistics: bytes per day and per host, not just the session total
+- Custom cue files: drop a short WAV next to the four built-in sets
+- A webhook that POSTs JSON when a download finishes, next to the shell command
+- A QR code in *Settings → Connection* so a phone can open LAN mode without typing the address
 - FTP/FTPS, and DASH (`.mpd`) on top of the HLS support
 - BitTorrent / magnet links
 - Native messaging host so the extension can run without a fixed port
