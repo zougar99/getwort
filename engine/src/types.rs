@@ -43,7 +43,7 @@ pub struct Segment {
     pub pos: u64,
 }
 
-/// Queue priority, lower runs first (aria2/AB Download Manager style).
+/// Queue priority, lower runs first.
 pub const PRIORITY_HIGH: u8 = 0;
 pub const PRIORITY_NORMAL: u8 = 1;
 pub const PRIORITY_LOW: u8 = 2;

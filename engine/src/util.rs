@@ -235,7 +235,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Coarse bucket used by the UI to group downloads (Gopeed/ABDM style).
+/// Coarse bucket used by the UI to group downloads.
 pub fn category_of(file_name: &str, content_type: Option<&str>) -> &'static str {
     let extension = std::path::Path::new(file_name)
         .extension()

@@ -2,7 +2,7 @@
 //!
 //! A pool of workers claims byte ranges out of a shared segment list. Idle
 //! workers *steal* the tail half of the largest remaining range, which is the
-//! IDM/aria2 behaviour: connections keep multiplying while the file is still
+//! Connections keep multiplying while the file is still
 //! big enough to share, and the plan stays balanced when the slowest host is
 //! the bottleneck.
 

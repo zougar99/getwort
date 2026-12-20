@@ -76,7 +76,7 @@ capped at 180 bytes. Collisions get ` (1)`, ` (2)`… like a browser.
 The plan is persisted, so a resume reuses exactly the same ranges; each segment
 tracks `{start, end, pos}` where `pos` is the next byte to write.
 
-The plan is only the **starting** shape of the work (aria2 / IDM style). Ranges
+The plan is only the **starting** shape of the work. Ranges
 live in a pool: `claim_from()` hands a worker the first range that nobody owns
 and has not been touched yet; when every range is already streaming, the worker
 **steals**: the largest remaining range is halved and the tail becomes new work
@@ -178,7 +178,7 @@ afforded and the worker would wait forever.
 
 Two limiters exist: one **global** (every worker of every download shares it) and
 one **per download** created on demand by `limiter_for(id, limit)` when the record
-carries its own `limit` (aria2's `--max-download-limit`). `0` disables a limiter;
+carries its own `limit`. `0` disables a limiter;
 changing a limit resets its bucket.
 
 ### 2.8 Finishing safely
@@ -332,7 +332,7 @@ adds CORS headers for `chrome-extension://`, `moz-extension://` and
   `/api/events` applies events to the state. `EventSource` reconnects on its own;
   the UI shows "Reconnecting…" when the engine goes away.
 - `App.tsx` — layout, drag & drop, paste, keyboard shortcuts.
-- **Settings** is a two-pane dialog modelled on Prism: a searchable section list
+- **Settings** is a two-pane dialog: a searchable section list
   (`SECTIONS` in `SettingsModal.tsx`, each with keywords so "proxy" finds
   *Connection*) on the left and grouped cards of rows on the right. Every control
   writes through `actions.updateSettings`, and sliders are debounced 320 ms so

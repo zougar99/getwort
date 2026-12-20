@@ -1797,12 +1797,10 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 </div>
 
                 <div className="settings-card">
-                  <div className="card-title">Credits</div>
+                  <div className="card-title">Built with</div>
                   <div className="card-note">
-                    Feature ideas borrowed from <b>aria2</b> (work stealing, mirrors, per-download limits),{' '}
-                    <b>Gopeed</b> (categories, API-first design), <b>AB Download Manager</b> (priorities, queues),{' '}
-                    <b>Motrix</b> (statistics) and <b>Prism</b> (this settings layout). The engine and UI are original
-                    work, MIT licensed. Built with axum, tokio, reqwest, serde and Tauri.
+                    One Rust engine (axum, tokio, reqwest, serde) and one React UI, wrapped in a thin Tauri shell —
+                    MIT licensed.
                   </div>
                 </div>
               </>

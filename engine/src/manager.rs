@@ -357,8 +357,8 @@ impl Shared {
             .as_deref()
             .map(|name| name.trim().is_empty())
             .unwrap_or(true);
-        // Auto-sort puts each file in a per-category folder (JDownloader/FDM
-        // style). Only when the user did not pick a folder themselves.
+        // Auto-sort puts each file in a per-category folder, but only when the
+        // user did not pick a folder themselves.
         let rule_dir = rule.is_some_and(|rule| !rule.dir.trim().is_empty());
         let dir = match (settings.auto_sort && !rule_dir, explicit_dir.is_some()) {
             (true, false) => {
@@ -861,7 +861,7 @@ impl Shared {
     }
 
     /// Speed limit that should be in force right now: the schedule window can
-    /// override the plain global limit (FDM-style "slow at night").
+    /// override the plain global limit ("slow at night").
     pub fn effective_speed_limit(&self) -> u64 {
         if self.turbo_until() > now_ms() {
             return 0;
@@ -1359,7 +1359,7 @@ impl Shared {
         }
     }
 
-    /// Watchdog (IDM/aria2 style): a download that stays under the configured
+    /// Watchdog: a download that stays under the configured
     /// rate for long enough is either paused or restarted from scratch.
     fn guard_low_speed(self: &Arc<Self>) {
         let settings = self.settings();
@@ -1442,7 +1442,7 @@ fn launch(candidates: Vec<(String, Vec<String>)>) {
 }
 
 /// Run the user's post-download command with the file in the environment
-/// (aria2's `--on-download-complete`, JDownloader's "run script").
+/// (the per-download completion hook).
 pub fn run_completion_command(command: &str, download: &Download) {
     let command = command.trim().to_string();
     if command.is_empty() {

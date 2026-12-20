@@ -2,7 +2,7 @@ import type { Download } from './types';
 import { fileKind, type FileKind } from './format';
 
 /**
- * Search syntax, borrowed from Gmail/aria2 GUIs. Everything is optional:
+ * Search syntax: a few `key:value` operators plus plain words. Everything is optional:
  *   status:active  type:video  host:github  size:>1gb  size:<200mb  ubuntu
  * Plain words still match the file name and the URL.
  */

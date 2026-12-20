@@ -24,7 +24,7 @@
 
 ## 🇲🇦 بالدارجة
 
-سلام! هاد المشروع هو **مدير تحميل كامل** (بحال [Prism](https://github.com/FortoGraphy/prism-download-manager))، و دابا كامل مكتوب بـ **Rust** — بلا Node.js فالتطبيق، و بلا Chromium داخل الباك.
+سلام! هاد المشروع هو **مدير تحميل كامل** مكتوب كامل بـ **Rust** من الفوق للتحت — بلا Node.js فالتطبيق، و بلا Chromium داخل الباك.
 
 | طبقة | التقنية | شنو كتدير |
 |---|---|---|
@@ -71,7 +71,7 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | ⚡ **حتى 32 اتصال** | كل ملف كيتقسم على segments، و الـ workers كيتسابقو: اللي كيخلص كياخد نص الـ segment لكبير (**work stealing**). |
 | ⏸ **Pause / Resume** | كيتوقف و كيكمل من نفس البلاصة، حتى إلا طفيت الحاسوب. |
 | 📋 **Queue b أولويات** | High / Normal / Low + حد ديال التحميلات اللي خدامين ف نفس الوقت. |
-| 🚦 **تحديد السرعة** | حد عام، و حد خاص بكل ملف بوحدو (`--max-download-limit` بحال aria2). |
+| 🚦 **تحديد السرعة** | حد عام، و حد خاص بكل ملف بوحدو. |
 | 🪞 **Mirrors** | تقدر تعطي نفس الملف من عند بزاف ديال السيرفرات؛ كيبدل بيناتهم إلا واحد طاح. |
 | 🗂 **Types** | تصفية حسب النوع (Video / Audio / Images / Archives / Documents / Programs…) |
 | 🧩 **Browser extension** | كليك يمين على أي لينك → "Download with GetWort"، و تقدر تخليها تحل محل دوانلودر ديال المتصفح. |
@@ -92,7 +92,7 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 
 ## English
 
-**GetWort** is a clean-room download manager in the spirit of Prism / IDM. The whole product is Rust on the backend and React on the frontend:
+**GetWort** is a self-contained download manager: Rust on the backend, React on the frontend, one binary that serves both:
 
 | Layer | Stack | What it does |
 |---|---|---|
@@ -131,7 +131,7 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 ### Features
 
 - **Up to 32 parallel connections** per file with **work stealing**: the initial ranges (never smaller than 512 KiB) are a pool, and a worker that runs out of work splits the largest remaining range in half, so slow ranges get help instead of holding the download back.
-- **Mirror sources per file** (aria2 style): add extra URLs for the same file; every retry rotates to the next source.
+- **Mirror sources per file**: add extra URLs for the same file; every retry rotates to the next source.
 - **Priorities** (high / normal / low) for the queue, plus a **per-download speed limit** on top of the global one.
 - **Pause / resume without losing bytes** — segment offsets are checkpointed to disk, `If-Range` protects against changed files.
 - **Queue with a concurrency limit**, ordered by priority then age; pause-all / resume-all, retry failed downloads.
@@ -261,7 +261,7 @@ The engine embeds `web/dist` at compile time, so after changing the UI either re
 
 The desktop app always binds to a free loopback port and stores state in the OS config directory.
 
-Settings live in `state.json` and are edited in a **two-pane dialog** (Prism-style): a searchable list of sections on the left — General, Appearance, Downloads, Rules, Watchers, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
+Settings live in `state.json` and are edited in a **two-pane dialog**: a searchable list of sections on the left — General, Appearance, Downloads, Rules, Watchers, Speed & queues, Connection, Scheduler, Automation, Browser integration, Data, Tools, About — and grouped cards on the right. Everything saves as you type or drag; there is no OK button. See `docs/screenshots/settings-automation.png` and `settings-search.png` for the automation and search states, and `settings-speed.png` / `settings-tools.png` / `settings-about.png` for the round-four additions.
 
 ### How it works
 
@@ -353,8 +353,6 @@ Unit tests cover filename sanitising, header parsing, segment planning and steal
 - S3 / object-storage uploads next to WebDAV
 - macOS packaging
 
-### Credits
+### License
 
-Design ideas and feature targets are inspired by [Prism](https://github.com/FortoGraphy/prism-download-manager) and the classic Internet Download Manager, and the feature set borrows from open-source download managers: [aria2](https://github.com/aria2/aria2) (work stealing, mirrors, per-download limits), [Gopeed](https://github.com/GopeedLab/gopeed) (categories, API-first design) and [AB Download Manager](https://github.com/amir1376/ab-download-manager) (priorities and queues). This implementation is original: one Rust engine, one React UI, a thin Tauri shell.
-
-MIT licensed — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
