@@ -73,10 +73,6 @@ async fn serve_file(State(file): State<Arc<TestFile>>, headers: HeaderMap) -> Re
         .unwrap()
 }
 
-async fn missing() -> StatusCode {
-    StatusCode::NOT_FOUND
-}
-
 async fn spawn_source(data: Vec<u8>, honor_ranges: bool) -> String {
     let file = Arc::new(TestFile { data, honor_ranges });
     let router = Router::new()
@@ -609,4 +605,146 @@ async fn the_worker_pool_covers_the_file_exactly_once() {
     assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mission_control_dna_and_autopilot_follow_a_finished_file() {
+    let data = payload(300_000);
+    let base = spawn_source(data, true).await;
+    let root = work_dir("mission");
+    let server = engine(&root).await;
+    let shared = server.shared.clone();
+    let target = work_dir("mission-out");
+    let client = reqwest::Client::new();
+
+    let record = add_download(
+        &shared,
+        format!("{base}/file.bin"),
+        &target,
+        4,
+        None,
+    );
+    assert!(wait_for(&shared, &record.id, Status::Completed).await);
+    assert!(wait_until(|| !shared.dna.lock().unwrap().entries.is_empty()).await);
+
+    // One call is enough for the whole Mission Control screen.
+    let mission = client
+        .get(format!("{}/api/mission", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(mission["queue"]["completed"], 1);
+    assert_eq!(mission["bytes"]["session"], 300_000);
+    assert_eq!(mission["dna"]["entries"], 1);
+    assert_eq!(mission["automation"]["pipelines"], 0);
+    assert!(mission["disk"]["free"].as_u64().unwrap() > 0);
+    assert!(mission["alerts"].is_array());
+
+    // File DNA: recorded on finish, hashed on demand, then verified.
+    let dna = client
+        .get(format!("{}/api/dna", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let entry = &dna["entries"][0];
+    assert_eq!(entry["fileName"], "file.bin");
+    // The host keeps its port here: it is the key the servers panel uses.
+    assert_eq!(entry["host"], base.trim_start_matches("http://"));
+    assert_eq!(entry["state"], "unknown");
+    assert!(entry["sha256"].is_null());
+
+    let verified = client
+        .post(format!("{}/api/dna/verify", server.url))
+        .json(&json!({ "id": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(verified["checked"], 1);
+    assert_eq!(verified["entries"][0]["state"], "ok");
+    assert_eq!(verified["entries"][0]["sha256"].as_str().unwrap().len(), 64);
+
+    // AutoPilot: save a pipeline, run it by hand, watch the file move.
+    let pipeline = json!({
+        "id": "p1",
+        "name": "File the bins",
+        "enabled": true,
+        "extensions": ["bin"],
+        "hosts": [],
+        "minSize": 0,
+        "steps": [
+            { "kind": "verify", "value": "" },
+            { "kind": "rename", "value": "kept-" }
+        ]
+    });
+    let saved = client
+        .patch(format!("{}/api/settings", server.url))
+        .json(&json!({ "pipelines": [pipeline] }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["settings"]["pipelines"][0]["name"], "File the bins");
+
+    let listed = client
+        .get(format!("{}/api/pipelines", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(listed["pipelines"].as_array().unwrap().len(), 1);
+    assert!(listed["templates"].as_array().unwrap().len() >= 3);
+
+    let ran = client
+        .post(format!("{}/api/pipelines/run", server.url))
+        .json(&json!({ "pipelineId": "p1", "downloadId": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(ran["outcome"], "ok");
+    assert!(target.join("kept-file.bin").exists(), "rename should have run");
+    assert!(!target.join("file.bin").exists());
+
+    // The record followed the file, so a second verify still says `ok`.
+    let moved = shared.get(&record.id).expect("the download is still there");
+    assert_eq!(moved.file_name, "kept-file.bin");
+    let again = client
+        .post(format!("{}/api/dna/verify", server.url))
+        .json(&json!({ "id": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(again["entries"][0]["state"], "ok");
+
+    let runs = client
+        .get(format!("{}/api/pipelines/runs", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(runs["runs"][0]["pipelineName"], "File the bins");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&target);
 }

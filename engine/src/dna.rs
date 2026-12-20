@@ -319,7 +319,10 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let missing = dna.verify("x", 13).unwrap();
         assert_eq!(missing.state, DnaState::Missing);
-        assert_eq!(dna.summary(), (1, 1, 1));
+        // `missing` is the newer, worse verdict: it replaces `changed` rather
+        // than being counted twice (one file, one state).
+        assert_eq!(dna.summary(), (1, 1, 0));
+        assert_eq!(missing.versions, 1, "the change is still on record");
 
         assert!(dna.verify("nobody", 14).is_err());
         let _ = fs::remove_dir_all(&dir);

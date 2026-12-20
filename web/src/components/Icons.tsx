@@ -293,6 +293,23 @@ export const File = (p: Props) => (
   </Svg>
 );
 
+export const Radar = (p: Props) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <circle cx="12" cy="12" r="5" />
+    <circle cx="12" cy="12" r="1.4" />
+    <path d="M12 12 19 6.5" />
+  </Svg>
+);
+
+export const Dna = (p: Props) => (
+  <Svg {...p}>
+    <path d="M8 3c0 6 8 6 8 12M16 3c0 6-8 6-8 12" />
+    <path d="M8 21c0-2 8-2 8-4M16 21c0-2-8-2-8-4" />
+    <path d="M9.4 7h5.2M9.4 17h5.2" />
+  </Svg>
+);
+
 export const Sparkle = (p: Props) => (
   <Svg {...p}>
     <path d="M12 3.5 13.7 9l5.5 1.7-5.5 1.7L12 18l-1.7-5.6L4.8 10.7 10.3 9Z" />

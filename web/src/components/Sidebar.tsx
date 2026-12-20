@@ -17,6 +17,7 @@ import {
   Logo,
   Pause,
   Plus,
+  Radar,
   Settings,
   Sparkle,
   Video,
@@ -24,8 +25,8 @@ import {
 } from './Icons';
 
 interface Props {
-  view: 'list' | 'stats' | 'finished';
-  onView: (view: 'list' | 'stats' | 'finished') => void;
+  view: 'list' | 'stats' | 'finished' | 'mission';
+  onView: (view: 'list' | 'stats' | 'finished' | 'mission') => void;
   filter: Filter;
   onFilter: (filter: Filter) => void;
   category: FileKind | null;
@@ -130,6 +131,16 @@ export function Sidebar({
             </button>
           );
         })}
+
+        <button
+          className={`nav-item${view === 'mission' ? ' active' : ''}`}
+          onClick={() => onView('mission')}
+          aria-current={view === 'mission' ? 'page' : undefined}
+          type="button"
+        >
+          <Radar size={16} />
+          <span>{t('nav.mission')}</span>
+        </button>
 
         <button
           className={`nav-item${view === 'finished' ? ' active' : ''}`}

@@ -131,6 +131,74 @@ export interface HostBudget {
   probeAfter?: number;
 }
 
+export interface DnaEntry {
+  id: string;
+  fileName: string;
+  dir: string;
+  path: string;
+  url: string;
+  host: string;
+  size: number;
+  sha256: string | null;
+  state: 'unknown' | 'ok' | 'changed' | 'missing';
+  checkedAt: number | null;
+  recordedAt: number;
+  versions: number;
+  expected: string | null;
+}
+
+export interface DnaReport {
+  entries: DnaEntry[];
+  total: number;
+  missing: number;
+  changed: number;
+}
+
+export interface PipelineStep {
+  kind: 'verify' | 'rename' | 'move' | 'extract' | 'notify' | 'command';
+  value: string;
+}
+
+export interface Pipeline {
+  id: string;
+  name: string;
+  enabled: boolean;
+  extensions: string[];
+  hosts: string[];
+  minSize: number;
+  steps: PipelineStep[];
+}
+
+export interface PipelineTemplate {
+  id: string;
+  name: string;
+  description: string;
+  extensions?: string[];
+  steps: PipelineStep[];
+}
+
+export interface PilotRun {
+  pipeline: string;
+  pipelineName: string;
+  fileName: string;
+  at: number;
+  outcome: 'ok' | 'partial' | 'error';
+  lines: string[];
+}
+
+export interface MissionReport {
+  queue: { active: number; queued: number; paused: number; failed: number; completed: number; total: number };
+  speed: { now: number; limit: number };
+  bytes: { session: number; allTime: number; today: number };
+  hosts: HostBudget[];
+  hostsTotal: number;
+  disk: { free: number; total: number; floor: number };
+  dna: { entries: number; missing: number; changed: number };
+  automation: { pipelines: number; enabled: number; lastRun: PilotRun | null };
+  alerts: { level: 'warn' | 'error'; text: string; downloadId?: string; dnaId?: string }[];
+  uptime: number;
+}
+
 export interface NativeStatus {
   host: string;
   binary: string;

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { HistoryEntry, HistoryReport } from '../types';
+import type { DnaEntry, HistoryEntry, HistoryReport } from '../types';
 import { api } from '../api';
 import { actions, pushToast } from '../store';
 import { formatBytes, formatDuration, formatSpeed, timeAgo } from '../format';
-import { Check, Clock, Copy, Download, FolderOpen, HardDrive, Trash } from './Icons';
+import { Check, Clock, Copy, Dna, Download, FolderOpen, HardDrive, Trash } from './Icons';
 
 /**
  * Everything that finished, not just the last toast: the engine keeps a capped
@@ -12,6 +12,9 @@ import { Check, Clock, Copy, Download, FolderOpen, HardDrive, Trash } from './Ic
  */
 export function FinishedPage() {
   const [report, setReport] = useState<HistoryReport | null>(null);
+  /** download id → what File DNA knows about the file, if anything. */
+  const [dna, setDna] = useState<Record<string, DnaEntry>>({});
+  const [hashing, setHashing] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -26,12 +29,49 @@ export function FinishedPage() {
       }
     };
     void load();
+    const loadDna = async () => {
+      try {
+        const next = await api.dna();
+        if (!alive) return;
+        const map: Record<string, DnaEntry> = {};
+        for (const entry of next.entries) map[entry.id] = entry;
+        setDna(map);
+      } catch {
+        /* DNA is a bonus: the page works without it */
+      }
+    };
+    void loadDna();
     const timer = window.setInterval(() => void load(), 10_000);
+    const dnaTimer = window.setInterval(() => void loadDna(), 20_000);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      window.clearInterval(dnaTimer);
     };
   }, []);
+
+  const verify = async (id: string, fileName: string) => {
+    setHashing(id);
+    try {
+      const result = await api.verifyDna(id);
+      const entry = result.entries[0];
+      if (entry) setDna((current) => ({ ...current, [entry.id]: entry }));
+      pushToast(
+        entry
+          ? entry.state === 'ok'
+            ? `${fileName} still matches its hash`
+            : entry.state === 'missing'
+              ? `${fileName} is no longer there`
+              : `${fileName} changed on disk`
+          : 'Nothing to check',
+        entry && entry.state === 'ok' ? 'success' : 'info',
+      );
+    } catch (error) {
+      pushToast((error as Error).message, 'error');
+    } finally {
+      setHashing(null);
+    }
+  };
 
   const entries = useMemo(() => {
     const rows = report?.entries ?? [];
@@ -131,6 +171,7 @@ export function FinishedPage() {
             <span role="columnheader">Took</span>
             <span role="columnheader">Average</span>
             <span role="columnheader">Finished</span>
+            <span role="columnheader">DNA</span>
             <span role="columnheader" />
           </div>
           {entries.map((entry) => (
@@ -139,6 +180,7 @@ export function FinishedPage() {
                 <b title={entry.fileName}>{entry.fileName}</b>
                 <small className="mono">
                   {entry.host || 'local'} · {entry.verified ? 'checksum verified' : entry.checksum ? 'checksum set' : 'no checksum'}
+                  {dna[entry.id]?.sha256 ? ` · ${dna[entry.id].sha256!.slice(0, 8)}` : ''}
                 </small>
               </span>
               <span className="mono" role="cell">
@@ -152,6 +194,38 @@ export function FinishedPage() {
               </span>
               <span className="hint-text" role="cell">
                 {timeAgo(entry.completedAt)}
+              </span>
+              <span className="finished-dna" role="cell">
+                {(() => {
+                  const known = dna[entry.id];
+                  const state = known?.state ?? 'unknown';
+                  const label =
+                    state === 'ok'
+                      ? 'verified'
+                      : state === 'changed'
+                        ? 'changed'
+                        : state === 'missing'
+                          ? 'missing'
+                          : known?.sha256
+                            ? 'hashed'
+                            : 'not hashed';
+                  return (
+                    <button
+                      type="button"
+                      className={`dna-chip ${state}`}
+                      title={
+                        known?.sha256
+                          ? `sha256 ${known.sha256}\nchecked ${timeAgo(known.checkedAt ?? 0)}`
+                          : 'File DNA: no hash recorded yet — click to check this file'
+                      }
+                      disabled={hashing === entry.id}
+                      onClick={() => void verify(entry.id, entry.fileName)}
+                    >
+                      <Dna size={12} />
+                      {hashing === entry.id ? 'hashing…' : label}
+                    </button>
+                  );
+                })()}
               </span>
               <span className="finished-tools" role="cell">
                 <button

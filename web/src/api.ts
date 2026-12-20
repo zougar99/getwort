@@ -5,8 +5,14 @@ import type {
   HostsReport,
   LinkCheck,
   LogLine,
+  MissionReport,
+  DnaReport,
+  DnaEntry,
   NativeInstallReport,
   NativeStatus,
+  Pipeline,
+  PipelineTemplate,
+  PilotRun,
   Settings,
   Stats,
   StatsReport,
@@ -169,6 +175,33 @@ export const api = {
   testWebhook: () => request<WebhookResult>('/api/webhook/test', { method: 'POST', body: '{}' }),
 
   hosts: () => request<HostsReport>('/api/hosts'),
+
+  mission: () => request<MissionReport>('/api/mission'),
+
+  dna: () => request<DnaReport>('/api/dna'),
+
+  verifyDna: (id?: string) =>
+    request<{ checked: number; entries: DnaEntry[] }>('/api/dna/verify', {
+      method: 'POST',
+      body: JSON.stringify(id ? { id } : {}),
+    }),
+
+  pipelines: () =>
+    request<{ pipelines: Pipeline[]; templates: PipelineTemplate[] }>('/api/pipelines'),
+
+  savePipelines: (pipelines: Pipeline[]) =>
+    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ pipelines }),
+    }),
+
+  runPipeline: (pipelineId: string, downloadId?: string) =>
+    request<PilotRun>('/api/pipelines/run', {
+      method: 'POST',
+      body: JSON.stringify({ pipelineId, downloadId }),
+    }),
+
+  pipelineRuns: () => request<{ runs: PilotRun[] }>('/api/pipelines/runs'),
 
   native: () => request<NativeStatus>('/api/native'),
 
