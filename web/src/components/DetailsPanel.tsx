@@ -3,8 +3,10 @@ import type { Download } from '../types';
 import {
   formatBytes,
   formatEta,
+  formatLimit,
   formatSpeed,
   hostOf,
+  priorityLabel,
   progressOf,
   statusLabel,
 } from '../format';
@@ -235,6 +237,45 @@ export function DetailsPanel({ download, onClose, onRemove }: Props) {
 
         <div className="panel">
           <div className="panel-title">
+            <span>Queue &amp; speed</span>
+            <span className="value">{priorityLabel(download.priority)}</span>
+          </div>
+          <div className="segmented" role="radiogroup" aria-label="Priority" style={{ marginBottom: 10 }}>
+            {[0, 1, 2].map((value) => (
+              <button
+                key={value}
+                className={(download.priority ?? 1) === value ? 'active' : ''}
+                onClick={() => void actions.setPriority(download.id, value)}
+                role="radio"
+                aria-checked={(download.priority ?? 1) === value}
+                type="button"
+              >
+                {value === 0 ? 'High' : value === 1 ? 'Normal' : 'Low'}
+              </button>
+            ))}
+          </div>
+          <div className="input-row">
+            <input
+              className="input mono"
+              inputMode="decimal"
+              defaultValue={download.limit ? (download.limit / 1048576).toFixed(1) : ''}
+              placeholder="Global"
+              aria-label="Per-download speed limit in MB/s"
+              style={{ maxWidth: 110 }}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter') return;
+                const value = Number((event.target as HTMLInputElement).value.replace(',', '.'));
+                void actions.setLimit(download.id, Number.isFinite(value) && value > 0 ? Math.round(value * 1048576) : 0);
+              }}
+            />
+            <span className="hint-text" style={{ alignSelf: 'center' }}>
+              MB/s for this file — {download.limit ? formatLimit(download.limit) : 'global limit'}
+            </span>
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="panel-title">
             <span>Overview</span>
           </div>
           <dl className="detail-list">
@@ -249,6 +290,18 @@ export function DetailsPanel({ download, onClose, onRemove }: Props) {
             <div>
               <dt>Remaining</dt>
               <dd>{done ? '—' : formatEta(download.eta)}</dd>
+            </div>
+            <div>
+              <dt>Category</dt>
+              <dd>{download.category ? download.category : '—'}</dd>
+            </div>
+            <div>
+              <dt>Sources</dt>
+              <dd>{download.urls && download.urls.length > 1 ? `${download.urls.length} mirrors` : '1'}</dd>
+            </div>
+            <div>
+              <dt>Priority</dt>
+              <dd>{priorityLabel(download.priority)}</dd>
             </div>
             <div>
               <dt>Resumable</dt>

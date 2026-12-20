@@ -171,6 +171,9 @@ export const actions = {
   start: (id: string) => guard(() => api.action(id, 'start')),
   open: (id: string) => guard(() => api.action(id, 'open')),
   reveal: (id: string) => guard(() => api.action(id, 'reveal')),
+  setPriority: (id: string, value: number) => guard(() => api.action(id, 'priority', { value })),
+  setLimit: (id: string, value: number) => guard(() => api.action(id, 'limit', { value })),
+
   cancel: (id: string) => guard(() => api.remove(id)),
   remove: (id: string) => guard(() => api.remove(id)),
   removeWithFile: (id: string) => guard(() => api.remove(id, true)),

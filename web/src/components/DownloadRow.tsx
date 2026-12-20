@@ -1,5 +1,5 @@
 import type { Download } from '../types';
-import { formatBytes, formatEta, formatSpeed, fileKind, hostOf, progressOf, statusLabel, timeAgo } from '../format';
+import { formatBytes, formatEta, formatLimit, formatSpeed, fileKind, hostOf, priorityLabel, progressOf, statusLabel, timeAgo } from '../format';
 import { actions } from '../store';
 import {
   App as AppIcon,
@@ -140,6 +140,28 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
           </span>
           <i className="sep" />
           {meta}
+          {download.priority === 0 ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip hi" title="High priority">{priorityLabel(0)}</span>
+            </>
+          ) : null}
+          {download.limit ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip" title="This download has its own speed limit">
+                {formatLimit(download.limit)}
+              </span>
+            </>
+          ) : null}
+          {download.urls && download.urls.length > 1 ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip" title="Extra sources are tried when the first one fails">
+                {download.urls.length}×
+              </span>
+            </>
+          ) : null}
         </div>
         <div className="row-progress" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
           <div className="row-progress-fill" style={{ width: `${Math.max(percent, download.size ? 0 : 0)}%` }} />

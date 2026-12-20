@@ -1,21 +1,32 @@
 import type { Filter, Stats, SystemInfo } from '../types';
-import { formatBytes } from '../format';
+import type { FileKind } from '../format';
+import { CATEGORY_LABELS, formatBytes } from '../format';
 import {
   Alert,
+  App as AppIcon,
+  Archive,
+  Audio,
   Check,
   Clock,
+  Document,
   Download,
+  File,
   HardDrive,
+  Image as ImageIcon,
   Logo,
   Pause,
   Plus,
   Settings,
+  Video,
   Zap,
 } from './Icons';
 
 interface Props {
   filter: Filter;
   onFilter: (filter: Filter) => void;
+  category: FileKind | null;
+  onCategory: (kind: FileKind | null) => void;
+  categories: { kind: FileKind; count: number }[];
   stats: Stats;
   system: SystemInfo | null;
   connected: boolean;
@@ -32,7 +43,29 @@ const ITEMS: { id: Filter; label: string; icon: typeof Download; count: (stats: 
   { id: 'failed', label: 'Failed', icon: Alert, count: (stats) => stats.failed },
 ];
 
-export function Sidebar({ filter, onFilter, stats, system, connected, onAdd, onSettings }: Props) {
+const CATEGORY_ICONS: Record<FileKind, typeof Download> = {
+  video: Video,
+  audio: Audio,
+  image: ImageIcon,
+  archive: Archive,
+  document: Document,
+  code: File,
+  app: AppIcon,
+  file: File,
+};
+
+export function Sidebar({
+  filter,
+  onFilter,
+  category,
+  onCategory,
+  categories,
+  stats,
+  system,
+  connected,
+  onAdd,
+  onSettings,
+}: Props) {
   const used = system && system.totalDisk > 0 ? 1 - system.freeDisk / system.totalDisk : 0;
 
   return (
@@ -60,12 +93,15 @@ export function Sidebar({ filter, onFilter, stats, system, connected, onAdd, onS
         {ITEMS.map((item) => {
           const Icon = item.icon;
           const count = item.count(stats);
-          const active = filter === item.id;
+          const active = filter === item.id && category === null;
           return (
             <button
               key={item.id}
               className={`nav-item${active ? ' active' : ''}`}
-              onClick={() => onFilter(item.id)}
+              onClick={() => {
+                onCategory(null);
+                onFilter(item.id);
+              }}
               aria-current={active ? 'page' : undefined}
               type="button"
             >
@@ -75,6 +111,31 @@ export function Sidebar({ filter, onFilter, stats, system, connected, onAdd, onS
             </button>
           );
         })}
+
+        {categories.length > 0 ? (
+          <>
+            <div className="nav-label" style={{ marginTop: 14 }}>
+              Types
+            </div>
+            {categories.map((entry) => {
+              const Icon = CATEGORY_ICONS[entry.kind] ?? File;
+              const active = category === entry.kind;
+              return (
+                <button
+                  key={entry.kind}
+                  className={`nav-item${active ? ' active' : ''}`}
+                  onClick={() => onCategory(active ? null : entry.kind)}
+                  aria-current={active ? 'page' : undefined}
+                  type="button"
+                >
+                  <Icon size={16} />
+                  <span>{CATEGORY_LABELS[entry.kind]}</span>
+                  <span className="nav-count">{entry.count}</span>
+                </button>
+              );
+            })}
+          </>
+        ) : null}
       </nav>
 
       <div className="storage-card">

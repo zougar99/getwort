@@ -4,6 +4,7 @@ import { actions, pushToast } from '../store';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
 import { Download, Folder, Link, Sliders } from './Icons';
+import { PRIORITY_LABELS } from '../format';
 
 interface Props {
   settings: Settings;
@@ -18,6 +19,9 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
   const [connections, setConnections] = useState(settings.connections);
   const [checksum, setChecksum] = useState('');
   const [advanced, setAdvanced] = useState(false);
+  const [priority, setPriority] = useState(1);
+  const [limitMb, setLimitMb] = useState('');
+  const [mirrorText, setMirrorText] = useState('');
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -34,6 +38,15 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
     return result;
   }, [text]);
 
+  const mirrors = useMemo(
+    () =>
+      mirrorText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /^https?:\/\//i.test(line) && !urls.includes(line)),
+    [mirrorText, urls],
+  );
+
   const invalid = text.trim().length > 0 && urls.length === 0;
 
   useEffect(() => {
@@ -43,12 +56,16 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
   const submit = async () => {
     if (urls.length === 0 || busy) return;
     setBusy(true);
+    const parsedLimit = Number(limitMb.replace(',', '.'));
     const result = await actions.add({
       urls,
       dir,
       connections,
       checksum: checksum.trim() || undefined,
       fileName: urls.length === 1 ? fileName.trim() || undefined : undefined,
+      priority,
+      limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.round(parsedLimit * 1048576) : undefined,
+      mirrors: urls.length === 1 && mirrors.length > 0 ? mirrors : undefined,
     });
     setBusy(false);
     if (result && result.added.length > 0) onClose();
@@ -180,6 +197,63 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
                 <span className="slider-value">{connections}×</span>
               </div>
             </div>
+
+            <div className="field">
+              <div className="label">
+                Queue priority
+                <span className="hint">high runs before everything else</span>
+              </div>
+              <div className="segmented" role="radiogroup" aria-label="Priority">
+                {[0, 1, 2].map((value) => (
+                  <button
+                    key={value}
+                    className={priority === value ? 'active' : ''}
+                    onClick={() => setPriority(value)}
+                    role="radio"
+                    aria-checked={priority === value}
+                    type="button"
+                  >
+                    {PRIORITY_LABELS[value]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field">
+              <div className="label">
+                Speed limit for this download
+                <span className="hint">MB/s, empty = global limit</span>
+              </div>
+              <div className="input-row">
+                <input
+                  className="input mono"
+                  inputMode="decimal"
+                  placeholder="0.0"
+                  value={limitMb}
+                  onChange={(event) => setLimitMb(event.target.value)}
+                  style={{ maxWidth: 120 }}
+                  aria-label="Per-download speed limit"
+                />
+                <span className="hint-text" style={{ alignSelf: 'center' }}>MB/s</span>
+              </div>
+            </div>
+
+            {urls.length === 1 ? (
+              <div className="field">
+                <div className="label">
+                  Alternative sources
+                  <span className="hint">one mirror per line, tried in order</span>
+                </div>
+                <textarea
+                  className="textarea mono"
+                  spellCheck={false}
+                  rows={2}
+                  placeholder="https://mirror.example.com/same-file.iso"
+                  value={mirrorText}
+                  onChange={(event) => setMirrorText(event.target.value)}
+                />
+              </div>
+            ) : null}
 
             <div className="field">
               <div className="label">

@@ -18,6 +18,15 @@ export interface Segment {
 export interface Download {
   id: string;
   url: string;
+  /** Every source for this file; `urls[0]` is the one that was pasted. */
+  urls?: string[];
+  /** Server-side bucket: video, audio, image, archive, document, program, other. */
+  category?: string;
+  /** 0 = high, 1 = normal, 2 = low. */
+  priority?: number;
+  /** Per-download ceiling in bytes/second; 0 means "use the global limit". */
+  limit?: number;
+  maxRetries?: number;
   finalUrl?: string;
   fileName: string;
   dir: string;

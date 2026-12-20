@@ -33,6 +33,11 @@ export interface AddPayload {
   checksum?: string;
   checksumType?: 'sha256' | 'sha1' | 'md5';
   start?: boolean;
+  /** Extra sources tried when the first one fails. */
+  mirrors?: string[];
+  priority?: number;
+  limit?: number;
+  maxRetries?: number;
 }
 
 export interface BrowseResult {
@@ -51,10 +56,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  action: (id: string, action: string) =>
+  action: (id: string, action: string, extra?: Record<string, unknown>) =>
     request<{ ok: true; download: Download | null }>(`/api/downloads/${id}/action`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ ...extra, action }),
     }),
 
   remove: (id: string, deleteFile = false) =>

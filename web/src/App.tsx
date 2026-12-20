@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Download, Filter, Stats } from './types';
+import { CATEGORY_LABELS, fileKind, type FileKind } from './format';
 import { actions, connect, refresh, useApp } from './store';
 import { AddDownloadModal } from './components/AddDownloadModal';
 import { DetailsPanel } from './components/DetailsPanel';
@@ -27,6 +28,7 @@ function computeStats(downloads: Download[]): Stats {
 export default function App() {
   const { downloads, settings, system, connected, ready } = useApp();
   const [filter, setFilter] = useState<Filter>('all');
+  const [category, setCategory] = useState<FileKind | null>(null);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<SortKey>('newest');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -63,10 +65,23 @@ export default function App() {
 
   const stats = useMemo(() => computeStats(downloads), [downloads]);
 
+  const categories = useMemo(() => {
+    const counts = new Map<FileKind, number>();
+    for (const download of downloads) {
+      const kind = fileKind(download.fileName, download.contentType);
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([kind, count]) => ({ kind, count }))
+      .sort((a, b) => b.count - a.count);
+  }, [downloads]);
+
   const filtered = useMemo(() => {
     let list = downloads;
     if (filter === 'active') list = list.filter((d) => d.status === 'downloading' || d.status === 'probing');
     else if (filter !== 'all') list = list.filter((d) => d.status === filter);
+
+    if (category) list = list.filter((d) => fileKind(d.fileName, d.contentType) === category);
 
     const needle = query.trim().toLowerCase();
     if (needle) {
@@ -97,7 +112,7 @@ export default function App() {
         sorted.sort((a, b) => b.createdAt - a.createdAt);
     }
     return sorted;
-  }, [downloads, filter, query, sort]);
+  }, [downloads, filter, category, query, sort]);
 
   const selected = useMemo(
     () => downloads.find((d) => d.id === selectedId) ?? null,
@@ -213,6 +228,9 @@ export default function App() {
         <Sidebar
           filter={filter}
           onFilter={setFilter}
+          category={category}
+          onCategory={setCategory}
+          categories={categories}
           stats={stats}
           system={system}
           connected={connected}
@@ -223,6 +241,7 @@ export default function App() {
         <main className="main">
           <Toolbar
             filter={filter}
+            categoryLabel={category ? CATEGORY_LABELS[category] : null}
             stats={stats}
             total={filtered.length}
             query={query}

@@ -49,6 +49,27 @@ export function timeAgo(timestamp: number): string {
   return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+export const PRIORITY_LABELS: Record<number, string> = {
+  0: 'High',
+  1: 'Normal',
+  2: 'Low',
+};
+
+export function priorityLabel(priority: number | undefined): string {
+  return PRIORITY_LABELS[priority ?? 1] ?? 'Normal';
+}
+
+export const CATEGORY_LABELS: Record<FileKind, string> = {
+  video: 'Video',
+  audio: 'Audio',
+  image: 'Images',
+  archive: 'Archives',
+  document: 'Documents',
+  code: 'Code',
+  app: 'Programs',
+  file: 'Other',
+};
+
 export type FileKind = 'archive' | 'video' | 'audio' | 'image' | 'document' | 'code' | 'app' | 'file';
 
 export function fileKind(fileName: string, contentType?: string): FileKind {

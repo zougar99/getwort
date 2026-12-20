@@ -26,6 +26,7 @@ const SORT_ORDER: SortKey[] = ['newest', 'oldest', 'name', 'size', 'progress'];
 
 interface Props {
   filter: Filter;
+  categoryLabel: string | null;
   stats: Stats;
   total: number;
   query: string;
@@ -40,6 +41,7 @@ interface Props {
 
 export function Toolbar({
   filter,
+  categoryLabel,
   stats,
   total,
   query,
@@ -78,7 +80,7 @@ export function Toolbar({
     <header className="topbar">
       <div className="page-head">
         <h1 className="page-title">
-          {TITLES[filter]}
+          {categoryLabel ?? TITLES[filter]}
           <span className="count">{total}</span>
         </h1>
         <span className="page-sub">{subtitle}</span>
