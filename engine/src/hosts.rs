@@ -80,7 +80,7 @@ impl HostLimits {
 
     /// `0` clears the cap.
     pub fn set_cap(&self, cap: u32) {
-        let value = if cap == 0 { UNLIMITED } else { usize::from(cap) };
+        let value = if cap == 0 { UNLIMITED } else { cap as usize };
         self.cap.store(value, Ordering::Release);
         self.changed.notify_waiters();
     }
@@ -117,19 +117,22 @@ impl HostLimits {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            let mut granted = false;
             {
                 let mut table = self.inner.lock().expect("host limit lock");
                 let entry = table.entry(host.to_string()).or_default();
                 let limit = self.effective_limit(entry);
                 if entry.active < limit {
                     entry.active += 1;
-                    drop(table);
-                    self.granted.fetch_add(1, Ordering::Relaxed);
-                    return HostPermit {
-                        limits: self.clone(),
-                        host: host.to_string(),
-                    };
+                    granted = true;
                 }
+            }
+            if granted {
+                self.granted.fetch_add(1, Ordering::Relaxed);
+                return HostPermit {
+                    limits: self.clone(),
+                    host: host.to_string(),
+                };
             }
 
             self.waits.fetch_add(1, Ordering::Relaxed);
