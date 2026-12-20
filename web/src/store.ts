@@ -1,0 +1,195 @@
+import { useSyncExternalStore } from 'react';
+import { api, type AddPayload } from './api';
+import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
+
+export interface AppState {
+  downloads: Download[];
+  settings: Settings | null;
+  system: SystemInfo | null;
+  connected: boolean;
+  ready: boolean;
+  toasts: Toast[];
+}
+
+let state: AppState = {
+  downloads: [],
+  settings: null,
+  system: null,
+  connected: false,
+  ready: false,
+  toasts: [],
+};
+
+const listeners = new Set<() => void>();
+let source: EventSource | null = null;
+let toastCounter = 0;
+
+function set(patch: Partial<AppState>): void {
+  state = { ...state, ...patch };
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useApp(): AppState {
+  return useSyncExternalStore(subscribe, () => state, () => state);
+}
+
+export function getState(): AppState {
+  return state;
+}
+
+// --------------------------------------------------------------------- toasts
+
+export function pushToast(message: string, level: Toast['level'] = 'info'): void {
+  const id = `toast-${(toastCounter += 1)}`;
+  const toast: Toast = { id, level, message };
+  set({ toasts: [...state.toasts, toast].slice(-4) });
+  window.setTimeout(() => dismissToast(id), level === 'error' ? 7000 : 4200);
+}
+
+export function dismissToast(id: string): void {
+  set({ toasts: state.toasts.filter((t) => t.id !== id) });
+}
+
+// ------------------------------------------------------------------ downloads
+
+function upsert(download: Download): void {
+  const index = state.downloads.findIndex((d) => d.id === download.id);
+  const next = [...state.downloads];
+  if (index === -1) next.unshift(download);
+  else next[index] = download;
+  next.sort((a, b) => b.createdAt - a.createdAt);
+  set({ downloads: next });
+}
+
+function applyEvent(event: ServerEvent): void {
+  switch (event.type) {
+    case 'hello':
+      set({
+        downloads: [...event.downloads].sort((a, b) => b.createdAt - a.createdAt),
+        settings: event.settings,
+        system: event.system,
+        connected: true,
+        ready: true,
+      });
+      break;
+    case 'download':
+      upsert(event.download);
+      break;
+    case 'removed':
+      set({ downloads: state.downloads.filter((d) => d.id !== event.id) });
+      break;
+    case 'settings':
+      set({ settings: event.settings });
+      break;
+    case 'toast':
+      pushToast(event.message, event.level);
+      break;
+    default:
+      break;
+  }
+}
+
+export async function refresh(): Promise<void> {
+  try {
+    const snapshot = await api.state();
+    set({
+      downloads: [...snapshot.downloads].sort((a, b) => b.createdAt - a.createdAt),
+      settings: snapshot.settings,
+      system: snapshot.system,
+      ready: true,
+    });
+  } catch (err) {
+    pushToast((err as Error).message, 'error');
+  }
+}
+
+/** Live updates over Server-Sent Events; EventSource reconnects on its own. */
+export function connect(): () => void {
+  if (source) return () => undefined;
+  source = new EventSource('/api/events');
+
+  source.onopen = () => set({ connected: true });
+
+  source.onmessage = (message) => {
+    try {
+      applyEvent(JSON.parse(message.data) as ServerEvent);
+    } catch {
+      /* ignore malformed frame */
+    }
+  };
+
+  source.onerror = () => {
+    set({ connected: false });
+  };
+
+  // System stats (free disk) are not part of the event stream.
+  const statsTimer = window.setInterval(async () => {
+    try {
+      const system = await api.state().then((s) => s.system);
+      if (system) set({ system });
+    } catch {
+      /* server offline */
+    }
+  }, 15_000);
+
+  return () => {
+    window.clearInterval(statsTimer);
+    source?.close();
+    source = null;
+  };
+}
+
+// ------------------------------------------------------------------- actions
+
+async function guard<T>(work: () => Promise<T>): Promise<T | null> {
+  try {
+    return await work();
+  } catch (err) {
+    pushToast((err as Error).message, 'error');
+    return null;
+  }
+}
+
+export const actions = {
+  add: (payload: AddPayload) =>
+    guard(async () => {
+      const result = await api.add(payload);
+      for (const error of result.errors) pushToast(`${error.url}: ${error.error}`, 'error');
+      if (result.added.length === 1) pushToast(`Added ${result.added[0]!.fileName}`, 'success');
+      else if (result.added.length > 1) pushToast(`Added ${result.added.length} downloads`, 'success');
+      return result;
+    }),
+
+  pause: (id: string) => guard(() => api.action(id, 'pause')),
+  resume: (id: string) => guard(() => api.action(id, 'resume')),
+  retry: (id: string) => guard(() => api.action(id, 'retry')),
+  start: (id: string) => guard(() => api.action(id, 'start')),
+  open: (id: string) => guard(() => api.action(id, 'open')),
+  reveal: (id: string) => guard(() => api.action(id, 'reveal')),
+  cancel: (id: string) => guard(() => api.remove(id)),
+  remove: (id: string) => guard(() => api.remove(id)),
+  removeWithFile: (id: string) => guard(() => api.remove(id, true)),
+
+  toggle: (download: Download) => {
+    if (download.status === 'downloading' || download.status === 'probing') return actions.pause(download.id);
+    if (download.status === 'queued') return actions.pause(download.id);
+    if (download.status === 'completed') return actions.reveal(download.id);
+    return actions.resume(download.id);
+  },
+
+  pauseAll: () => guard(() => api.bulk('pause-all')),
+  resumeAll: () => guard(() => api.bulk('resume-all')),
+  clearCompleted: () => guard(() => api.bulk('clear-completed')),
+
+  updateSettings: (patch: Partial<Settings>) =>
+    guard(async () => {
+      const settings = await api.updateSettings(patch);
+      set({ settings });
+      return settings;
+    }),
+};

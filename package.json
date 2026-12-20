@@ -1,0 +1,24 @@
+{
+  "name": "getwort",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GetWort \u2014 a fast, beautiful, open-source download manager for Windows and Linux",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "npm run build --workspace server && npm run build --workspace web",
+    "start": "node server/dist/index.js",
+    "typecheck": "npm run typecheck --workspace server && npm run typecheck --workspace web",
+    "test": "npm run test --workspace server",
+    "desktop": "node scripts/desktop-dev.mjs",
+    "dist": "npm run build && node scripts/build-desktop.mjs"
+  }
+}

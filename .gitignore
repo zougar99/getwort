@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-desktop/
+release/
+*.log
+.DS_Store
+Thumbs.db
+data/
+.getwort/
+*.tsbuildinfo
+.env
+.env.local

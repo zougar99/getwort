@@ -1,0 +1,126 @@
+import { useEffect, useRef } from 'react';
+import type { Filter, Stats } from '../types';
+import { formatSpeed } from '../format';
+import { Pause, Play, Plus, Search, Settings, Sort } from './Icons';
+
+export type SortKey = 'newest' | 'oldest' | 'name' | 'size' | 'progress';
+
+const TITLES: Record<Filter, string> = {
+  all: 'All downloads',
+  active: 'Downloading',
+  queued: 'Queued',
+  completed: 'Completed',
+  paused: 'Paused',
+  failed: 'Failed',
+};
+
+const SORT_LABEL: Record<SortKey, string> = {
+  newest: 'Newest first',
+  oldest: 'Oldest first',
+  name: 'Name A–Z',
+  size: 'Largest first',
+  progress: 'Least complete',
+};
+
+const SORT_ORDER: SortKey[] = ['newest', 'oldest', 'name', 'size', 'progress'];
+
+interface Props {
+  filter: Filter;
+  stats: Stats;
+  total: number;
+  query: string;
+  onQuery: (value: string) => void;
+  onAdd: () => void;
+  onPauseAll: () => void;
+  onResumeAll: () => void;
+  onSettings: () => void;
+  sort: SortKey;
+  onSort: () => void;
+}
+
+export function Toolbar({
+  filter,
+  stats,
+  total,
+  query,
+  onQuery,
+  onAdd,
+  onPauseAll,
+  onResumeAll,
+  onSettings,
+  sort,
+  onSort,
+}: Props) {
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const subtitle =
+    stats.active > 0
+      ? `${stats.active} downloading · ${formatSpeed(stats.currentSpeed)} total`
+      : stats.queued > 0
+        ? `${stats.queued} waiting in the queue`
+        : stats.total > 0
+          ? `${stats.total} download${stats.total > 1 ? 's' : ''} in your library`
+          : 'Nothing downloading right now';
+
+  return (
+    <header className="topbar">
+      <div className="page-head">
+        <h1 className="page-title">
+          {TITLES[filter]}
+          <span className="count">{total}</span>
+        </h1>
+        <span className="page-sub">{subtitle}</span>
+      </div>
+
+      <div className="topbar-spacer" />
+
+      <div className="search-field">
+        <Search size={15} />
+        <input
+          ref={searchRef}
+          type="search"
+          placeholder="Search downloads…"
+          value={query}
+          onChange={(event) => onQuery(event.target.value)}
+          aria-label="Search downloads"
+        />
+        <kbd>Ctrl F</kbd>
+      </div>
+
+      <div className="icon-group">
+        <button className="icon-btn" onClick={onPauseAll} title="Pause all" aria-label="Pause all" type="button">
+          <Pause size={15} />
+        </button>
+        <button className="icon-btn" onClick={onResumeAll} title="Resume all" aria-label="Resume all" type="button">
+          <Play size={15} />
+        </button>
+        <button className="icon-btn" onClick={onSort} title={`Sort: ${SORT_LABEL[sort]}`} aria-label="Change sorting" type="button">
+          <Sort size={15} />
+        </button>
+      </div>
+
+      <button className="icon-btn" onClick={onSettings} title="Settings" aria-label="Settings" type="button">
+        <Settings size={17} />
+      </button>
+
+      <button className="btn btn-primary btn-sm" onClick={onAdd} type="button">
+        <Plus size={15} />
+        New
+      </button>
+    </header>
+  );
+}
+
+export { SORT_LABEL, SORT_ORDER };
