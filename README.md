@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="platforms" src="https://img.shields.io/badge/Windows%20·%20Linux-555?style=flat-square">
-  <img alt="rust" src="https://img.shields.io/badge/Rust-1.77%2B-000?style=flat-square&logo=rust&logoColor=white">
+  <img alt="rust" src="https://img.shields.io/badge/Rust-1.83%2B-000?style=flat-square&logo=rust&logoColor=white">
   <img alt="tauri" src="https://img.shields.io/badge/Tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2ecc71?style=flat-square">
 </p>
@@ -126,7 +126,7 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 
 ### Requirements
 
-- **Rust 1.77+** (`rustup` recommended). No OpenSSL needed — TLS is `rustls`.
+- **Rust 1.83+** (`rustup` recommended). No OpenSSL needed — TLS is `rustls`.
 - **Linux**: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf` (Debian/Ubuntu names).
 - **Windows 10/11**: WebView2 (preinstalled on current Windows; the installer can bootstrap it) and the MSVC build tools.
 - **Node.js 20+** is only needed if you want to *develop* the UI; the built UI is committed under `web/dist/`.

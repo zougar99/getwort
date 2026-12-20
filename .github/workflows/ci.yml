@@ -26,7 +26,7 @@ jobs:
           workspaces: engine
       - name: cargo test
         shell: bash
-        run: cargo test -p getwort-engine --all-targets 2>&1 | tee build.log
+        run: cargo test --locked -p getwort-engine --all-targets 2>&1 | tee build.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -59,7 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
-        run: cargo check -p getwort-app --all-targets 2>&1 | tee build.log
+        run: cargo check --locked -p getwort-app --all-targets 2>&1 | tee build.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: bash
@@ -128,18 +128,3 @@ jobs:
             target/release/bundle/appimage/**
             target/release/bundle/nsis/**
           if-no-files-found: warn
-
-  lockfile:
-    name: Lockfile snapshot
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo generate-lockfile
-      - name: Post Cargo.lock as a commit comment
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -f body="$(cat Cargo.lock)"
