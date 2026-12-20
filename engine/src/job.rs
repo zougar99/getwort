@@ -575,14 +575,14 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
     file.sync_all()?;
     drop(file);
 
-    finish_download(shared, id)?;
+    finish_download(shared, id).await?;
     Ok(())
 }
 
 
 /// Shared tail of every successful download: checksum, rename, status,
 /// hooks, notification and the optional power-off.
-fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
+async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     let record = shared
         .get(id)
         .ok_or_else(|| anyhow!("Download not found"))?;
@@ -839,7 +839,7 @@ async fn run_hls(
         record.downloaded = written;
         record.active_connections = 0;
     });
-    finish_download(shared, id)
+    finish_download(shared, id).await
 }
 
 pub fn hash_file(path: &str, algorithm: &str) -> anyhow::Result<String> {
