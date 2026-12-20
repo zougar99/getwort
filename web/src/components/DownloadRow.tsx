@@ -1,0 +1,256 @@
+import type { Download } from '../types';
+import { formatBytes, formatEta, formatSpeed, fileKind, hostOf, progressOf, statusLabel, timeAgo } from '../format';
+import { actions } from '../store';
+import {
+  App as AppIcon,
+  Archive,
+  Audio,
+  ChevronRight,
+  Document,
+  Download as DownloadIcon,
+  External,
+  File,
+  FolderOpen,
+  Image as ImageIcon,
+  Pause,
+  Play,
+  Refresh,
+  Trash,
+  Video,
+} from './Icons';
+
+const KIND_ICON = {
+  archive: Archive,
+  video: Video,
+  audio: Audio,
+  image: ImageIcon,
+  document: Document,
+  code: File,
+  app: AppIcon,
+  file: File,
+} as const;
+
+interface Props {
+  download: Download;
+  selected: boolean;
+  onSelect: (id: string) => void;
+}
+
+export function DownloadRow({ download, selected, onSelect }: Props) {
+  const kind = fileKind(download.fileName, download.contentType);
+  const KindIcon = KIND_ICON[kind] ?? File;
+  const progress = progressOf(download);
+  const percent = Math.round(progress * 100);
+  const isActive = download.status === 'downloading' || download.status === 'probing';
+  const isDone = download.status === 'completed';
+  const canResume = download.status === 'paused' || download.status === 'failed';
+
+  const meta = (() => {
+    if (download.status === 'failed' && download.error) {
+      return <span className="row-error">{download.error}</span>;
+    }
+    if (isDone) {
+      const when = download.completedAt ? timeAgo(download.completedAt) : 'Completed';
+      return (
+        <>
+          <span>{formatBytes(download.size)}</span>
+          <i className="sep" />
+          <span>{when}</span>
+          {download.verified ? (
+            <>
+              <i className="sep" />
+              <span style={{ color: 'var(--success)' }}>Checksum verified</span>
+            </>
+          ) : null}
+        </>
+      );
+    }
+    if (download.status === 'queued') {
+      return <span>Waiting for a free slot</span>;
+    }
+    if (download.status === 'paused') {
+      return (
+        <>
+          <span>{formatBytes(download.downloaded)}</span>
+          {download.size > 0 ? (
+            <>
+              <i className="sep" />
+              <span>of {formatBytes(download.size)}</span>
+            </>
+          ) : null}
+          <i className="sep" />
+          <span>Paused</span>
+        </>
+      );
+    }
+    return (
+      <>
+        <span>{formatBytes(download.downloaded)}</span>
+        <i className="sep" />
+        <span>{download.size > 0 ? `of ${formatBytes(download.size)}` : 'size unknown'}</span>
+        {download.connections > 1 ? (
+          <>
+            <i className="sep" />
+            <span>{download.activeConnections || download.connections} connections</span>
+          </>
+        ) : null}
+      </>
+    );
+  })();
+
+  const numbers = (() => {
+    if (isDone) return { primary: formatBytes(download.size), secondary: 'Done' };
+    if (download.status === 'queued') return { primary: 'Queued', secondary: '—' };
+    if (download.status === 'paused') return { primary: `${percent}%`, secondary: 'Paused' };
+    if (download.status === 'failed') return { primary: `${percent}%`, secondary: 'Stopped' };
+    return { primary: formatSpeed(download.speed), secondary: isActive ? `${formatEta(download.eta)} left` : '—' };
+  })();
+
+  return (
+    <article
+      className={`row${selected ? ' selected' : ''}`}
+      data-status={download.status}
+      tabIndex={0}
+      aria-selected={selected}
+      onMouseDown={() => onSelect(download.id)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onSelect(download.id);
+        }
+        if (event.key === 'o' && isDone) void actions.open(download.id);
+      }}
+      onDoubleClick={() => {
+        if (isDone) void actions.open(download.id);
+        else void actions.reveal(download.id);
+      }}
+    >
+      <div className="row-kind" data-kind={kind} aria-hidden="true">
+        <KindIcon size={19} />
+      </div>
+
+      <div className="row-main">
+        <div className="row-name" title={download.fileName}>
+          {download.fileName}
+        </div>
+        <div className="row-meta">
+          <span className="host">
+            <DownloadIcon size={11} />
+            {hostOf(download.url)}
+          </span>
+          <i className="sep" />
+          {meta}
+        </div>
+        <div className="row-progress" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+          <div className="row-progress-fill" style={{ width: `${Math.max(percent, download.size ? 0 : 0)}%` }} />
+        </div>
+      </div>
+
+      <div className="row-numbers">
+        <span className="row-speed">{numbers.primary}</span>
+        <span className="row-eta">{numbers.secondary}</span>
+      </div>
+
+      <div className="row-status">
+        <span className="pill" data-status={download.status}>
+          {statusLabel(download.status)}
+        </span>
+      </div>
+
+      <div className="row-actions">
+        {isActive ? (
+          <button
+            className="icon-btn"
+            title="Pause"
+            aria-label="Pause"
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void actions.pause(download.id);
+            }}
+          >
+            <Pause size={15} />
+          </button>
+        ) : canResume ? (
+          <button
+            className="icon-btn accent"
+            title={download.status === 'failed' ? 'Retry' : 'Resume'}
+            aria-label={download.status === 'failed' ? 'Retry' : 'Resume'}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void (download.status === 'failed' ? actions.retry(download.id) : actions.resume(download.id));
+            }}
+          >
+            {download.status === 'failed' ? <Refresh size={15} /> : <Play size={15} />}
+          </button>
+        ) : download.status === 'queued' ? (
+          <button
+            className="icon-btn accent"
+            title="Start now"
+            aria-label="Start now"
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void actions.start(download.id);
+            }}
+          >
+            <Play size={15} />
+          </button>
+        ) : (
+          <button
+            className="icon-btn"
+            title="Open file"
+            aria-label="Open file"
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void actions.open(download.id);
+            }}
+          >
+            <External size={15} />
+          </button>
+        )}
+
+        <button
+          className="icon-btn"
+          title="Show in folder"
+          aria-label="Show in folder"
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            void actions.reveal(download.id);
+          }}
+        >
+          <FolderOpen size={15} />
+        </button>
+
+        <button
+          className="icon-btn danger"
+          title={isDone ? 'Remove from list' : 'Cancel download'}
+          aria-label={isDone ? 'Remove from list' : 'Cancel download'}
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            void actions.cancel(download.id);
+          }}
+        >
+          <Trash size={15} />
+        </button>
+
+        <button
+          className="icon-btn"
+          title="Details"
+          aria-label="Details"
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onSelect(download.id);
+          }}
+        >
+          <ChevronRight size={15} />
+        </button>
+      </div>
+    </article>
+  );
+}

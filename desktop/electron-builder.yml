@@ -1,0 +1,58 @@
+appId: app.getwort.downloadmanager
+productName: GetWort
+copyright: Copyright © 2026 GetWort contributors
+
+directories:
+  app: ../dist-desktop/app
+  output: ../release
+  buildResources: ../build
+
+files:
+  - main.mjs
+  - package.json
+  - server/dist/**/*
+  - web/dist/**/*
+  - build/icon.png
+
+asar: false
+compression: normal
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Network;FileTransfer
+  icon: ../build/icon.png
+  executableName: getwort
+  synopsis: Fast, beautiful download manager
+  description: GetWort downloads with parallel connections, pause/resume and a glassy UI.
+  desktop:
+    entry:
+      Name: GetWort
+      Comment: Fast, beautiful download manager
+      Categories: Network;FileTransfer;
+      StartupWMClass: GetWort
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: ../build/icon.ico
+  executableName: GetWort
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: GetWort
+  artifactName: ${productName}-${version}-setup.${ext}
+
+portable:
+  artifactName: ${productName}-${version}-portable.${ext}

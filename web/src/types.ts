@@ -1,0 +1,105 @@
+/** Mirrors server/src/types.ts — kept in sync by hand. */
+
+export type DownloadStatus =
+  | 'queued'
+  | 'probing'
+  | 'downloading'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
+
+export interface Segment {
+  start: number;
+  end: number;
+  pos: number;
+}
+
+export interface Download {
+  id: string;
+  url: string;
+  finalUrl?: string;
+  fileName: string;
+  dir: string;
+  filePath: string;
+  partPath: string;
+  size: number;
+  downloaded: number;
+  status: DownloadStatus;
+  createdAt: number;
+  startedAt?: number;
+  completedAt?: number;
+  speed: number;
+  eta: number | null;
+  connections: number;
+  activeConnections: number;
+  resumable: boolean;
+  etag?: string;
+  lastModified?: string;
+  contentType?: string;
+  checksum?: string;
+  checksumType?: 'sha256' | 'sha1' | 'md5';
+  verified?: boolean;
+  error?: string;
+  attempts: number;
+  headers?: Record<string, string>;
+  manualStart?: boolean;
+  autoNamed?: boolean;
+  segments: Segment[];
+}
+
+export interface Settings {
+  downloadDir: string;
+  maxConcurrent: number;
+  connections: number;
+  speedLimit: number;
+  autoResume: boolean;
+  theme: 'dark' | 'light' | 'system';
+  accent: 'violet' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'blue';
+  notifyOnComplete: boolean;
+  clipboardWatch: boolean;
+  launchAtLogin: boolean;
+}
+
+export interface SystemInfo {
+  platform: string;
+  arch: string;
+  hostname: string;
+  cpuCount: number;
+  totalMemory: number;
+  freeMemory: number;
+  dataDir: string;
+  downloadDir: string;
+  freeDisk: number;
+  totalDisk: number;
+  node: string;
+  version: string;
+  desktop: boolean;
+  uptime: number;
+}
+
+export interface Stats {
+  total: number;
+  active: number;
+  queued: number;
+  completed: number;
+  failed: number;
+  paused: number;
+  totalDownloaded: number;
+  currentSpeed: number;
+}
+
+export type Filter = 'all' | 'active' | 'queued' | 'completed' | 'paused' | 'failed';
+
+export interface Toast {
+  id: string;
+  level: 'info' | 'success' | 'error';
+  message: string;
+}
+
+export type ServerEvent =
+  | { type: 'hello'; downloads: Download[]; settings: Settings; system: SystemInfo }
+  | { type: 'download'; download: Download; reason?: string }
+  | { type: 'removed'; id: string }
+  | { type: 'settings'; settings: Settings }
+  | { type: 'toast'; level: 'info' | 'success' | 'error'; message: string };
