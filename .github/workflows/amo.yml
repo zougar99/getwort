@@ -20,7 +20,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   package:
@@ -59,6 +59,16 @@ jobs:
             --source-dir extension/dist/firefox \
             --artifacts-dir extension/dist/signed \
             --channel "$channel"
+
+      - name: Attach the packages to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          for file in extension/dist/*.zip; do
+            gh release upload "${GITHUB_REF_NAME}" "$file" --clobber || true
+          done
 
       - uses: actions/upload-artifact@v4
         if: success()
