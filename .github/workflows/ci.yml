@@ -92,6 +92,33 @@ jobs:
           { echo '### UI build failed'; echo; echo '```'; npm run typecheck 2>&1 | tail -c 20000; git diff --stat -- web/dist; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
+  extension:
+    name: Extension · syntax + lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every script must parse
+        run: |
+          set -e
+          for file in extension/*.js; do
+            node --check "$file"
+            echo "ok  $file"
+          done
+      - name: Build both archives
+        run: ./extension/build.sh 2>&1 | tee build.log
+      - name: Lint the Firefox build (manifest + API use)
+        run: npx --yes web-ext@8 lint --source-dir extension/dist/firefox 2>&1 | tee -a build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### Extension build or lint failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+
   release:
     name: Installers (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

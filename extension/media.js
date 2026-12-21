@@ -1,6 +1,13 @@
-// Floating "Download with GetWort" button, only on pages that actually show a
-// video/audio element. Injected everywhere, but it stays out of the way unless
-// the user enabled it and the page has something worth downloading.
+// Floating "Download with GetWort" pill, over the video you are pointing at.
+//
+// Prism puts a button over the player it found; this does the same, with the
+// constraints that page authors actually care about: it never covers the
+// controls, it never appears for a decorative loop, it follows scroll, resize and
+// the player's own size changes, and it disappears in fullscreen (where the page
+// is not the one drawing the UI any more).
+//
+// Injected everywhere, but it stays silent unless the user enabled it and the
+// page really has something to download.
 (async () => {
   const settings = await chrome.storage.local.get({ mediaButton: true, blockedSites: '' });
   if (!settings.mediaButton) return;
@@ -12,77 +19,214 @@
     .some((entry) => host.includes(entry.toLowerCase()));
   if (blocked) return;
 
-  const media = pickMedia();
-  if (!media) return;
-  if (document.getElementById('getwort-media-host')) return;
+  /** Below this a `<video>` is an icon, an ad pixel or a background loop. */
+  const MIN_WIDTH = 200;
+  const MIN_HEIGHT = 120;
 
-  const host_el = document.createElement('div');
-  host_el.id = 'getwort-media-host';
-  const shadow = host_el.attachShadow({ mode: 'open' });
+  /** Elements the user hid for this page load. */
+  const dismissed = new WeakSet();
+  let hostElement = null;
+  let pill = null;
+  let text = null;
+  let mark = null;
+  let current = null;
+  let hideTimer = 0;
 
-  const style = document.createElement('style');
-  style.textContent = `
-    :host { all: initial; }
-    .pill {
-      position: fixed; inset-block-end: 20px; inset-inline-end: 20px; z-index: 2147483647;
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 9px 14px 9px 10px; border-radius: 99px; border: 1px solid rgba(139,92,246,.55);
-      background: linear-gradient(180deg, #1c1730, #14101f); color: #f2f2f7;
-      font: 600 12.5px/1 -apple-system, "Segoe UI", Roboto, sans-serif; cursor: pointer;
-      box-shadow: 0 12px 32px rgba(0,0,0,.45); opacity: .85; transition: opacity .15s, transform .15s;
-    }
-    .pill:hover { opacity: 1; transform: translateY(-1px); }
-    .pill.done { border-color: rgba(52,211,153,.6); }
-    .dot { width: 18px; height: 18px; border-radius: 6px; display: grid; place-items: center;
-      background: linear-gradient(180deg, #9a6bff, #7c3aed); color: #fff; font-size: 11px; }
-  `;
+  function isDismissed(element) {
+    return dismissed.has(element);
+  }
 
-  const button = document.createElement('button');
-  button.className = 'pill';
-  button.type = 'button';
-  button.title = media.url;
+  /** A small, muted, looping, autoplaying video is page furniture, not content. */
+  function isFurniture(element) {
+    const box = element.getBoundingClientRect();
+    if (box.width < MIN_WIDTH || box.height < MIN_HEIGHT) return true;
+    if (element.muted && element.loop && element.autoplay) return true;
+    return false;
+  }
 
-  const mark = document.createElement('span');
-  mark.className = 'dot';
-  const text = document.createElement('span');
-  // textContent, never innerHTML: the label comes from the page and the error
-  // from the engine, and neither may be able to inject markup here.
-  const setPill = (symbol, label) => {
+  function sourceOf(element) {
+    if (!element) return '';
+    const direct = element.currentSrc || element.src;
+    if (direct && /^https?:/i.test(direct)) return direct;
+    const child = element.querySelector && element.querySelector('source[src]');
+    if (child && /^https?:/i.test(child.src)) return child.src;
+    const childSource = child ? child.getAttribute('src') : '';
+    return childSource && /^https?:/i.test(childSource) ? childSource : '';
+  }
+
+  function build() {
+    const element = document.createElement('div');
+    element.id = 'getwort-media-host';
+    const shadow = element.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      :host { all: initial; }
+      .pill {
+        position: fixed; z-index: 2147483647;
+        display: inline-flex; align-items: center; gap: 8px;
+        padding: 8px 10px 8px 8px; border-radius: 99px;
+        border: 1px solid rgba(139,92,246,.55);
+        background: linear-gradient(180deg, #1c1730, #14101f); color: #f2f2f7;
+        font: 600 12.5px/1 -apple-system, "Segoe UI", Roboto, sans-serif; cursor: pointer;
+        box-shadow: 0 12px 32px rgba(0,0,0,.45); opacity: .92;
+        transition: opacity .15s, transform .15s;
+      }
+      .pill:hover { opacity: 1; transform: translateY(-1px); }
+      .pill.done { border-color: rgba(52,211,153,.6); }
+      .dot { width: 18px; height: 18px; border-radius: 6px; display: grid; place-items: center;
+        background: linear-gradient(180deg, #9a6bff, #7c3aed); color: #fff; font-size: 11px; }
+      .close { all: unset; cursor: pointer; color: #9a9ab0; font: 600 13px/1 sans-serif; padding: 0 3px; }
+      .close:hover { color: #f2f2f7; }
+    `;
+    const button = document.createElement('button');
+    button.className = 'pill';
+    button.type = 'button';
+    mark = document.createElement('span');
+    mark.className = 'dot';
+    text = document.createElement('span');
+    const close = document.createElement('button');
+    close.className = 'close';
+    close.type = 'button';
+    close.textContent = '\u00d7';
+    close.title = 'Hide for this page';
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (current) dismissed.add(current);
+      hide();
+    });
+
+    // textContent, never innerHTML: the label comes from the page and the error
+    // from the engine, and neither may be able to inject markup here.
+    pill = button;
+    setPill('\u2193', 'GetWort');
+    button.append(mark, text, close);
+    shadow.append(style, button);
+    return element;
+  }
+
+  function setPill(symbol, label) {
+    if (!mark || !text) return;
     mark.textContent = symbol;
     text.textContent = label;
-    button.replaceChildren(mark, text);
-  };
+  }
 
-  setPill('↓', `GetWort \u00b7 ${media.label}`);
-  button.addEventListener('click', () => {
-    setPill('\u2026', 'sending\u2026');
-    chrome.runtime.sendMessage({ type: 'add', url: media.url }, (response) => {
-      if (response && response.ok) {
-        button.classList.add('done');
-        setPill('\u2713', 'sent to GetWort');
-        window.setTimeout(() => host_el.remove(), 4000);
-      } else {
-        setPill('!', (response && response.error) || 'engine offline');
-      }
-    });
+  function hide() {
+    window.clearTimeout(hideTimer);
+    if (hostElement && hostElement.parentNode) hostElement.remove();
+    hostElement = null;
+    pill = null;
+    current = null;
+  }
+
+  /** Put the pill just above the player's top-right corner, inside the viewport. */
+  function place(video) {
+    if (!hostElement || !pill || !video) return;
+    const box = video.getBoundingClientRect();
+    if (box.width < MIN_WIDTH || box.height < MIN_HEIGHT) {
+      hide();
+      return;
+    }
+    const width = pill.offsetWidth || 120;
+    const height = pill.offsetHeight || 34;
+    const left = Math.min(Math.max(8, box.right - width - 8), window.innerWidth - width - 8);
+    let top = box.top + 8;
+    if (top < 8) top = Math.min(box.bottom - height - 8, window.innerHeight - height - 8);
+    pill.style.left = `${Math.round(left)}px`;
+    pill.style.top = `${Math.round(Math.max(8, top))}px`;
+  }
+
+  function showFor(video) {
+    if (!video || isDismissed(video) || isFurniture(video)) return;
+    const url = sourceOf(video);
+    if (!url) return;
+    window.clearTimeout(hideTimer);
+    if (!hostElement) {
+      hostElement = build();
+      document.documentElement.append(hostElement);
+    }
+    if (current !== video) {
+      current = video;
+      setPill('\u2193', `GetWort \u00b7 ${video.tagName.toLowerCase()}`);
+    }
+    pill.dataset.url = url;
+    pill.title = url;
+    place(video);
+  }
+
+  function onMove(event) {
+    // Hovering the pill itself must not start the countdown that hides it.
+    if (hostElement && event.composedPath && event.composedPath().includes(hostElement)) {
+      window.clearTimeout(hideTimer);
+      return;
+    }
+    const target = event.target;
+    const video =
+      target && target.closest
+        ? target.closest('video')
+        : null;
+    if (video) {
+      showFor(video);
+      return;
+    }
+    // Not over a player: give the user a moment to reach the pill, then go.
+    if (hostElement) {
+      window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(hide, 900);
+    }
+  }
+
+  document.addEventListener('pointermove', onMove, { passive: true, capture: true });
+  document.addEventListener('pointerleave', () => {
+    if (hostElement) hideTimer = window.setTimeout(hide, 600);
   });
 
-  shadow.append(style, button);
-  document.documentElement.append(host_el);
+  window.addEventListener('scroll', () => place(current), { passive: true, capture: true });
+  window.addEventListener('resize', () => place(current), { passive: true });
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) hide();
+  });
 
-  function pickMedia() {
-    const element = [...document.querySelectorAll('video, audio')].find(
-      (item) => item.currentSrc || item.src,
+  // A player that changes size (theater mode, cinema mode, a sidebar) moves the
+  // pill with it instead of leaving it over the wrong thing.
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => place(current));
+    document.addEventListener(
+      'loadeddata',
+      (event) => {
+        if (event.target && event.target.tagName === 'VIDEO') observer.observe(event.target);
+      },
+      true,
     );
-    if (element) {
-      return { url: element.currentSrc || element.src, label: element.tagName.toLowerCase() };
-    }
-    const source = document.querySelector('source[src]');
-    if (source) return { url: source.src, label: 'media' };
-    const link = [...document.querySelectorAll('a[href]')].find((anchor) =>
-      /\.(mp4|webm|mkv|m4v|m3u8|mp3|flac|wav|zip|7z|pdf|iso)([?#]|$)/i.test(anchor.href),
-    );
-    if (link) return { url: link.href, label: 'file' };
-    return null;
   }
+
+  /** One click, one request; the engine either takes it or says why. */
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!pill || !hostElement) return;
+      const path = event.composedPath ? event.composedPath() : [];
+      if (!path.includes(hostElement)) return;
+      // The capture listener on `document` runs before the × button's own one, so
+      // the dismissal has to be recognised here or it would queue a download.
+      const onClose = path.some(
+        (node) => node && node.nodeType === 1 && node.classList && node.classList.contains('close'),
+      );
+      if (onClose) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const url = pill.dataset.url;
+      if (!url) return;
+      setPill('\u2026', 'sending\u2026');
+      chrome.runtime.sendMessage({ type: 'add', url }, (response) => {
+        if (response && response.ok) {
+          pill.classList.add('done');
+          setPill('\u2713', 'sent to GetWort');
+          window.setTimeout(hide, 2500);
+        } else {
+          setPill('!', (response && response.error) || 'engine offline');
+        }
+      });
+    },
+    true,
+  );
 })();

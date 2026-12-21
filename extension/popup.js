@@ -38,10 +38,13 @@ async function refresh() {
     return false;
   }
   status(`engine :${result.port}`, true);
-  const summary = result.summary || {};
-  const active = summary.active || 0;
-  const queued = summary.queued || 0;
-  $('speed').textContent = `${formatBytes(summary.currentSpeed || 0)}/s`;
+  // `/api/stats` answers `{ stats, history, uptime }` — the counters live one
+  // level down, which is exactly why the popup used to show three zeros.
+  const summary = (result.summary && result.summary.stats) || {};
+  const active = Number(summary.active) || 0;
+  const queued = Number(summary.queued) || 0;
+  const speed = Number(summary.currentSpeed) || 0;
+  $('speed').textContent = `${formatBytes(speed)}/s`;
   $('active').textContent = String(active);
   $('queued').textContent = String(queued);
   return true;
@@ -57,11 +60,68 @@ async function refreshRecent() {
     const label = document.createElement('span');
     label.textContent = item.fileName;
     const meta = document.createElement('em');
-    const percent = item.total > 0 ? Math.round((item.downloaded / item.total) * 100) : 0;
+    const total = Number(item.size) || 0;
+    const percent = total > 0 ? Math.round((Number(item.downloaded) / total) * 100) : 0;
     meta.textContent = item.status === 'downloading' ? `${percent}%` : item.status;
     row.append(label, meta);
     list.append(row);
   }
+}
+
+/**
+ * What the tab is playing, from two places: the sniffer's per-tab list (manifests
+ * and big progressive files, which is what a page never shows in the DOM) and the
+ * page's own resource list as a fallback when the sniffer found nothing.
+ */
+async function refreshMedia(tabId) {
+  const box = $('streams');
+  const list = $('stream-list');
+  if (!box || !list) return;
+  list.innerHTML = '';
+  const sniffed = await send({ type: 'media', tabId });
+  let entries = (sniffed && sniffed.ok && sniffed.media) || [];
+  if (entries.length === 0) {
+    const fallback = await send({ type: 'find-streams', tabId });
+    const urls = (fallback && fallback.ok && fallback.streams) || [];
+    entries = urls.map((url) => ({ url, kind: /\.mpd([?#]|$)/i.test(url) ? 'dash' : 'hls', size: 0 }));
+  }
+  if (entries.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  $('stream-head').textContent = `Media on this page · ${entries.length}`;
+  for (const entry of entries.slice(0, 8)) {
+    const row = document.createElement('li');
+    const name = document.createElement('span');
+    const path = String(entry.url).split('?')[0];
+    name.textContent = path.split('/').pop() || entry.url;
+    name.title = entry.url;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent =
+      entry.kind === 'dash'
+        ? 'DASH'
+        : entry.kind === 'hls'
+          ? 'HLS'
+          : entry.size
+            ? formatBytes(entry.size)
+            : 'file';
+    button.title = 'Send this to GetWort';
+    button.addEventListener('click', async () => {
+      const added = await send({ type: 'add', url: entry.url });
+      if (added && added.ok) {
+        say('queued — the engine does the fetching');
+        await refresh();
+        void refreshRecent();
+      } else {
+        say((added && added.error) || 'engine offline');
+      }
+    });
+    row.append(name, button);
+    list.append(row);
+  }
+  box.hidden = false;
 }
 
 async function refreshStreams(tabId) {
@@ -105,12 +165,14 @@ async function init() {
   const online = await refresh();
   if (online) void refreshRecent();
 
+  void refreshCapture();
   if (tab && tab.url && /^https?:/i.test(tab.url)) {
     $('url').value = tab.url;
     if (tab.id) {
       const count = await send({ type: 'count-links', tabId: tab.id });
       if (count && count.ok) $('count').textContent = count.count ? ` · ${count.count}` : '';
-      if (online) void refreshStreams(tab.id);
+      if (online) void refreshMedia(tab.id);
+      else void refreshStreams(tab.id);
     }
   }
 
@@ -158,6 +220,59 @@ $('resume').addEventListener('click', async () => {
   await send({ type: 'bulk', action: 'resume-all' });
   await refresh();
 });
+
+/**
+ * The capture switch, in the popup: pause and resume without opening the options
+ * page, which is where a download-manager extension is most useful.
+ */
+async function refreshCapture() {
+  const state = await send({ type: 'capture-state' });
+  if (!state || !state.ok) return;
+  const box = $('capture');
+  if (!box) return;
+  box.checked = !state.paused;
+  const note = $('capture-note');
+  if (note) {
+    note.textContent = !state.takeover
+      ? 'take-over is off — the browser keeps its downloads'
+      : state.holdToCapture
+        ? 'capture only when the bypass key is held'
+        : 'take-over is on';
+  }
+}
+
+$('capture').addEventListener('change', async (event) => {
+  const on = Boolean(event.target.checked);
+  await send({ type: 'pause-capture', value: !on });
+  await refreshCapture();
+});
+
+$('open-app').addEventListener('click', async () => {
+  const result = await send({ type: 'open-app' });
+  if (!result || !result.ok) say('start the GetWort app first');
+});
+
+for (const [id, kind] of [
+  ['all-links', 'links'],
+  ['all-images', 'images'],
+  ['all-videos', 'videos'],
+]) {
+  const button = $(id);
+  if (!button) continue;
+  button.addEventListener('click', async () => {
+    const tab = await activeTab();
+    if (!tab || !tab.id) return;
+    say(`collecting ${kind}…`);
+    const result = await send({ type: 'grab-kind', tabId: tab.id, kind });
+    if (result && result.ok) {
+      say(`${result.added.length} ${kind} sent to GetWort`);
+      await refresh();
+      void refreshRecent();
+    } else {
+      say((result && result.error) || `no ${kind} found`);
+    }
+  });
+}
 
 $('options').addEventListener('click', (event) => {
   event.preventDefault();

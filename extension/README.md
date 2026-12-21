@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.7.0**.
+Current version: **1.8.0**.
 
 ## Build the store packages
 
@@ -14,10 +14,32 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.7.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.7.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.8.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.8.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
-`web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**.
+`web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**,
+and CI now runs that plus `node --check` on every script on every push, so a
+broken extension can no longer reach a release.
+
+## What 1.8.0 fixed (and why it looked like "the extension does not work")
+
+1. **The capture path never sent the API token.** `POST /api/downloads` was a bare
+   `fetch` with no `Authorization` header, so the moment the engine had a token —
+   which is exactly what pairing creates — every take-over was answered `401` and
+   silently declared "declined", while the popup (which used the token) looked fine.
+   Every engine call now goes through `engineFetch`, which brings the native host,
+   the bearer token and the port re-scan with it.
+2. **`nativeMessaging` was missing from the manifest.** The native host could be
+   installed from the app, and the extension could never open it: `connectNative`
+   threw and the code fell back to HTTP forever. Permission added.
+3. **The popup read the statistics one level too high.** `/api/stats` answers
+   `{ stats: { active, queued, currentSpeed }, history, uptime }`; the popup read
+   `summary.active`, so speed and both counters showed `0` while downloads ran.
+4. **Progress used a field that does not exist.** The engine sends `size`, the
+   popup read `total` — every row said `0%`.
+5. **A capture that the engine refused was invisible.** It now flashes a red `!`
+   on the toolbar for a minute, so "the app took it" and "nothing happened" look
+   different.
 
 ## Talking over a pipe (native messaging host)
 
@@ -57,14 +79,38 @@ A `401` from the engine sets an `unauthorized` flag: the popup then says
 the options page says what to do. Nothing is written to disk on the extension
 side beyond `chrome.storage.local`.
 
-## Streams on the page
+## Media on the page (the sniffer)
 
-The popup lists the HLS/DASH manifests the page is already playing or has fetched:
-`<video>`/`<audio>`/`<source>` plus `performance.getEntriesByType('resource')`,
-filtered to `.m3u8`/`.mpd`. Each row is a button that queues the stream in the
-engine; the engine picks the best variant and fetches the segments. This reads
-what the page already loaded — it does not intercept network traffic, so no
-`webRequest` permission is involved.
+Two sources, because the interesting media is the media the DOM never shows:
+
+- **`webRequest.onHeadersReceived`, non-blocking.** It only watches responses:
+  HLS/DASH manifests are always kept, progressive `video/*`+`audio/*` is kept when
+  `Content-Length` says it is at least 64 KiB, and segments (`.ts`, `.m4s`) are
+  dropped — a four-second chunk is not a download. `googlevideo.com` is ignored on
+  purpose: YouTube is resolved by the app, not by guessing at chunks.
+- **The page's own list** (`<video>`/`<audio>`/`<source>` and
+  `performance.getEntriesByType('resource')`), used when the sniffer saw nothing.
+
+The lists live in `chrome.storage.session`, keyed by tab, cleared when the tab
+navigates, capped at 30 entries. The popup shows them with a `HLS` / `DASH` /
+size button per row.
+
+## Cookies, and the Referer that is actually sent
+
+Half the files behind a login need the session's cookies, and a CDN that checks
+`Referer` needs the header the page really sent. Prism calls this its correlator;
+GetWort does it with two non-blocking sources:
+
+- `webRequest.onSendHeaders` remembers, for a minute and for the whole URL,
+  `Cookie` / `Referer` / `User-Agent` / `Origin` (`extraHeaders` in
+  `extraInfoSpec` is what makes `Cookie` visible at all — Chromium accepts it,
+  Firefox rejects it, so the listener is registered twice-catch);
+- `chrome.cookies.getAll({url})` fills the cookies in when the first source never
+  saw the request (a download started straight from a `Content-Disposition`).
+
+They ride along as `headers` in `POST /api/downloads`, so the engine sends them
+with **every** segment request, and they go to your own engine on loopback only.
+Turn it off with *Send cookies and Referer* in the options.
 
 ## Publish to addons.mozilla.org
 
@@ -86,7 +132,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.7.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.8.0-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.
@@ -139,13 +185,13 @@ already handled is never offered twice.
 
 | | |
 |---|---|
-| Context menu | Right-click a link, image, video, audio, selection or page → **Download with GetWort**, **Download this page** or **Send every link on this page**. |
-| Popup | Engine state (with a coloured dot), live speed, active and queued counts, an URL field with a priority picker, *Grab links · N*, pause-all / resume-all, and the last five downloads with progress. |
+| Context menu | Right-click a link, image, video, audio, selection or page → **Download with GetWort**, **Download this page**, **Send every link / every image / every video / the streams this page plays**. |
+| Popup | Engine state (with a coloured dot), live speed, active and queued counts, an URL field with a priority picker, *Grab links · N*, pause-all / resume-all, **all images / all videos**, **Open GetWort**, a **take-over switch**, the page's media with a button per row, and the last five downloads with progress. |
 | Link grabber | Collects every `http(s)` anchor plus `video` / `audio` / `source` / `img` sources, de-duplicates them, filters by extension (see Options) and sends up to *links-per-grab* in one batched `POST /api/downloads`. |
 | Badge | The toolbar icon shows how many downloads are running, refreshed every minute and after every action. |
 | Keyboard | `Alt+Shift+D` sends the current page, `Alt+Shift+L` grabs every link on it. Rebind under `chrome://extensions/shortcuts`. |
 | Take-over | Optional: GetWort takes the download instead of the browser — see *How a download is captured* below. Per-download rules: only while the engine answers, only above a size floor, only for the extensions you list. |
-| Options | Engine port (*Find my engine*), default folder, priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension allow-list, **pause capture**, **sites to leave alone**, and the **bypass key**. |
+| Options | Engine port (*Find my engine*), default folder (*Sync from GetWort* adopts the app's own), priority, links per grab, notifications, take-over on/off, remove-the-browser-copy, minimum size in MB, extension **and MIME** allow-lists, **pause capture**, **sites to leave alone**, the **bypass key**, **capture only with the key**, **send cookies and Referer**, and **watch the page for media**. |
 
 The extension calls the same REST API the app uses (`POST /api/downloads`,
 `GET /api/health`, `GET /api/downloads`, `GET /api/stats`,
@@ -164,4 +210,8 @@ cannot reach it.
 | `activeTab` | Fill the popup with the current URL. |
 | `scripting` | Read the links out of the active tab for the grabber (only when you ask). |
 | `alarms` | Refresh the download-count badge every minute while the browser runs. |
+| `nativeMessaging` | Speak to the app over the pipe instead of scanning ports. Without this permission the native host can never be opened — it was missing before 1.8.0. |
+| `cookies` | Read the session's cookies for the URL being downloaded, so a logged-in file works. Only sent to your engine. |
+| `webRequest` | Remember the request headers (`Cookie`, `Referer`, `User-Agent`, `Origin`) and spot HLS/DASH/progressive media. Non-blocking: it observes, it never alters or delays a request. |
+| `tabs` | Clear a tab's media list when it navigates. |
 | `host_permissions` (localhost) | Talk to the engine on loopback. |

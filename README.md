@@ -75,7 +75,7 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 🚦 **تحديد السرعة** | حد عام، و حد خاص بكل ملف بوحدو. |
 | 🪞 **Mirrors** | تقدر تعطي نفس الملف من عند بزاف ديال السيرفرات؛ كيبدل بيناتهم إلا واحد طاح. |
 | 🗂 **Types** | تصفية حسب النوع (Video / Audio / Images / Archives / Documents / Programs…) |
-| 🧩 **Browser extension** | كليك يمين على أي لينك → "Download with GetWort"، و تقدر تخليها تحل محل دوانلودر ديال المتصفح. |
+| 🧩 **Browser extension** | كليك يمين على أي لينك / صورة / فيديو / selection → "Download with GetWort"، جميع اللينكات ولا الصور ولا الفيديوهات، **streams** اللي كتشغل الصفحة، و الـ popup فيه سرعة + queue + switch ديال الـ capture. الإصدار **1.8.0** كيصيفط **الكوكيز و الـ Referer** الحقيقيين (باش التحميل من بعد login يخدم)، و كيلقط HLS/DASH/فيديو كبير بلا ما يبطئ الصفحة. |
 | 🌙 **برنامج ليلي** | ساعة معينة فيها حد للسرعة بوحدو (مثلا 1 MB/s من 1:00 حتى 7:00). |
 | 📊 **Statistics** | شحال تحمل من الأول، السرعة الإجمالية، و توزيع الملفات حسب النوع. |
 | 📥 **Import / Export** | تصدير اللائحة JSON، ولا تدخيل ملف aria2 (`-i`) بالخيارات ديالو. |
@@ -92,7 +92,7 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 📡 **Watchers (RSS)** | عطي لينك ديال feed ولا صفحة + pattern (`.mp3`، `.iso`…)، و كل 10 دقايق كيزيد اللينكات الجديدة بوحدو. |
 | 🖥️ **Tray + mini widget** | من الـ tray: Pause all / Resume all / نافذة صغيرة كتعرض السرعة و التقدّم فوق كلشي. |
 | 🔒 **API token + LAN** | تقدر تحمي الـ API بـ token و تخلي التطبيق يبان ف الشبكة (مثلا من التيليفون)، و تصيفط الملفات لـ WebDAV من بعد ما تكمل. |
-| 🧩 **Native messaging** | الـ extension يقدر يشغل الـ engine براسو و يهدر معاه عبر pipe — بلا port scan و بلا CORS. |
+| 🧩 **Native messaging** | الـ extension يقدر يشغل الـ engine براسو و يهدر معاه عبر pipe — بلا port scan و بلا CORS. (كان ماشي خدام قبل 1.8.0 حيت `nativeMessaging` كانت ناقصة من الـ manifest.) |
 | 🔗 **Pairing code** | الـ extension كيربط مع التطبيق بكود ديال 8 حروف (Settings → Browser integration) بلا ما تنسخ الـ token بيدك. |
 
 ---
@@ -156,7 +156,7 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Live updates over SSE**, reconnecting automatically; the UI never polls for progress.
 - **Real filenames** from `Content-Disposition` (including RFC 5987), unique-name handling, portable sanitisation.
 - **Dark & light themes**, six accents, responsive layout, keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+Enter`, `/`, `Esc`).
-- **Browser extension** (`extension/`, Manifest V3): right-click any link, image or media → *Download with GetWort*, grab **every link on the page** (Alt+Shift+L) or the current page (Alt+Shift+D), a live badge, take-over rules by size and extension, a popup with speed and queue, and a floating **“GetWort · video”** button on pages that actually play something (with a per-site block list); works in Chrome, Edge and Firefox.
+- **Browser extension** (`extension/` **1.8.0**, Manifest V3): right-click any link, image, media or selection → *Download with GetWort*; grab **every link / every image / every video / the streams the page plays** (or the current page, Alt+Shift+D / Alt+Shift+L); capture modes that fail open (click guard, `onDeterminingFilename`, `onCreated`) with a red `!` when the engine refuses; **the session's cookies and the Referer the page really sent ride along**, so a logged-in file downloads instead of a 403 HTML page; a **non-blocking sniffer** remembers HLS/DASH manifests and large progressive media per tab for the popup; a floating pill above the video you hover (per-site block list, follows scroll, resize and theater mode); and the **native messaging host** finally reachable (`nativeMessaging` was missing from the manifest, so the pipe never opened before this version). Works in Chrome, Edge, Brave and Firefox; CI now checks `node --check` on every script, builds both archives and runs `web-ext lint` on each push.
 - **HLS and DASH streams** (`.m3u8` / `.m3u` / `.mpd`): the master playlist or manifest is parsed, the rendition with the highest `BANDWIDTH` (HLS) or `bandwidth` (DASH) is chosen, and the segments are fetched **in parallel** — `connections` at a time, capped at 8, each holding a slot in the per-host budget — then appended in playlist order through a small reorder buffer, so the part file stays a plain append. DASH supports `SegmentTemplate` (with `SegmentTimeline` or a fixed duration), `SegmentList` and single-file `SegmentBase`.
 - **AES-128 HLS is decrypted on the fly**: `#EXT-X-KEY` is parsed (explicit `IV=` or the media-sequence IV), the key is fetched once, and each segment is decrypted with an in-tree AES-128-CBC before it touches the disk. `SAMPLE-AES`, DRM (`ContentProtection`) and byte-range segment lists are refused with a sentence that says why, instead of a broken file.
 - **Streams resume**: a `….part.hls.json` checkpoint remembers which segments a stream already appended (and which playlist they came from), so pausing, losing the network or restarting the app continues at the next segment — and a live playlist that shifted under it starts over instead of mixing two windows.

@@ -48,6 +48,27 @@
             <small>Leave every download to the browser until you switch this off again.</small>
           </span>
         </div>
+        <div class="check">
+          <input id="holdToCapture" type="checkbox" />
+          <span>
+            <b>Capture only with the key</b>
+            <small>The browser keeps every download unless you hold the bypass key on the click.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="sendSession" type="checkbox" />
+          <span>
+            <b>Send cookies and Referer</b>
+            <small>The session's cookies and the referer the page really sent — what a logged-in file needs. Sent only to your own engine on loopback.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="sniffMedia" type="checkbox" />
+          <span>
+            <b>Watch the page for media</b>
+            <small>Remembers HLS/DASH manifests and large video files per tab so the popup can offer them. Watching only: no page is slowed down.</small>
+          </span>
+        </div>
         <label>
           <span>Bypass key (hand this click back to the browser)</span>
           <select id="bypassKey">
@@ -154,6 +175,17 @@
           </div>
         </div>
         <p>Shortcuts: <kbd>Alt+Shift+D</kbd> current page · <kbd>Alt+Shift+L</kbd> every link on the page.</p>
+        <label>
+          <span>MIME types it should take over (empty = any type)</span>
+          <input id="mimeTypes" type="text" placeholder="application/zip, application/x-iso9660-image" />
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>From the app</h2>
+        <p style="margin-bottom: 10px">Take the download folder the app actually uses, instead of typing it twice.</p>
+        <button class="ghost" id="sync">Sync from GetWort</button>
+        <span class="status" id="sync-status"></span>
       </div>
 
       <button id="save">Save</button>

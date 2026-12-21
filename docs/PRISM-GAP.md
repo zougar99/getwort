@@ -40,7 +40,7 @@ scope; **—** = not in GetWort; **added** = built in this round.
 | Categories, queues, priority, scheduler, night window | **have** | `engine/src/manager.rs`, Settings → Schedule |
 | Global / per-download speed limits, turbo | **have** | `engine/src/ratelimit.rs` |
 | Clipboard monitor, batch add, list import | **have** (also aria2 list import) | `web/src/App.tsx`, `POST /api/downloads/import` |
-| Browser extension | **have, self-distributed** — pairs with a code, no Chrome Web Store listing | `extension/` |
+| Browser extension | **have, self-distributed** — pairs with a code, no store listing; 1.8.0 adds cookies/Referer forwarding, a non-blocking media sniffer, MIME rules, "capture only with the key", all-images/all-videos/streams menus and a capture switch in the popup | `extension/`, [`extension/README.md`](../extension/README.md) |
 | HLS + DASH | **have** — variant picking, parallel segments, AES-128 decryption, DASH `SegmentTemplate`/`List`/`Base` | `engine/src/job.rs` (`run_hls`), `engine/src/dash.rs`, `engine/src/aes.rs` |
 | **Video/audio pages (yt-dlp, 1800+ sites)** | **added** — yt-dlp resolves a quality, the *engine* downloads it | `engine/src/video.rs`, `GET /api/video`, `POST /api/video/add` |
 | **Per-host limits remembered across restarts** | **added** | `hosts.json`, `HostLimits::restore` |

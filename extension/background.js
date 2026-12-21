@@ -25,6 +25,14 @@ const SETTING_DEFAULTS = {
   excludedSites: '',
   /** Modifier that hands a click back to the browser. */
   bypassKey: 'alt',
+  /** MIME types the engine should take over, e.g. `application/zip`. */
+  mimeTypes: '',
+  /** Capture only when the bypass key is held (the reverse of the default). */
+  holdToCapture: false,
+  /** Send the session's cookies and the real Referer with the download. */
+  sendSession: true,
+  /** Remember the HLS/DASH/progressive media each tab plays, for the popup. */
+  sniffMedia: true,
 };
 
 /**
@@ -56,8 +64,11 @@ async function getSettings() {
     interrupt: true,
     minSizeMb: 0,
     extensions: '',
+    mimeTypes: '',
     notify: true,
     batchLimit: LINK_LIMIT,
+    sendSession: true,
+    holdToCapture: false,
   });
 }
 
@@ -310,6 +321,240 @@ async function engineFetch(config, path, init) {
   }
 }
 
+// ------------------------------------------------------- request context
+//
+// A download is only half the story: the file often needs the session's cookies
+// and the exact `Referer` the page sent — that is the difference between a 200
+// and a 403 on half the internet. Two sources, neither of them blocking:
+//
+//  * `webRequest.onSendHeaders` remembers, for a minute, the Cookie / Referer /
+//    User-Agent / Origin of the requests a tab made (`extraHeaders` is what makes
+//    the Cookie header visible at all);
+//  * `chrome.cookies.getAll({url})` fills the cookies in when the first source
+//    never saw the request (a download the browser started straight from a
+//    `Content-Disposition`, for instance).
+//
+// Both are best effort and both are optional: no headers is a valid answer, and
+// the download then goes out exactly as before.
+
+const CONTEXT_TTL_MS = 60_000;
+const CONTEXT_MAX = 400;
+const HEADER_NAMES = {
+  cookie: 'Cookie',
+  referer: 'Referer',
+  'user-agent': 'User-Agent',
+  origin: 'Origin',
+};
+
+/** `url` → `{ headers, at }`, pruned on write. */
+const contexts = new Map();
+
+function rememberContext(url, headers) {
+  if (!url) return;
+  contexts.set(url, { headers, at: Date.now() });
+  if (contexts.size <= CONTEXT_MAX) return;
+  for (const [key, value] of contexts) {
+    if (Date.now() - value.at > CONTEXT_TTL_MS) contexts.delete(key);
+  }
+  while (contexts.size > CONTEXT_MAX) {
+    const oldest = contexts.keys().next();
+    if (oldest.done) break;
+    contexts.delete(oldest.value);
+  }
+}
+
+/** Exact URL first, then the same URL without its query — a token changes. */
+function lookupContext(url) {
+  if (!url) return null;
+  const candidates = [url];
+  const bare = url.split(/[?#]/)[0];
+  if (bare !== url) candidates.push(bare);
+  for (const key of candidates) {
+    const hit = contexts.get(key);
+    if (hit && Date.now() - hit.at <= CONTEXT_TTL_MS) return hit.headers;
+  }
+  return null;
+}
+
+function rememberFromHeaders(details) {
+  if (!details || !Array.isArray(details.requestHeaders)) return;
+  const headers = {};
+  for (const header of details.requestHeaders) {
+    const name = String(header.name || '').toLowerCase();
+    const mapped = HEADER_NAMES[name];
+    if (!mapped || header.value == null) continue;
+    const value = String(header.value);
+    // A pathological header is not worth carrying into a download request.
+    if (!value || value.length > 8192) continue;
+    headers[mapped] = value;
+  }
+  if (Object.keys(headers).length > 0) rememberContext(details.url, headers);
+}
+
+/**
+ * Chromium wants `extraHeaders` in extraInfoSpec to expose `Cookie`; Firefox
+ * rejects that string outright, so the listener is registered twice-catch.
+ */
+function listenForHeaders() {
+  if (!chrome.webRequest || !chrome.webRequest.onSendHeaders) return;
+  const filter = { urls: ['http://*/*', 'https://*/*'] };
+  try {
+    chrome.webRequest.onSendHeaders.addListener(rememberFromHeaders, filter, [
+      'requestHeaders',
+      'extraHeaders',
+    ]);
+    return;
+  } catch {
+    // fall through to the plain flavour
+  }
+  try {
+    chrome.webRequest.onSendHeaders.addListener(rememberFromHeaders, filter, ['requestHeaders']);
+  } catch {
+    /* the cookies API still covers the common case */
+  }
+}
+listenForHeaders();
+
+/** The session's cookies for one URL, in `name=value; …` order. */
+async function cookieHeader(url) {
+  if (!chrome.cookies || !chrome.cookies.getAll) return '';
+  try {
+    const jar = await chrome.cookies.getAll({ url });
+    return jar
+      .slice()
+      .sort((left, right) => (right.path || '').length - (left.path || '').length)
+      .map((cookie) => `${cookie.name}=${cookie.value}`)
+      .join('; ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * What the engine should send with this URL. `referer` is the browser's own
+ * value when it has one — it is the truthful one — and the page URL otherwise.
+ */
+async function requestHeadersFor(url, referer) {
+  if (!cachedSettings.sendSession) return undefined;
+  const remembered = lookupContext(url) || {};
+  const headers = {};
+  for (const [name, value] of Object.entries(remembered)) headers[name] = value;
+  if (!headers.Cookie) {
+    const jar = await cookieHeader(url);
+    if (jar) headers.Cookie = jar;
+  }
+  const referrer = (referer || remembered.Referer || '').trim();
+  if (referrer && /^https?:/i.test(referrer)) headers.Referer = referrer;
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
+// -------------------------------------------------------------- media sniffer
+//
+// `webRequest.onHeadersReceived` without blocking: it only watches, so a page is
+// never slowed down by it. Manifests are always kept; progressive media only when
+// it is big enough to be a file rather than a sound effect; segments are dropped
+// once a manifest is known (a 4-second `.ts` is not a download).
+
+const MEDIA_MIN_BYTES = 64 * 1024;
+const MANIFEST_PATTERN = /\.(m3u8|mpd)([?#]|$)/i;
+const SEGMENT_PATTERN = /\.(ts|m4s|aac|m4v)([?#]|$)/i;
+const MEDIA_TYPE = /^(video|audio)\//i;
+const IGNORED_HOSTS = /(^|\.)googlevideo\.com$/i;
+
+function headerValue(headers, name) {
+  const wanted = name.toLowerCase();
+  for (const header of headers || []) {
+    if (String(header.name || '').toLowerCase() === wanted && header.value != null) {
+      return String(header.value);
+    }
+  }
+  return '';
+}
+
+function mediaKey(tabId) {
+  return `media:${tabId}`;
+}
+
+async function listMedia(tabId) {
+  if (!chrome.storage.session) return [];
+  try {
+    const stored = await chrome.storage.session.get({ [mediaKey(tabId)]: [] });
+    const list = stored[mediaKey(tabId)];
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+async function rememberMedia(tabId, entry) {
+  if (!chrome.storage.session) return;
+  const list = await listMedia(tabId);
+  if (list.some((item) => item.url === entry.url)) return;
+  const next = [entry, ...list].slice(0, 30);
+  try {
+    await chrome.storage.session.set({ [mediaKey(tabId)]: next });
+  } catch {
+    /* session storage can be unavailable in private windows */
+  }
+}
+
+function sniff(details) {
+  if (!cachedSettings.sniffMedia) return;
+  if (!details || details.tabId < 0) return;
+  const url = details.url || '';
+  if (!/^https?:/i.test(url)) return;
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return;
+  }
+  if (IGNORED_HOSTS.test(host)) return;
+
+  const type = headerValue(details.responseHeaders, 'content-type');
+  const length = Number(headerValue(details.responseHeaders, 'content-length')) || 0;
+  const manifest = MANIFEST_PATTERN.test(url);
+  if (!manifest) {
+    if (SEGMENT_PATTERN.test(url)) return;
+    if (!MEDIA_TYPE.test(type)) return;
+    if (length > 0 && length < MEDIA_MIN_BYTES) return;
+  }
+  void rememberMedia(details.tabId, {
+    url,
+    kind: /\.mpd([?#]|$)/i.test(url) ? 'dash' : /\.m3u8([?#]|$)/i.test(url) ? 'hls' : 'file',
+    type,
+    size: length,
+    at: Date.now(),
+  });
+}
+
+function listenForMedia() {
+  if (!chrome.webRequest || !chrome.webRequest.onHeadersReceived) return;
+  try {
+    chrome.webRequest.onHeadersReceived.addListener(
+      sniff,
+      { urls: ['http://*/*', 'https://*/*'] },
+      ['responseHeaders'],
+    );
+  } catch {
+    /* no sniffer: the popup falls back to the page's own resource list */
+  }
+}
+listenForMedia();
+
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo || !(changeInfo.status === 'loading' || changeInfo.url)) return;
+    if (!chrome.storage.session) return;
+    // A new page: the previous page's media list is no longer true.
+    try {
+      void chrome.storage.session.remove(mediaKey(tabId));
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
 function clean(urls) {
   const seen = new Set();
   const result = [];
@@ -332,6 +577,12 @@ async function addDownloads(urls, overrides = {}) {
     priority: Number(config.priority) || 1,
   };
   if (config.dir) payload.dir = config.dir;
+  if (list.length === 1) {
+    // One link the user chose by hand: the session's cookies come along, so a
+    // logged-in file (a receipt, an export, a private asset) actually downloads.
+    const headers = await requestHeadersFor(list[0], '');
+    if (headers) payload.headers = headers;
+  }
 
   const response = await engineFetch(config, '/api/downloads', {
     method: 'POST',
@@ -358,6 +609,25 @@ async function engineCall(path, options = {}) {
   const response = await engineFetch(config, path, options);
   if (!response.ok) throw new Error(`engine said ${response.status}`);
   return response.json();
+}
+
+/**
+ * Fail open, but say so: when the engine refuses or is not running, the browser
+ * keeps the download and the toolbar shows a red `!` for a minute. A user who
+ * cannot tell "the app took it" from "nothing happened" will not trust either.
+ */
+async function flashFailure() {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+    await chrome.action.setBadgeText({ text: '!' });
+    await chrome.action.setTitle({ title: 'GetWort did not take the last download' });
+  } catch {
+    return;
+  }
+  setTimeout(() => {
+    void chrome.action.setTitle({ title: 'GetWort' });
+    void refreshBadge();
+  }, 60_000);
 }
 
 /** Badge shows how many downloads are running right now. */
@@ -424,6 +694,52 @@ function collectLinks() {
   });
 }
 
+/**
+ * Runs inside the page: everything of one kind. Injected as a function, so it
+ * cannot use anything from this file — it must stand on its own.
+ */
+function collectByKind(kind) {
+  const out = [];
+  const seen = new Set();
+  const push = (url, text) => {
+    if (typeof url !== 'string' || !/^https?:/i.test(url) || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, text: String(text || '').slice(0, 120) });
+  };
+  if (kind === 'images') {
+    for (const image of document.querySelectorAll('img[src]')) {
+      push(image.currentSrc || image.src, image.alt || 'image');
+    }
+    for (const image of document.querySelectorAll('picture source[srcset], img[srcset]')) {
+      const first = (image.getAttribute('srcset') || '').split(',').pop() || '';
+      push(first.trim().split(/\s+/)[0], 'image');
+    }
+  } else if (kind === 'videos') {
+    for (const media of document.querySelectorAll('video, audio, source')) {
+      push(media.currentSrc || media.src, media.tagName.toLowerCase());
+    }
+    for (const frame of document.querySelectorAll('iframe[src]')) {
+      if (/\.(mp4|webm|m3u8|mpd)([?#]|$)/i.test(frame.src)) push(frame.src, 'frame');
+    }
+  } else if (kind === 'streams') {
+    try {
+      for (const entry of performance.getEntriesByType('resource') || []) {
+        if (/\.(m3u8|mpd)([?#]|$)/i.test(entry.name)) push(entry.name, 'stream');
+      }
+    } catch {
+      /* a locked-down performance API simply yields fewer results */
+    }
+    for (const media of document.querySelectorAll('video, audio, source')) {
+      push(media.currentSrc || media.src, 'stream');
+    }
+  } else {
+    for (const anchor of document.querySelectorAll('a[href]')) {
+      push(anchor.href, (anchor.textContent || '').trim());
+    }
+  }
+  return out;
+}
+
 function extensionFilter(list, extensions) {
   const wanted = (extensions || '')
     .split(/[\s,]+/)
@@ -434,6 +750,28 @@ function extensionFilter(list, extensions) {
     const clean = entry.url.split(/[?#]/)[0].toLowerCase();
     return wanted.some((extension) => clean.endsWith(`.${extension}`));
   });
+}
+
+/**
+ * Every item of one kind on the page. `kind` is links | images | videos | streams
+ * and `only` (optional) keeps the ones whose URL ends with a listed extension —
+ * "all images" on a gallery page should not queue the tracker pixels too.
+ */
+async function grabKind(tabId, kind, overrides = {}) {
+  const config = await getSettings();
+  const [result] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: collectByKind,
+    args: [kind],
+  });
+  let found = (result && result.result) || [];
+  if (kind === 'links' && config.extensions) found = extensionFilter(found, config.extensions);
+  if (kind === 'images') {
+    found = found.filter((entry) => /\.(png|jpe?g|webp|gif|avif|svg|bmp|tiff?)([?#]|$)/i.test(entry.url));
+  }
+  const urls = found.slice(0, Number(config.batchLimit) || LINK_LIMIT).map((entry) => entry.url);
+  if (urls.length === 0) throw new Error(`no ${kind} on this page`);
+  return addDownloads(urls, overrides);
 }
 
 async function grabLinks(tabId, overrides = {}) {
@@ -466,6 +804,21 @@ chrome.runtime.onInstalled.addListener(() => {
       title: 'Send every link on this page to GetWort',
       contexts: ['page', 'selection'],
     });
+    chrome.contextMenus.create({
+      id: 'getwort-images',
+      title: 'Send every image on this page to GetWort',
+      contexts: ['page'],
+    });
+    chrome.contextMenus.create({
+      id: 'getwort-videos',
+      title: 'Send every video on this page to GetWort',
+      contexts: ['page', 'video', 'audio'],
+    });
+    chrome.contextMenus.create({
+      id: 'getwort-streams',
+      title: 'Send the streams this page plays to GetWort',
+      contexts: ['page'],
+    });
   });
   chrome.alarms.create('getwort-badge', { periodInMinutes: 1 });
   void refreshBadge();
@@ -496,8 +849,9 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
-    if (info.menuItemId === 'getwort-grab' && tab && tab.id) {
-      await grabLinks(tab.id);
+    const kinds = { 'getwort-grab': 'links', 'getwort-images': 'images', 'getwort-videos': 'videos', 'getwort-streams': 'streams' };
+    if (kinds[info.menuItemId] && tab && tab.id) {
+      await grabKind(tab.id, kinds[info.menuItemId]);
       return;
     }
     const url = info.linkUrl || info.srcUrl || info.selectionText || info.pageUrl || (tab && tab.url);
@@ -557,10 +911,17 @@ function isExcluded(url, list) {
 }
 
 /** Rules that do not need the network — everything the cached settings can answer. */
-function captureRules(url, size) {
+/**
+ * Rules that do not need the network — everything the cached settings can answer.
+ *
+ * `fromClick` matters: in "capture only with the key" mode the download hooks stay
+ * out of the way entirely, and only a click that held the key is accepted.
+ */
+function captureRules(url, size, mime, fromClick = false) {
   const config = cachedSettings;
   if (config.paused) return false;
   if (!config.takeover) return false;
+  if (config.holdToCapture && !fromClick) return false;
   if (!/^https?:/i.test(url)) return false;
   if (isExcluded(url, config.excludedSites)) return false;
   const minSize = Number(config.minSizeMb) || 0;
@@ -569,33 +930,47 @@ function captureRules(url, size) {
     const [entry] = extensionFilter([{ url }], config.extensions);
     if (!entry) return false;
   }
+  if (config.mimeTypes) {
+    const wanted = String(config.mimeTypes)
+      .split(/[\s,]+/)
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean);
+    const type = String(mime || '').toLowerCase().split(';')[0].trim();
+    if (wanted.length > 0 && type) {
+      const hit = wanted.some((entry) => type === entry || type.startsWith(entry));
+      if (!hit) return false;
+    }
+  }
   return true;
 }
 
-/** Port lookups are cached too: a probe must never sit in the download's way. */
-async function enginePortNow() {
-  if (cachedPort) {
-    if (await probe(cachedPort)) return cachedPort;
-    cachedPort = 0;
-  }
-  return discoverPort();
-}
-
-/** Ask the engine to take the URL. Resolves `true` only when it accepted. */
+/**
+ * Ask the engine to take the URL. Resolves `true` only when it accepted.
+ *
+ * This goes through `engineFetch`, which means the same three things every other
+ * call gets: the native host when it is installed, the bearer token when the
+ * engine is paired, and one re-scan when the app moved ports. The hand-rolled
+ * `fetch` this replaces sent no token at all, so a paired engine refused every
+ * capture with a 401 — the capture looked broken while the app was fine.
+ */
 async function offerToEngine({ url, filename, referrer }) {
-  const port = await enginePortNow();
-  if (!port) return false;
   const payload = { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
   if (cachedSettings.dir) payload.dir = cachedSettings.dir;
   if (filename) payload.fileName = filename;
+  const headers = await requestHeadersFor(url, referrer);
+  if (headers) payload.headers = headers;
   try {
-    const response = await fetch(`${apiBase(port)}/api/downloads`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
-    });
-    return response.ok;
+    const response = await engineFetch(
+      { port: cachedPort || DEFAULT_PORT, notify: false },
+      '/api/downloads',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
+      },
+    );
+    return Boolean(response && response.ok);
   } catch {
     return false;
   }
@@ -636,7 +1011,7 @@ async function onDetermining(item, suggest) {
 
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
-  if (!captureRules(url, size)) {
+  if (!captureRules(url, size, item.mime)) {
     release();
     return;
   }
@@ -654,6 +1029,7 @@ async function onDetermining(item, suggest) {
 
   if (!accepted) {
     release();
+    void flashFailure();
     return;
   }
   release();
@@ -665,7 +1041,7 @@ async function onDetermining(item, suggest) {
 chrome.downloads.onCreated.addListener((item) => {
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
-  if (alreadyDecided(item.id) || !captureRules(url, size)) return;
+  if (alreadyDecided(item.id) || !captureRules(url, size, item.mime)) return;
 
   // Cancel first, decide after: every awaited millisecond is a byte on disk.
   const cancelled = chrome.downloads.cancel(item.id).catch(() => {});
@@ -686,6 +1062,7 @@ chrome.downloads.onCreated.addListener((item) => {
         return;
       }
       // Fail open: the engine said no, so give the download back to the browser.
+      void flashFailure();
       try {
         await chrome.downloads.download({ url, conflictAction: 'uniquify' });
       } catch {
@@ -710,7 +1087,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.type === 'takeover-click') {
         const url = String(message.url || '');
         const filename = message.filename ? String(message.filename) : undefined;
-        if (!captureRules(url, 0)) {
+        // A click is the only path that knows whether the bypass key was held,
+        // which is what "capture only with the key" is built on.
+        if (cachedSettings.holdToCapture && !message.bypass) {
+          sendResponse({ accepted: false, reason: 'key' });
+          return;
+        }
+        if (!captureRules(url, 0, message.mime, true)) {
           sendResponse({ accepted: false, reason: 'rules' });
           return;
         }
@@ -734,6 +1117,42 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           func: collectStreams,
         });
         sendResponse({ ok: true, streams: (result && result.result) || [] });
+        return;
+      }
+      if (message.type === 'media') {
+        const media = await listMedia(Number(message.tabId));
+        sendResponse({ ok: true, media });
+        return;
+      }
+      if (message.type === 'grab-kind') {
+        const added = await grabKind(Number(message.tabId), String(message.kind || 'links'), message.overrides || {});
+        sendResponse({ ok: true, added });
+        return;
+      }
+      if (message.type === 'pause-capture') {
+        const value = Boolean(message.value);
+        await chrome.storage.local.set({ paused: value });
+        cachedSettings.paused = value;
+        sendResponse({ ok: true, paused: value });
+        return;
+      }
+      if (message.type === 'capture-state') {
+        const { paused, takeover, holdToCapture } = await chrome.storage.local.get({
+          paused: false,
+          takeover: false,
+          holdToCapture: false,
+        });
+        sendResponse({ ok: true, paused, takeover, holdToCapture });
+        return;
+      }
+      if (message.type === 'open-app') {
+        const port = await discoverPort();
+        if (!port) {
+          sendResponse({ ok: false, error: 'the app is not running' });
+          return;
+        }
+        await chrome.tabs.create({ url: apiBase(port) });
+        sendResponse({ ok: true });
         return;
       }
       if (message.type === 'count-links') {
@@ -783,6 +1202,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           nativeHost: null,
         });
         sendResponse({ ok: true, paired: Boolean(token), engineVersion, nativeHost });
+        return;
+      }
+      if (message.type === 'sync-from-app') {
+        // The app knows where it saves files and how it orders the queue; asking
+        // it is better than making the user retype both.
+        const settings = await engineCall('/api/settings');
+        const dir = String(settings.downloadDir || settings.download_dir || '');
+        const priority = Number(settings.priority);
+        const patch = {};
+        if (dir) patch.dir = dir;
+        if (Number.isFinite(priority) && priority >= 0 && priority <= 2) patch.priority = priority;
+        if (Object.keys(patch).length === 0) {
+          sendResponse({ ok: false, error: 'the engine sent no folder' });
+          return;
+        }
+        await chrome.storage.local.set(patch);
+        sendResponse({ ok: true, ...patch });
         return;
       }
       if (message.type === 'discover') {

@@ -74,6 +74,8 @@
       }
       button:disabled { opacity: 0.5; cursor: default; }
       .hint { color: var(--muted); font-size: 11px; margin: 6px 0 0; }
+      .toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 10px 0 0; cursor: pointer; }
+      .toggle input { width: auto; margin: 0; }
       ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
       li {
         padding: 7px 9px;
@@ -119,8 +121,20 @@
       <button class="ghost" id="resume">Resume all</button>
     </div>
 
+    <div class="row">
+      <button class="ghost" id="all-images">All images</button>
+      <button class="ghost" id="all-videos">All videos</button>
+      <button class="ghost" id="open-app">Open GetWort</button>
+    </div>
+
+    <label class="toggle">
+      <input type="checkbox" id="capture" checked />
+      <span>Take over browser downloads</span>
+    </label>
+    <p class="hint" id="capture-note"></p>
+
     <div id="streams" class="streams" hidden>
-      <div class="stream-head">Video stream on this page</div>
+      <div class="stream-head" id="stream-head">Media on this page</div>
       <ul id="stream-list"></ul>
     </div>
 

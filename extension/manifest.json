@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GetWort Download Manager",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Hand every download to the local GetWort engine: click capture, take-over of the browser downloader, link grabber, live badge and a floating video button.",
   "permissions": [
     "contextMenus",
@@ -10,7 +10,11 @@
     "scripting",
     "downloads",
     "notifications",
-    "alarms"
+    "alarms",
+    "nativeMessaging",
+    "cookies",
+    "webRequest",
+    "tabs"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

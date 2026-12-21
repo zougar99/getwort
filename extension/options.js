@@ -16,6 +16,10 @@ async function load() {
     paused: false,
     excludedSites: '',
     bypassKey: 'alt',
+    mimeTypes: '',
+    holdToCapture: false,
+    sendSession: true,
+    sniffMedia: true,
   });
   $('port').value = stored.port;
   $('dir').value = stored.dir;
@@ -31,6 +35,10 @@ async function load() {
   $('paused').checked = stored.paused;
   $('excludedSites').value = stored.excludedSites || '';
   $('bypassKey').value = stored.bypassKey || 'alt';
+  $('mimeTypes').value = stored.mimeTypes || '';
+  $('holdToCapture').checked = Boolean(stored.holdToCapture);
+  $('sendSession').checked = Boolean(stored.sendSession);
+  $('sniffMedia').checked = Boolean(stored.sniffMedia);
 }
 
 async function check() {
@@ -117,6 +125,24 @@ $('unpair').addEventListener('click', async () => {
   $('status').textContent = 'this browser is no longer paired';
 });
 
+$('sync').addEventListener('click', async () => {
+  $('sync-status').textContent = 'asking the engine…';
+  const result = await send({ type: 'sync-from-app' });
+  if (result && result.ok) {
+    if (result.dir) {
+      $('dir').value = result.dir;
+      await chrome.storage.local.set({ dir: result.dir });
+    }
+    if (Number.isFinite(Number(result.priority))) {
+      $('priority').value = String(result.priority);
+      await chrome.storage.local.set({ priority: Number(result.priority) });
+    }
+    $('sync-status').textContent = result.dir ? `folder: ${result.dir}` : 'synced';
+  } else {
+    $('sync-status').textContent = (result && result.error) || 'the app is not reachable';
+  }
+});
+
 $('save').addEventListener('click', async () => {
   await chrome.storage.local.set({
     port: Number($('port').value) || 5178,
@@ -133,6 +159,10 @@ $('save').addEventListener('click', async () => {
     paused: $('paused').checked,
     excludedSites: $('excludedSites').value.trim(),
     bypassKey: $('bypassKey').value,
+    mimeTypes: $('mimeTypes').value.trim(),
+    holdToCapture: $('holdToCapture').checked,
+    sendSession: $('sendSession').checked,
+    sniffMedia: $('sniffMedia').checked,
   });
   $('status').textContent = 'saved';
   void check();
