@@ -42,6 +42,8 @@ USAGE
   getwort turbo <minutes|off>     logs [n]
   getwort check <url>
   getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
+  getwort hf <owner/repo|hf:owner/repo/file> [--path FILE] [--dir PATH] [--dry]
+  getwort mcp                    # Model Context Protocol server on stdin/stdout
 
 ENV
   GETWORT_PORT   engine port (default 5178)
@@ -107,6 +109,17 @@ fn human(bytes: f64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+fn print_hf_file(row: &Value) {
+    let path = row.get("path").and_then(Value::as_str).unwrap_or("?");
+    let size = row.get("size").and_then(Value::as_f64).unwrap_or(0.0);
+    let verified = if row.get("sha256").and_then(Value::as_str).is_some() {
+        "  sha256"
+    } else {
+        ""
+    };
+    println!("  {:>10}  {}{}", human(size), path, verified);
 }
 
 fn print_download(row: &Value) {
@@ -198,6 +211,108 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             }
             if added.is_empty() {
                 return Err("nothing was added".to_string());
+            }
+        }
+        "hf" => {
+            // A model repository: list it, then queue one file.
+            let mut input = String::new();
+            let mut path: Option<String> = None;
+            let mut dir: Option<String> = None;
+            let mut dry = false;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--path" | "-p" => {
+                        path = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    "--dir" => {
+                        dir = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    "--dry" => {
+                        dry = true;
+                        index += 1;
+                    }
+                    other => {
+                        input = other.to_string();
+                        index += 1;
+                    }
+                }
+            }
+            if input.is_empty() {
+                return Err("hf needs a repository (`owner/name`) or a link".to_string());
+            }
+            let listing = call("GET", &format!("/api/hf?input={}", encode(&input)), None).await?;
+            let repo = listing
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let revision = listing
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("main");
+            if dry {
+                println!("{repo} @ {revision}");
+                match listing.get("file").filter(|value| value.is_object()) {
+                    Some(file) => print_hf_file(file),
+                    None => {
+                        for row in listing
+                            .get("files")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            print_hf_file(&row);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if path.is_none() && listing.get("file").is_none() {
+                return Err(
+                    "Which file? Pass --path <file> (run with --dry to see the list)".to_string(),
+                );
+            }
+            let result = call(
+                "POST",
+                "/api/hf/add",
+                Some(json!({ "input": input, "path": path, "dir": dir })),
+            )
+            .await?;
+            if let Some(row) = result.get("download") {
+                print_download(row);
+            }
+            if let Some(resolved) = result.get("resolved") {
+                println!(
+                    "{} · {}{}",
+                    resolved.get("path").and_then(Value::as_str).unwrap_or("?"),
+                    human(resolved.get("size").and_then(Value::as_f64).unwrap_or(0.0)),
+                    if resolved.get("sha256").and_then(Value::as_str).is_some() {
+                        " · sha256 published"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        "mcp" => {
+            // Model Context Protocol over stdio: an agent's way in. Every tool
+            // is a REST call the UI already makes.
+            use std::io::{BufRead, Write};
+            let rest = getwort_engine::mcp::Rest::new(base(), token());
+            let mut server = getwort_engine::mcp::Server::new(rest, env!("CARGO_PKG_VERSION"));
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if let Some(answer) = server.handle_line(&line).await {
+                    let _ = writeln!(stdout, "{answer}");
+                    let _ = stdout.flush();
+                }
             }
         }
         "video" => {

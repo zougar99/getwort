@@ -52,6 +52,8 @@ records every step it took, in order, so a surprise is explainable afterwards.
 | — | Resource governor | partly | global/per-host/per-download limits, AIMD |
 | — | Multi-engine hub | not started | — |
 | — | Video & audio pages (yt-dlp as a lookup tool) | **shipped 1.5.0** | `engine/src/video.rs`, `GET /api/video`, `POST /api/video/add`, `getwort video` |
+| — | MCP server for agents (`getwort mcp`) | **shipped 1.5.0** | `engine/src/mcp.rs`, [`docs/AGENTS.md`](AGENTS.md) |
+| — | Hugging Face models by name/link | **shipped 1.5.0** | `engine/src/hf.rs`, `GET /api/hf`, `POST /api/hf/add`, `getwort hf` |
 | — | Remembered per-host limits | **shipped 1.5.0** | `engine/src/hosts.rs` (`hosts.json`), `HostLimits::restore` |
 | — | Recovery simulator | not started | crash-safe parts + `*.getwort.part` cleanup |
 

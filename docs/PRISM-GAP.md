@@ -49,9 +49,9 @@ scope; **—** = not in GetWort; **added** = built in this round.
 | Mini window | **have** | `web/src/components/MiniWidget.tsx` |
 | BitTorrent / magnet | — | — |
 | FTP / FTPS | — | `Manager::add` accepts only `http(s)` |
-| Hugging Face model browser (name/search, per-file SHA-256, gated, mirrors, LM Studio folder) | — | — |
+| Hugging Face downloads (name/link, per-file SHA-256, gated, mirrors) | **added** — the listing half of the browser, not an LM Studio folder | `engine/src/hf.rs`, `GET /api/hf` |
 | Prism Send (LocalSend-compatible LAN transfer) | — | WebDAV *upload after finish* exists, receiving does not |
-| MCP server + CLI for AI agents | — (the CLI exists: `getwort`, and now `getwort video`) | `engine/src/bin/getwort.rs` |
+| MCP server + CLI for AI agents | **added** — `getwort mcp`, six tools over stdio JSON-RPC; the CLI existed already | `engine/src/mcp.rs`, [`AGENTS.md`](AGENTS.md) |
 | Signed / notarized installers | — (Prism does not have them either) | — |
 | Public benchmark page, live demo | — (GetWort measures with `mz1-bench` instead) | `engine/src/bin/mz1-bench.rs` |
 
@@ -137,6 +137,23 @@ unknown format id instead of silently downloading something else.
   a download-on-demand dance. Until then GetWort says so in the UI instead of
   pretending.
 
+### 3.4 Second pass: the agent surface, and models
+
+The two cheapest *differentiating* items from §6 were built rather than
+promised, because both reuse what exists:
+
+- **`getwort mcp`** — an MCP server over stdio, six tools, each one a REST call
+  the UI already makes. A tool failure is `isError`, not a dropped connection;
+  `paused: true` becomes `start: false`; a missing `url` is answered before the
+  engine is touched. See [`AGENTS.md`](AGENTS.md).
+- **`hf:owner/repo/file`** — the Hub's published SHA-256 for LFS files becomes
+  the download's checksum, so weights are verified by the same finish path as
+  everything else. Tokens are sent only to the Hub, mirrors are a setting, and
+  the listing is best effort so an API outage never blocks a download.
+
+Still missing from that list: BitTorrent, FTP, LocalSend, muxing — unchanged,
+and still for the reasons in §4.
+
 ## 5. Where GetWort is ahead, and should stay
 
 - **Mission Control** — the whole queue as one screen, not a list.
@@ -153,13 +170,11 @@ unknown format id instead of silently downloading something else.
 
 Cheapest-first, with the cost honestly stated:
 
-1. **MCP server** (`getwort mcp`, stdio JSON-RPC): `add_download`,
-   `list_downloads`, `check_link`, `dna_verify`. ~300 lines, no new engine
-   concept, and it makes the CLI an agent surface.
-2. **Hugging Face as a recipe, not a screen**: a `hf://repo/file` resolver
-   (listing + LFS sizes + per-file SHA-256 into `checksum`) reusing §3.1's
-   resolve-then-add shape. ~200 lines.
+1. ~~**MCP server**~~ — done in §3.4.
+2. ~~**Hugging Face resolver**~~ — done in §3.4.
 3. **FTP read path**: `REST`/`SIZE` resume in a `ftp.rs` behind the same
-   `probe`/`job` interface. Days, not hours.
-4. **Muxing**: only if GetWort starts shipping ffmpeg, i.e. accept the installer
+   `probe`/`job` interface. Days, not hours. This is now the largest real gap.
+4. **LocalSend-compatible receive** (Prism Send): discovery plus an HTTP
+   receiver; fits next to the existing `allow_lan` mode.
+5. **Muxing**: only if GetWort starts shipping ffmpeg, i.e. accept the installer
    weight. Otherwise keep saying what it cannot do.

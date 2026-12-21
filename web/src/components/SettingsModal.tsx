@@ -1677,6 +1677,40 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 </div>
 
                 <div className="settings-card">
+                  <div className="card-title">Hugging Face</div>
+                  <div className="card-field">
+                    <span className="field-label">Token (gated repositories)</span>
+                    <input
+                      className="input mono"
+                      type="password"
+                      placeholder="hf_… (optional)"
+                      autoComplete="new-password"
+                      value={settings.hfToken}
+                      aria-label="Hugging Face token"
+                      onChange={(event) => change({ hfToken: event.target.value })}
+                    />
+                    <small className="hint-text">
+                      Sent only to the Hub — as a bearer header on the file listing and on the download itself. Never
+                      stored anywhere else.
+                    </small>
+                  </div>
+                  <div className="card-field" style={{ marginTop: 8 }}>
+                    <span className="field-label">Mirror</span>
+                    <input
+                      className="input mono"
+                      placeholder="https://huggingface.co"
+                      spellCheck={false}
+                      value={settings.hfMirror}
+                      aria-label="Hugging Face mirror"
+                      onChange={(event) => change({ hfMirror: event.target.value })}
+                    />
+                    <small className="hint-text">
+                      Another base URL with the same layout (for example <code>https://hf-mirror.com</code>).
+                    </small>
+                  </div>
+                </div>
+
+                <div className="settings-card">
                   <div className="card-title">Webhook</div>
                   <Row
                     title="POST a JSON body when a download ends"

@@ -85,6 +85,8 @@ npm run dev          # http://localhost:5173، كيدير proxy لـ /api على
 | 🎨 **Dark / Light** | 6 ألوان، glass effect، و واجهة كتجاوب مع كل المقاسات. |
 | 🔗 **Drag & Drop** | شد أي لينك و طيحو فوق النافذة، ولا Ctrl+V. |
 | 🎥 **Video / Audio pages** | حط لينك ديال صفحة فيديو → `yt-dlp` كيجيب غير اللينك المباشر و الـ headers، و **الـ engine** هو اللي كيحمل: 32 اتصال، resume، checksum، و DNA. اختياري، و ما كاينش muxing (فيديو و صوت بجوج ملفات إلا كان الموقع كيعطي بجوج). |
+| 🤖 **MCP للأجونت** | `getwort mcp`: سيرفر Model Context Protocol على stdin/stdout، 6 أدوات، كل واحدة كتستعمل نفس الـ REST API ديال الواجهة. ماشي مفتوح بوحدو. |
+| 🧠 **Hugging Face** | `hf:owner/repo/file.gguf` ولا لينك ديال الـ Hub → تحميل عادي، و **الـ SHA-256 اللي كينشر الـ Hub كيولي هو الـ checksum**. الـ repos الـ gated كتحتاج token، و الـ mirror كيف ما بغيت. |
 | 🧠 **ذاكرة السيرفرات** | اللي تعلمنا من كل سيرفر (شحال من اتصال كيقبل) كيتسجل ف `hosts.json` و كيرجع من بعد إعادة التشغيل بالعمر ديالو. |
 | 🎬 **HLS + DASH** | `.m3u8` و `.mpd`: كتختار أحسن variant، الـ segments كيتحملو بالتوازي، **AES-128** كيتفك تشفيرو ف الطريق، و إلا وقف التحميل كيكمل من فين وقف. |
 | 📡 **Watchers (RSS)** | عطي لينك ديال feed ولا صفحة + pattern (`.mp3`، `.iso`…)، و كل 10 دقايق كيزيد اللينكات الجديدة بوحدو. |
@@ -160,6 +162,8 @@ Idle memory is dominated by the webview the OS already ships, not by a second br
 - **Streams resume**: a `….part.hls.json` checkpoint remembers which segments a stream already appended (and which playlist they came from), so pausing, losing the network or restarting the app continues at the next segment — and a live playlist that shifted under it starts over instead of mixing two windows.
 - **AIMD per server**: the connection cap a server teaches us is not permanent. Every clean answer counts, and after twelve of them (at most one probe a minute) the learned limit climbs by one socket — never above `maxPerHost`. A refusal drops the count back to zero, so the loop tightens fast and recovers slowly. *Servers in use* shows the progress (`↑7/12`).
 - **Video and audio pages** (optional, never bundled): `yt-dlp` is used as a *lookup* tool only — it returns the direct URL and the headers that CDN expects, and the **engine** downloads it with the usual 32 connections, resume, checksums and DNA entry. Formats are filtered to what this engine can actually fetch, so an `.m3u8` quality goes through the HLS path and an `.mpd` through the DASH one instead of being refused. Available in the add dialog (*Video or audio page*) and from the CLI. What GetWort does not do is **mux**: a page that only offers split video and audio gives you two files, and the UI says so.
+- **An MCP server for agents** (`getwort mcp`): stdio JSON-RPC, six tools (`add_download`, `hf_add`, `list_downloads`, `check_link`, `server_limits`, `hash_file`), each one a REST call the UI already makes. Off by default, documented in [`docs/AGENTS.md`](docs/AGENTS.md).
+- **Hugging Face models by name**: `hf:owner/repo/file.gguf` (or a `huggingface.co` / `hf-mirror.com` link) becomes a normal download, and **the Hub's published SHA-256 becomes the checksum**, so the bytes are verified by the usual finish path. Gated repositories use a token; the file listing is best effort so a download never fails because the API was down. Panel in the add dialog, `getwort hf`, and the `hf_add` MCP tool.
 - **Per-host lessons survive a restart**: what a server taught us about how many sockets it tolerates is kept with its age in `hosts.json`, so the first download after a restart is not throttled a second time.
 - **Native messaging host**: instead of guessing a port, the extension can ask the browser to launch the engine and talk over a pipe (`4-byte length + JSON`). One click in *Settings → Browser integration* writes the manifest for Chrome/Chromium/Edge/Brave and Firefox (Windows also gets the registry key); the host proxies `/api` calls with the caller's bearer token, so the extension needs neither a port nor CORS. `getwort-server --install-native-host <id>` and `--native-status` do the same from a terminal.
 - **Stream detection in the popup**: when the page is already playing something, the popup lists the manifests it fetched (`.m3u8` / `.mpd`) with **HLS** / **DASH** buttons that queue them straight into the engine — no network interception and no extra permission.
@@ -272,6 +276,9 @@ getwort check https://…        # HEAD probe: status, size, ranges, latency
 getwort logs 20                # last lines of the engine activity log
 getwort video https://…/watch?v=… --dry   # list the qualities yt-dlp found
 getwort video https://…/watch?v=… --audio  # resolve one and queue it
+getwort hf mlx-community/Llama-3.2-1B-4bit --dry           # list the files
+getwort hf hf:owner/repo/model-Q4_K_M.gguf --dir /models    # queue one, with its SHA-256
+getwort mcp                    # Model Context Protocol server on stdin/stdout
 ```
 
 Set `GETWORT_PORT` (default `5178`) or `GETWORT_HOST` when the engine listens somewhere else.

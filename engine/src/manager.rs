@@ -1001,6 +1001,12 @@ impl Shared {
                 settings.pairing_code = code;
             }
         }
+        if let Some(value) = patch.get("hfToken").and_then(|value| value.as_str()) {
+            settings.hf_token = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("hfMirror").and_then(|value| value.as_str()) {
+            settings.hf_mirror = value.trim().to_string();
+        }
         if let Some(value) = patch.get("ytDlpBin").and_then(|value| value.as_str()) {
             settings.yt_dlp_bin = value.trim().to_string();
         }

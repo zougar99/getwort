@@ -278,6 +278,22 @@ export const actions = {
       return result;
     }),
 
+  hfFiles: (input: string) => guard(() => api.hfFiles(input)),
+
+  hfAdd: (payload: { input: string; path?: string; dir?: string }) =>
+    guard(async () => {
+      const result = await api.hfAdd(payload);
+      pushToast(
+        result.resolved.sha256
+          ? `Added ${result.resolved.path} — SHA-256 published`
+          : `Added ${result.resolved.path}`,
+        'success',
+      );
+      playCue('add');
+      await refresh();
+      return result;
+    }),
+
   videoProbe: (url: string) => guard(() => api.videoProbe(url)),
 
   videoAdd: (payload: { url: string; formatId?: string; mode?: 'video' | 'audio'; dir?: string }) =>

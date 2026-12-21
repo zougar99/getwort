@@ -118,6 +118,22 @@ export interface VideoProbe {
   error?: string;
 }
 
+export interface HfFile {
+  path: string;
+  size: number;
+  sha256: string | null;
+  lfs: boolean;
+}
+
+export interface HfListing {
+  repo: string;
+  revision: string;
+  host: string;
+  gated: boolean;
+  file: (HfFile & { url: string | null }) | null;
+  files: HfFile[];
+}
+
 export interface BrowseResult {
   path: string;
   parent: string | null;
@@ -176,6 +192,23 @@ export const api = {
       '/api/video/add',
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+
+  // Hugging Face: list a repository, then queue one file (with its SHA-256).
+  hfFiles: (input: string) =>
+    request<HfListing>(`/api/hf?input=${encodeURIComponent(input)}`),
+
+  hfAdd: (payload: { input: string; path?: string; dir?: string }) =>
+    request<{
+      download: Download;
+      resolved: {
+        repo: string;
+        revision: string;
+        path: string;
+        url: string;
+        size: number | null;
+        sha256: string | null;
+      };
+    }>('/api/hf/add', { method: 'POST', body: JSON.stringify(payload) }),
 
   add: (payload: AddPayload) =>
     request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads', {

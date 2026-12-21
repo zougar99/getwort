@@ -3,9 +3,9 @@ import type { Settings } from '../types';
 import { actions, pushToast } from '../store';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
-import { Download, Folder, Link, Sliders, Video } from './Icons';
+import { Archive, Download, Folder, Link, Sliders, Video } from './Icons';
 import { formatBytes, PRIORITY_LABELS } from '../format';
-import type { VideoFormat, VideoProbe } from '../api';
+import type { HfListing, VideoFormat, VideoProbe } from '../api';
 
 interface Props {
   settings: Settings;
@@ -29,6 +29,10 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
   const [video, setVideo] = useState<VideoProbe | null>(null);
   const [videoBusy, setVideoBusy] = useState(false);
   const [formatId, setFormatId] = useState('');
+  // Hugging Face repositories: list the files, then queue one.
+  const [listing, setListing] = useState<HfListing | null>(null);
+  const [hfPath, setHfPath] = useState('');
+  const [hfBusy, setHfBusy] = useState(false);
 
   const urls = useMemo(() => {
     const seen = new Set<string>();
@@ -52,7 +56,8 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
     [mirrorText, urls],
   );
 
-  const invalid = text.trim().length > 0 && urls.length === 0;
+  // A Hub reference is not a link but it is not a mistake either.
+  const invalid = text.trim().length > 0 && urls.length === 0 && !/^hf:|huggingface\.co\/|hf-mirror\.com\//i.test(text);
 
   useEffect(() => {
     if (!dir) setDir(settings.downloadDir);
@@ -63,7 +68,22 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
   useEffect(() => {
     setVideo(null);
     setFormatId('');
+    setListing(null);
+    setHfPath('');
   }, [singleUrl]);
+
+  // A Hub reference is recognisable without asking the network — and it may be
+  // written as `hf:owner/repo`, which is not a URL, so it is picked out of the
+  // text instead of out of the parsed link list.
+  const hubInput = useMemo(() => {
+    for (const raw of text.split(/\s+/)) {
+      const candidate = raw.trim().replace(/^[<(]+|[>)]+$/g, '');
+      if (!candidate) continue;
+      if (/^hf:/i.test(candidate)) return candidate;
+      if (/huggingface\.co\/|hf-mirror\.com\//i.test(candidate)) return candidate;
+    }
+    return '';
+  }, [text]);
 
   const submit = async () => {
     if (urls.length === 0 || busy) return;
@@ -92,6 +112,25 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
     if (!result) return;
     setVideo(result);
     setFormatId(result.info?.formats[0]?.id ?? '');
+  };
+
+  const listRepo = async () => {
+    if (!hubInput || hfBusy) return;
+    setHfBusy(true);
+    const result = await actions.hfFiles(hubInput);
+    setHfBusy(false);
+    if (!result) return;
+    setListing(result);
+    const first = result.file?.path ?? result.files[0]?.path ?? '';
+    setHfPath(first);
+  };
+
+  const addHf = async () => {
+    if (!hubInput || hfBusy || !hfPath) return;
+    setHfBusy(true);
+    const result = await actions.hfAdd({ input: hubInput, path: hfPath, dir: dir || undefined });
+    setHfBusy(false);
+    if (result) onClose();
   };
 
   const addVideo = async () => {
@@ -251,6 +290,61 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
                 <span className="hint-text">
                   The engine downloads the resolved URL with {settings.connections} connections, resume and checksum —
                   yt-dlp is only used to look the page up.
+                </span>
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {hubInput ? (
+          <div className="field">
+            <div className="label">
+              <Archive size={13} />
+              Hugging Face repository
+              <span className="hint">the Hub&apos;s SHA-256 becomes the checksum</span>
+            </div>
+            {listing === null ? (
+              <div className="input-row">
+                <button className="btn btn-sm" onClick={() => void listRepo()} disabled={hfBusy} type="button">
+                  <Archive size={15} />
+                  {hfBusy ? 'Listing…' : 'List files'}
+                </button>
+                <span className="hint-text" style={{ alignSelf: 'center' }}>
+                  Gated repositories need a token in Settings → Automation.
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="hint-text">
+                  {listing.repo} @ {listing.revision} · {listing.files.length} files
+                </div>
+                <div className="input-row">
+                  <select
+                    className="input"
+                    value={hfPath}
+                    aria-label="Model file"
+                    onChange={(event) => setHfPath(event.target.value)}
+                  >
+                    {(listing.file ? [listing.file] : listing.files).map((file) => (
+                      <option key={file.path} value={file.path}>
+                        {file.path} · {formatBytes(file.size)}
+                        {file.sha256 ? ' · sha256' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void addHf()}
+                    disabled={hfBusy || !hfPath}
+                    type="button"
+                  >
+                    <Download size={15} />
+                    {hfBusy ? 'Queueing…' : 'Download file'}
+                  </button>
+                </div>
+                <span className="hint-text">
+                  The file is fetched from {listing.host} like any other download — connections, resume, and the
+                  published hash verified at the end.
                 </span>
               </>
             )}

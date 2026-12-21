@@ -25,6 +25,8 @@ pub mod store;
 pub mod webhook;
 pub mod types;
 pub mod video;
+pub mod hf;
+pub mod mcp;
 pub mod util;
 
 use crate::manager::Shared;

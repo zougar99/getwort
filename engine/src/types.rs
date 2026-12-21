@@ -324,6 +324,12 @@ pub struct Settings {
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
     pub pairing_code: String,
+    /// Hugging Face token, for gated repositories. Sent only to the Hub.
+    #[serde(default)]
+    pub hf_token: String,
+    /// Hub base URL, e.g. `https://hf-mirror.com`. Empty = huggingface.co.
+    #[serde(default)]
+    pub hf_mirror: String,
     /// Where `yt-dlp` lives, for video/audio pages. Empty = "yt-dlp" on PATH.
     #[serde(default)]
     pub yt_dlp_bin: String,
@@ -394,6 +400,8 @@ impl Default for Settings {
             api_token: String::new(),
             pairing_code: String::new(),
             yt_dlp_bin: String::new(),
+            hf_token: String::new(),
+            hf_mirror: String::new(),
             pipelines: Vec::new(),
             allow_lan: false,
             close_to_tray: true,

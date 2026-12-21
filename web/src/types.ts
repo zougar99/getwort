@@ -108,6 +108,10 @@ export interface Settings {
   pairingCode: string;
   /** Where yt-dlp lives; empty means "on PATH". */
   ytDlpBin: string;
+  /** Hugging Face token, for gated repositories. */
+  hfToken: string;
+  /** Hub base URL (`https://hf-mirror.com`…); empty means huggingface.co. */
+  hfMirror: string;
   pipelines?: Pipeline[];
   allowLan: boolean;
   uploadUrl: string;
