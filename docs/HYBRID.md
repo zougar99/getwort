@@ -1,10 +1,10 @@
 # MZ1 Hybrid Download Acceleration — technical audit and design
 
-**Status: proposal.** No download path was changed and there is no coordinator,
-no agent and no setting. What *does* exist is phase 0 — `mz1-bench`, a separate
-measurement binary in `engine/src/bin/mz1-bench.rs` (§7.1) that produces the
-numbers the gates need. It opens its own requests and throws the bytes away; the
-engine never calls it.
+**Status: proposal, with phases 0 and 1 built.** No download path was changed and
+there is no coordinator and no setting. What *does* exist is `mz1-bench`, a separate binary in
+`engine/src/bin/mz1-bench.rs`: phase 0 measures both machines (§7.1), phase 1 adds
+a relay agent and the PC side that drives it (§7.2). It opens its own requests and
+never touches the download path; the engine never calls it.
 
 This document is the audit that has to come *before* more code: what the idea is,
 whether it can actually be faster, how it fits the engine that exists today, and
@@ -199,7 +199,7 @@ origin, same hour, alternating runs so the network does not drift between arms:
 |---|---|
 | 1. Direct | `T_direct`, `B_origin_pc` |
 | 2. VPS fetch only | `B_origin_vps` (does the origin even give the VPS more?) |
-| 3. Relay | `T_relay` (whole file on the VPS, then pull) |
+| 3. Relay | `T_relay` (whole file on the VPS, then pull) — `mz1-bench relay`, §7.2 |
 | 4. Hybrid split | `T_hybrid` |
 | 5. Two agents + PC | does the curve keep going up, or flatten? |
 
@@ -231,7 +231,7 @@ that produces one corrupted file is a regression.
 | Phase | Deliverable | Gate to continue |
 |---|---|---|
 | 0 | **shipped** — `mz1-bench` (`engine/src/bin/mz1-bench.rs`): capability checks, per-machine throughput, and `compare` for gates G1–G6. One binary, no agent, no engine change. See §7.1 | G1 + G2 |
-| 1 | Relay: agent fetches one file, PC pulls it, checksum verified | G3 + G5 |
+| 1 | **shipped** — relay: the agent fetches one file, hashes it, serves it back with Range; the PC pulls it and compares hashes. `mz1-bench agent` + `mz1-bench relay` (§7.2) | G3 + G5 |
 | 2 | Coordinator: segment leases, per-segment hashes, assembly into a second file, fallback paths | G4 + G5 |
 | 3 | Integration: `Settings → Agents` (endpoint, token, role), `GET /api/agents`, an `agent` badge on the download row, the per-host budget division | tests + docs |
 | 4 | Multi-agent scheduling (pick agents by measured throughput, drop the slow one mid-run) | G3 improves ≥ 10 % over phase 2 |
@@ -283,7 +283,75 @@ Three things in the tool are deliberate:
 
 The forecast is a linear model of §1: it assumes a perfect split with no
 coordination loss. Treat G3 as an upper bound — the real number needs arms 3 and 4,
-which need the relay of phase 1.
+which now exist (§7.2).
+
+### 7.2 Phase 1 is built: the relay agent
+
+```bash
+# on the VPS
+target/release/mz1-bench agent --dir /srv/relay --token "$(openssl rand -hex 16)" \
+    --bind 0.0.0.0 --port 5199 --max-bytes 64GiB
+
+# on the PC (same URL). --direct measures the baseline in the same run.
+target/release/mz1-bench relay https://origin/big.iso \
+    --agent http://vps.example:5199 --token <same token> \
+    --direct --bytes 256MiB --link-mbps 100
+```
+
+The agent is an `axum` server in the same binary with four routes, all behind the
+bearer token it printed at startup:
+
+| Route | What it does |
+|---|---|
+| `GET /health` | version, job count, the directory, the max-bytes ceiling |
+| `POST /job {url, expectedSize?}` | accepts a job, returns `202` and an id; the fetch starts immediately |
+| `GET /job/:id` | `{state, bytes, total, etag, sha256, error, startedAt, finishedAt}` |
+| `DELETE /job/:id` | removes the file and the entry |
+| `GET /job/:id/data` | the finished file: `200`, or a single `206` with `Content-Range` + `Accept-Ranges`, and the sha256 as `ETag` |
+
+The PC side (`relay`) then does what phase 0 did, against the agent instead of the
+origin: it creates the job, polls with progress, and measures the pull **through
+the same `measure_once` code** — so the agent is just another URL to GetWort's
+model, and a range-capable one.
+
+What the run prints:
+
+```
+  agent fetch  4.00 GiB in 1m 36s → 44.7 MB/s   (B_origin_vps)
+  pull         4.00 GiB in 1m 03s → 68.1 MB/s   (1 connection)
+  relay total  2m 39s   (fetch then pull, sequential — phase 1)
+  pipelined    1m 36s   (the floor a coordinator could reach — phase 2)
+  direct       3m 48s at 18.8 MB/s (measured now)
+  gain         +30% sequential, +58% pipelined
+  sha256       4a2b·9f0d — verified, identical to what the agent fetched
+  gates: G3 pass, G5 pass
+```
+
+The honest details of this implementation:
+
+1. **The sequential relay is what phase 1 is.** Fetching on the VPS and pulling
+   afterwards is `T = fetch + pull`; the *pipelined* line (`max(fetch, pull)`) is
+   the floor a coordinator would reach, printed so the next phase has a target,
+   not a claim.
+2. **Verification is free when the file is small.** If the file fits in `--bytes`
+   the pull runs on one connection, covers the whole file, hashes the bytes as
+   they arrive, and compares that with the agent's hash — G5 without a second
+   pass. Above that budget the pull is a multi-connection measurement and the
+   verdict is `manual`, because a multi-connection digest is meaningless (the
+   segments arrive out of order).
+3. **An agent is not a proxy.** `POST /job` accepts only `http(s)`, refuses
+   loopback and link-local hosts unless `--allow-loopback` is given, enforces
+   `--max-bytes` twice (on the header and while streaming, deleting the part file
+   when it trips), and binds `127.0.0.1` unless you say otherwise. The token is
+   generated for you when you do not pass one.
+4. **The disk is not a leak.** A verified job is deleted from the agent after the
+   comparison; `--keep` (or a failed verification) leaves it, and the URL is
+   printed so it can be deleted by hand.
+
+Tests (in the binary): a full HTTP round trip — `401` without the token, fetch,
+`state: ready`, the agent's sha256 equal to the hash of the pulled bytes, a
+`206 bytes=100-199` that matches the slice, `DELETE` that empties the registry —
+plus a `--max-bytes` refusal and the hash/hex vectors. CI green on `01196c5`.
 
 ## 8. What I would not do
 

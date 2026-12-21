@@ -210,8 +210,11 @@ path-changing function (`relocate_download`), not a second file manager.
 One idea from that list is audited but **not** built: hybrid acceleration with a
 VPS as a second download worker. `docs/HYBRID.md` derives the condition under which
 it can be faster (only when the *origin*, not your line, is the bottleneck), and
-ships phase 0 — `cargo build --release --bin mz1-bench` — a binary that measures
-both machines and says go or no-go before any coordinator exists.
+ships two phases of it: `cargo build --release --bin mz1-bench` measures both
+machines and says go or no-go before any coordinator exists, and `mz1-bench agent` +
+`mz1-bench relay` run the simplest version that proves the claim — a VPS fetches a
+file once, hashes it and serves it back, and the PC pulls it over the same
+measurement path, comparing hashes byte for byte.
 
 ### Download
 
