@@ -842,7 +842,8 @@ async fn measure_once(
     let error = failure.lock().unwrap().clone();
     let bytes = counter.load(Ordering::Relaxed);
     let digest = if hash && bytes > 0 {
-        Some(to_hex(hasher.lock().unwrap().finalize().as_slice()))
+        let mut guard = hasher.lock().unwrap();
+        Some(to_hex(guard.finalize_reset().as_slice()))
     } else {
         None
     };
@@ -1110,7 +1111,9 @@ mod agent {
             .collect()
     }
 
-    fn error(status: StatusCode, message: &str) -> Response {
+    /// Name it `problem`, not `error`: every handler also binds `Err(error)`, and
+    /// a local binding shadows a function of the same name.
+    fn problem(status: StatusCode, message: &str) -> Response {
         (status, Json(json!({ "error": message }))).into_response()
     }
 
@@ -1131,7 +1134,7 @@ mod agent {
         if presented == config.token {
             next.run(request).await
         } else {
-            error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token")
+            problem(StatusCode::UNAUTHORIZED, "missing or wrong bearer token")
         }
     }
 
@@ -1182,19 +1185,19 @@ mod agent {
             .trim()
             .to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return error(StatusCode::BAD_REQUEST, "only http(s) URLs can be fetched");
+            return problem(StatusCode::BAD_REQUEST, "only http(s) URLs can be fetched");
         }
         // SSRF guard: this machine is not a proxy for whoever holds the token.
         if let Some(host) = url.split('/').nth(2) {
             let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
             if host == "localhost" || host == "[::1]" || host.starts_with("127.") || host.starts_with("169.254.") {
-                return error(StatusCode::BAD_REQUEST, "loopback and link-local hosts are refused");
+                return problem(StatusCode::BAD_REQUEST, "loopback and link-local hosts are refused");
             }
         }
         let expected = body.get("expectedSize").and_then(Value::as_u64);
         if let Some(expected) = expected {
             if expected > agent.config.max_bytes {
-                return error(StatusCode::PAYLOAD_TOO_LARGE, "expectedSize is above the agent's max-bytes");
+                return problem(StatusCode::PAYLOAD_TOO_LARGE, "expectedSize is above the agent's max-bytes");
             }
         }
 
@@ -1362,7 +1365,7 @@ mod agent {
     async fn job_status(State(agent): State<Agent>, AxumPath(id): AxumPath<String>) -> Response {
         match agent.view(&id) {
             Some(view) => Json(json!(view)).into_response(),
-            None => error(StatusCode::NOT_FOUND, "no such job"),
+            None => problem(StatusCode::NOT_FOUND, "no such job"),
         }
     }
 
@@ -1374,7 +1377,7 @@ mod agent {
                 let _ = tokio::fs::remove_file(job.path.with_extension("bin.part")).await;
                 Json(json!({ "ok": true, "id": id })).into_response()
             }
-            None => error(StatusCode::NOT_FOUND, "no such job"),
+            None => problem(StatusCode::NOT_FOUND, "no such job"),
         }
     }
 
@@ -1390,17 +1393,17 @@ mod agent {
             jobs.get(&id).cloned()
         };
         let Some(job) = job else {
-            return error(StatusCode::NOT_FOUND, "no such job");
+            return problem(StatusCode::NOT_FOUND, "no such job");
         };
         if job.view.state != "ready" {
-            return error(StatusCode::CONFLICT, "the job is not ready yet");
+            return problem(StatusCode::CONFLICT, "the job is not ready yet");
         }
         let total = match std::fs::metadata(&job.path) {
             Ok(meta) => meta.len(),
-            Err(error) => return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+            Err(error) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
         };
         if total == 0 {
-            return error(StatusCode::CONFLICT, "the file is empty");
+            return problem(StatusCode::CONFLICT, "the file is empty");
         }
 
         let wanted = headers
@@ -1414,7 +1417,7 @@ mod agent {
             Some((start, end)) => {
                 let start = start.parse::<u64>().unwrap_or(0);
                 if start >= total {
-                    let mut response = error(StatusCode::RANGE_NOT_SATISFIABLE, "range beyond the file");
+                    let mut response = problem(StatusCode::RANGE_NOT_SATISFIABLE, "range beyond the file");
                     response.headers_mut().insert(
                         header::CONTENT_RANGE,
                         HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
@@ -1434,11 +1437,11 @@ mod agent {
 
         let mut file = match tokio::fs::File::open(&job.path).await {
             Ok(file) => file,
-            Err(error) => return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+            Err(error) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
         };
         if start > 0 {
             if let Err(error) = file.seek(SeekFrom::Start(start)).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
             }
         }
 
