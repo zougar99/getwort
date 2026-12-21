@@ -726,7 +726,8 @@ mod tests {
 
         // A fresh process: same lessons, no traffic yet.
         let second = HostLimits::new(16);
-        assert_eq!(second.limit_for("slow.example"), None);
+        // No lesson yet: the configured cap is the answer.
+        assert_eq!(second.limit_for("slow.example"), Some(16));
         let rows = load_remembered(&dir);
         assert_eq!(rows.len(), 2);
         for (host, limit, age) in &rows {
@@ -749,7 +750,8 @@ mod tests {
         let limits = HostLimits::new(16);
         assert!(!limits.restore("stale.example", 2, LEARNED_TTL));
         assert!(!limits.restore("stale.example", 2, LEARNED_TTL + Duration::from_secs(60)));
-        assert_eq!(limits.limit_for("stale.example"), None);
+        // Nothing was learned, so the configured cap still governs.
+        assert_eq!(limits.limit_for("stale.example"), Some(16));
 
         // Half of the lesson is already spent, so half of it is left.
         let fresh = HostLimits::new(16);

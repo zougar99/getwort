@@ -550,7 +550,8 @@ mod tests {
                   "vcodec": "avc1", "acodec": "none", "tbr": 4_500.0, "fps": 60,
                   "url": "https://cdn.example/1080.mp4", "filesize": 400_000_000 },
                 { "format_id": "hls", "ext": "mp4", "protocol": "m3u8_native",
-                  "height": 2160, "vcodec": "avc1", "acodec": "none" }
+                  "height": 2160, "vcodec": "avc1", "acodec": "none",
+                  "url": "https://cdn.example/hls/2160.m3u8" }
             ]
         })
     }
@@ -591,7 +592,8 @@ mod tests {
             safe_name("A  video: with/slashes? and \"quotes\"", "mp4"),
             "A video with slashes and quotes.mp4"
         );
-        assert_eq!(safe_name("dots... ", "MP4"), "dots.MP4");
+        // Extensions are normalised to lower case.
+        assert_eq!(safe_name("dots... ", "MP4"), "dots.mp4");
         assert_eq!(safe_name("   ", "mp4"), "video.mp4");
         assert_eq!(safe_name("name", ""), "name");
         assert!(!safe_name("a/b", "mp4").contains('/'));
