@@ -690,7 +690,7 @@ impl Shared {
     /// The path is computed by the same helper `add()` uses, so two files with
     /// the same name never land on each other — the dialog cannot break that.
     pub fn set_target(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         dir: Option<String>,
         file_name: Option<String>,
