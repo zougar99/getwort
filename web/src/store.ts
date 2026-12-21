@@ -185,7 +185,9 @@ function applyEvent(event: ServerEvent): void {
       // A capture that still needs a folder opens the save dialog. The row is
       // already in the queue (Paused) so closing the app loses nothing.
       if (event.download.needsTarget) {
-        set({ capture: event.download });
+        // The probe keeps re-announcing the capture; a dialog the user closed
+        // stays closed until they ask for it again.
+        if (!ignoredCaptures.has(event.download.id)) set({ capture: event.download });
       } else if (state.capture?.id === event.download.id) {
         set({ capture: null });
       }
@@ -375,7 +377,10 @@ export const actions = {
     }),
 
   /** Reopen the save dialog for a capture whose window was already closed. */
-  askTarget: (download: Download) => set({ capture: download }),
+  askTarget: (download: Download) => {
+    ignoredCaptures.delete(download.id);
+    set({ capture: download });
+  },
 
   dismissCapture: (id?: string) => {
     if (id) ignoredCaptures.add(id);

@@ -827,6 +827,11 @@ impl Shared {
             if download.status == Status::Completed {
                 return Ok(download.clone());
             }
+            // A capture with no folder yet must be answered by the dialog, not
+            // quietly started in the default folder.
+            if download.needs_target {
+                return Err("Choose a folder for this file first".to_string());
+            }
             download.status = Status::Queued;
             download.error = None;
             download.manual_start = Some(false);
@@ -911,6 +916,10 @@ impl Shared {
             let mut items = self.downloads.lock().unwrap();
             let mut ids = Vec::new();
             for download in items.iter_mut() {
+                // Pending captures keep waiting: they have no answer yet.
+                if download.needs_target {
+                    continue;
+                }
                 if download.status == Status::Paused || download.status == Status::Failed {
                     download.status = Status::Queued;
                     download.error = None;
