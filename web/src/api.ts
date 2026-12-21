@@ -222,6 +222,34 @@ export const api = {
       body: JSON.stringify({ ...extra, action }),
     }),
 
+  /**
+   * The save dialog's first half: create the download Paused and ask the server
+   * for its real size, MIME type, resume support and the free space behind the
+   * folder. Nothing starts until `target()` answers it.
+   */
+  capture: (payload: { url: string; dir?: string; fileName?: string; headers?: Record<string, string> }) =>
+    request<{ download: Download; dir: string; free: number; total: number; remembered: string | null }>(
+      '/api/capture',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  /** The answer: folder, name, category, remember it, and whether to start now. */
+  target: (
+    id: string,
+    payload: {
+      dir?: string;
+      fileName?: string;
+      category?: string;
+      start?: boolean;
+      remember?: boolean;
+      note?: string;
+    },
+  ) =>
+    request<{ download: Download; free: number; total: number; downloads: Download[] }>(
+      `/api/downloads/${id}/target`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
   remove: (id: string, deleteFile = false) =>
     request<{ ok: true }>(`/api/downloads/${id}${deleteFile ? '?file=1' : ''}`, { method: 'DELETE' }),
 
@@ -289,6 +317,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(host ? { host } : {}),
     }),
+
+  /** Free space behind a folder, for the save dialog. */
+  space: (path: string) => request<{ path: string; free: number; total: number }>(
+    `/api/space?path=${encodeURIComponent(path)}`,
+  ),
 
   browse: (path?: string) =>
     request<BrowseResult>(`/api/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),

@@ -11,6 +11,7 @@ import {
   Download as DownloadIcon,
   External,
   File,
+  Folder,
   FolderOpen,
   Image as ImageIcon,
   Pause,
@@ -104,6 +105,7 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
   const numbers = (() => {
     if (isDone) return { primary: formatBytes(download.size), secondary: 'Done' };
     if (download.status === 'queued') return { primary: 'Queued', secondary: '—' };
+    if (download.needsTarget) return { primary: 'Choose folder', secondary: 'Captured' };
     if (download.status === 'paused') return { primary: `${percent}%`, secondary: 'Paused' };
     if (download.status === 'failed') return { primary: `${percent}%`, secondary: 'Stopped' };
     return { primary: formatSpeed(download.speed), secondary: isActive ? `${formatEta(download.eta)} left` : '—' };
@@ -214,7 +216,20 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
       </div>
 
       <div className="row-actions">
-        {isActive ? (
+        {download.needsTarget ? (
+          <button
+            className="icon-btn accent"
+            title="Choose where to save it"
+            aria-label="Choose where to save it"
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              actions.askTarget(download);
+            }}
+          >
+            <Folder size={15} />
+          </button>
+        ) : isActive ? (
           <button
             className="icon-btn"
             title="Pause"

@@ -3,6 +3,8 @@ import type { Download, Filter, Stats } from './types';
 import { CATEGORY_LABELS, fileKind, type FileKind } from './format';
 import { actions, connect, refresh, useApp } from './store';
 import { AddDownloadModal } from './components/AddDownloadModal';
+import { DoneDialog } from './components/DoneDialog';
+import { SaveDialog } from './components/SaveDialog';
 import { CommandPalette, type Command } from './components/CommandPalette';
 import { DetailsPanel } from './components/DetailsPanel';
 import { DownloadList } from './components/DownloadList';
@@ -45,7 +47,7 @@ function computeStats(downloads: Download[]): Stats {
 }
 
 export default function App() {
-  const { downloads, settings, system, connected, ready } = useApp();
+  const { downloads, settings, system, connected, ready, capture, done } = useApp();
   const t = useT();
   const [filter, setFilter] = useState<Filter>('all');
   const [category, setCategory] = useState<FileKind | null>(null);
@@ -582,6 +584,14 @@ export default function App() {
 
       {addOpen && settings ? (
         <AddDownloadModal settings={settings} initialText={addText} onClose={() => setAddOpen(false)} />
+      ) : null}
+
+      {capture && settings ? (
+        <SaveDialog download={capture} onClose={() => actions.dismissCapture(capture.id)} />
+      ) : null}
+
+      {done && settings && settings.doneDialog !== false ? (
+        <DoneDialog download={done} onClose={() => actions.dismissDone()} />
       ) : null}
 
       {settingsOpen && settings ? (

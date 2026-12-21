@@ -20,6 +20,7 @@ async function load() {
     holdToCapture: false,
     sendSession: true,
     sniffMedia: true,
+    askWhereToSave: true,
   });
   $('port').value = stored.port;
   $('dir').value = stored.dir;
@@ -39,6 +40,7 @@ async function load() {
   $('holdToCapture').checked = Boolean(stored.holdToCapture);
   $('sendSession').checked = Boolean(stored.sendSession);
   $('sniffMedia').checked = Boolean(stored.sniffMedia);
+  $('askWhereToSave').checked = stored.askWhereToSave !== false;
 }
 
 async function check() {
@@ -163,6 +165,7 @@ $('save').addEventListener('click', async () => {
     holdToCapture: $('holdToCapture').checked,
     sendSession: $('sendSession').checked,
     sniffMedia: $('sniffMedia').checked,
+    askWhereToSave: $('askWhereToSave').checked,
   });
   $('status').textContent = 'saved';
   void check();

@@ -314,6 +314,12 @@ export function DetailsPanel({ download, onClose, onRemove }: Props) {
                 {download.checksum ? (download.verified ? 'Verified' : download.checksumType?.toUpperCase() ?? 'SHA-256') : 'Not set'}
               </dd>
             </div>
+            {download.note ? (
+              <div>
+                <dt>Note</dt>
+                <dd>{download.note}</dd>
+              </div>
+            ) : null}
             <div>
               <dt>Added</dt>
               <dd>{new Date(download.createdAt).toLocaleString()}</dd>
@@ -345,6 +351,13 @@ export function DetailsPanel({ download, onClose, onRemove }: Props) {
             ) : null}
           </dl>
         </div>
+
+        {download.needsTarget ? (
+          <button className="btn btn-primary btn-sm" onClick={() => actions.askTarget(download)} type="button">
+            <FolderOpen size={14} />
+            Choose where to save it
+          </button>
+        ) : null}
 
         <div className="path-box">
           <FolderOpen size={14} />

@@ -151,6 +151,41 @@ promised, because both reuse what exists:
   everything else. Tokens are sent only to the Hub, mirrors are a setting, and
   the listing is best effort so an API outage never blocks a download.
 
+### 3.5 Third pass: the two dialogs, not screenshots of them
+
+Prism's two most visible surfaces are not features so much as *moments*: a link
+arrives and it asks where to put it, and a file lands and it says so with three
+buttons. GetWort had the data for both and neither dialog.
+
+- **"Download file" (save dialog).** A capture is now a **record**, not a
+  request: `POST /api/capture` creates the download *Paused*, marks it
+  `needsTarget` so `tick()` will not start it, and runs the one-byte probe
+  (`size`, `Range` support, MIME, real name) *before* the dialog opens — Prism's
+  "✓ Resumable" and "64.0 MB" come from the same place. `GET /api/space?path=`
+  answers the free-space line, walking up to the nearest parent that exists so a
+  folder that is about to be created still shows numbers. The answer is
+  `POST /api/downloads/:id/target`, which re-runs `unique_path_avoiding` — the
+  dialog cannot overwrite a file it did not see. *Download later* is
+  `start: false` (Paused, `manualStart`), *Cancel* removes the row.
+- **"Remember this folder for …"** is a real setting, `Settings::category_dirs`,
+  consulted by `add()` *before* the auto-sort subfolder and only when the caller
+  passed no explicit folder. Editable in Settings → Downloads (with a *forget*
+  button per entry), which is what makes the checkbox honest instead of a
+  one-way ticket.
+- **"Download complete" (sheet).** Rendered by the UI from the same SSE event
+  that already raised the toast: name, `size · finished in Ns · average X MB/s`,
+  the path with a copy button, *Open* and *Open folder* (both existing engine
+  actions), and *Don't show again* → `doneDialog: false`.
+- **The description field is stored**, not decorative: `Download::note`, shown
+  in the details panel, capped at 500 characters.
+- **Where the switch lives.** The app owns it: *Settings → Downloads → Ask where
+  to save* (`askWhereToSave`), and the extension's *Sync from GetWort* copies it
+  into its own storage so an extension that cannot ask still honours the answer.
+
+What is still not copied: Prism's split "Download later ▾" (its menu is a
+scheduler GetWort does not have — schedule *windows* are a speed limit here, not
+a start time), and per-dialog translations for the 17 locales Prism ships.
+
 Still missing from that list: BitTorrent, FTP, LocalSend, muxing — unchanged,
 and still for the reasons in §4.
 

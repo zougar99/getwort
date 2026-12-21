@@ -4116,3 +4116,193 @@ input[type='range']::-moz-range-thumb {
   text-transform: uppercase;
   color: var(--muted);
 }
+
+/* ------------------------------------------- save dialog & complete dialog */
+/* Prism's two sheets: "where does this go?" and "it landed". */
+
+.save-dialog .modal-body,
+.done-dialog .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.save-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--stroke);
+  background: var(--surface-solid);
+}
+
+.save-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.save-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.save-name {
+  font-weight: 650;
+  font-size: 13px;
+  padding: 6px 9px;
+}
+
+.save-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.save-chips .chip {
+  padding: 3px 8px;
+  font-size: 10.5px;
+}
+
+.chip.chip-ok {
+  border-color: color-mix(in srgb, var(--success) 55%, transparent);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.save-size {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.save-size b {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.save-size span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+  line-height: 1.45;
+}
+
+.check-row input[type='checkbox'] {
+  accent-color: var(--accent);
+  margin-top: 2px;
+  flex: none;
+}
+
+.done-ring {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  color: var(--success);
+  background:
+    conic-gradient(from 200deg, var(--accent), var(--accent-bright), var(--success), var(--accent)) padding-box;
+  box-shadow: 0 0 0 1px var(--stroke) inset;
+}
+
+.done-ring svg {
+  border-radius: 999px;
+  background: var(--surface-solid);
+  width: 32px;
+  height: 32px;
+  padding: 7px;
+}
+
+.done-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.done-name {
+  font-size: 14px;
+  font-weight: 650;
+  word-break: break-word;
+}
+
+.done-detail {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.done-verified {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--success);
+}
+
+.done-dialog .path-box {
+  max-height: 88px;
+  overflow: auto;
+}
+
+.done-remember {
+  font-size: 11.5px;
+  align-items: center;
+}
+
+.remember-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-end;
+  max-width: 320px;
+}
+
+.remember-list .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.remember-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: ltr;
+  max-width: 190px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.remember-x {
+  width: 16px;
+  height: 16px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--muted);
+}

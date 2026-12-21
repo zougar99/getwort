@@ -12,6 +12,10 @@ export interface AppState {
   connected: boolean;
   ready: boolean;
   toasts: Toast[];
+  /** A captured link waiting for "where do you want it?": drives the save dialog. */
+  capture: Download | null;
+  /** The file that just landed: drives the "Download complete" dialog. */
+  done: Download | null;
 }
 
 let state: AppState = {
@@ -21,9 +25,18 @@ let state: AppState = {
   connected: false,
   ready: false,
   toasts: [],
+  capture: null,
+  done: null,
 };
 
 const listeners = new Set<() => void>();
+/** Captures the user closed by hand: reopening the window must not re-ask. */
+const ignoredCaptures = new Set<string>();
+
+/** The first download still waiting for "where?" — for a fresh page load. */
+function pendingCapture(downloads: Download[]): Download | null {
+  return downloads.find((download) => download.needsTarget && !ignoredCaptures.has(download.id)) ?? null;
+}
 let source: EventSource | null = null;
 let toastCounter = 0;
 
@@ -148,12 +161,15 @@ function announceRun(): void {
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
+      const helloDownloads = [...event.downloads].sort((a, b) => b.createdAt - a.createdAt);
       set({
-        downloads: [...event.downloads].sort((a, b) => b.createdAt - a.createdAt),
+        downloads: helloDownloads,
         settings: event.settings,
         system: event.system,
         connected: true,
         ready: true,
+        // A capture that arrived while the window was closed is still pending.
+        capture: state.capture ?? pendingCapture(helloDownloads),
       });
       break;
     case 'download': {
@@ -166,6 +182,14 @@ function applyEvent(event: ServerEvent): void {
       // The queue drained: one cue (and one summary) for the whole batch.
       const drained = finished && before > 0 && runningCount(state.downloads) === 0;
 
+      // A capture that still needs a folder opens the save dialog. The row is
+      // already in the queue (Paused) so closing the app loses nothing.
+      if (event.download.needsTarget) {
+        set({ capture: event.download });
+      } else if (state.capture?.id === event.download.id) {
+        set({ capture: null });
+      }
+
       if (finished) {
         runFiles += 1;
         runBytes += event.download.size || event.download.downloaded;
@@ -173,6 +197,8 @@ function applyEvent(event: ServerEvent): void {
           runSeconds += secondsBetween(event.download.startedAt, event.download.completedAt ?? Date.now());
         }
         announceFinish(event.download);
+        // Prism's "Download complete" sheet, on top of the toast.
+        if (state.settings?.doneDialog !== false) set({ done: event.download });
       } else if (failed) {
         pushToast(
           `${event.download.fileName} failed${event.download.error ? ` — ${event.download.error}` : ''}`,
@@ -207,11 +233,13 @@ function applyEvent(event: ServerEvent): void {
 export async function refresh(): Promise<void> {
   try {
     const snapshot = await api.state();
+    const loaded = [...snapshot.downloads].sort((a, b) => b.createdAt - a.createdAt);
     set({
-      downloads: [...snapshot.downloads].sort((a, b) => b.createdAt - a.createdAt),
+      downloads: loaded,
       settings: snapshot.settings,
       system: snapshot.system,
       ready: true,
+      capture: state.capture ?? pendingCapture(loaded),
     });
   } catch (err) {
     pushToast((err as Error).message, 'error');
@@ -307,6 +335,61 @@ export const actions = {
       );
       playCue('add');
       await refresh();
+      return result;
+    }),
+
+  /**
+   * Answer the save dialog. `start` false = "Download later" (queued, paused).
+   */
+  target: (
+    id: string,
+    payload: {
+      dir?: string;
+      fileName?: string;
+      category?: string;
+      start?: boolean;
+      remember?: boolean;
+      note?: string;
+    },
+  ) =>
+    guard(async () => {
+      const result = await api.target(id, payload);
+      ignoredCaptures.delete(id);
+      set({ capture: null });
+      upsert(result.download);
+      pushToast(
+        payload.start === false
+          ? `Queued ${result.download.fileName} — paused`
+          : `Downloading ${result.download.fileName}`,
+        'success',
+      );
+      return result;
+    }),
+
+  /** "Cancel" in the save dialog: the row was only a question, drop it. */
+  cancelCapture: (id: string) =>
+    guard(async () => {
+      set({ capture: null });
+      await api.remove(id);
+      set({ downloads: state.downloads.filter((download) => download.id !== id) });
+    }),
+
+  /** Reopen the save dialog for a capture whose window was already closed. */
+  askTarget: (download: Download) => set({ capture: download }),
+
+  dismissCapture: (id?: string) => {
+    if (id) ignoredCaptures.add(id);
+    set({ capture: null });
+  },
+
+  dismissDone: () => set({ done: null }),
+
+  /** The "Don't show again" checkbox in the complete dialog. */
+  hideDoneDialog: () =>
+    guard(async () => {
+      set({ done: null });
+      const result = await api.updateSettings({ doneDialog: false });
+      set({ settings: result.settings });
       return result;
     }),
 

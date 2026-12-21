@@ -33,6 +33,11 @@ const SETTING_DEFAULTS = {
   sendSession: true,
   /** Remember the HLS/DASH/progressive media each tab plays, for the popup. */
   sniffMedia: true,
+  /**
+   * Hand the link to the app's save dialog instead of queuing it straight away:
+   * folder, name, category, size, MIME type and free space, then Start.
+   */
+  askWhereToSave: true,
 };
 
 /**
@@ -69,6 +74,7 @@ async function getSettings() {
     batchLimit: LINK_LIMIT,
     sendSession: true,
     holdToCapture: false,
+    askWhereToSave: true,
   });
 }
 
@@ -954,15 +960,21 @@ function captureRules(url, size, mime, fromClick = false) {
  * capture with a 401 — the capture looked broken while the app was fine.
  */
 async function offerToEngine({ url, filename, referrer }) {
-  const payload = { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
-  if (cachedSettings.dir) payload.dir = cachedSettings.dir;
+  // Two ways in, and the app decides which: `/api/capture` creates the row
+  // Paused and opens the "where do you want it?" dialog (Prism's behaviour),
+  // while `/api/downloads` queues it with the remembered folder and no questions.
+  const ask = cachedSettings.askWhereToSave !== false;
+  const payload = ask
+    ? { url, start: false }
+    : { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
+  if (!ask && cachedSettings.dir) payload.dir = cachedSettings.dir;
   if (filename) payload.fileName = filename;
   const headers = await requestHeadersFor(url, referrer);
   if (headers) payload.headers = headers;
   try {
     const response = await engineFetch(
       { port: cachedPort || DEFAULT_PORT, notify: false },
-      '/api/downloads',
+      ask ? '/api/capture' : '/api/downloads',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1213,6 +1225,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const patch = {};
         if (dir) patch.dir = dir;
         if (Number.isFinite(priority) && priority >= 0 && priority <= 2) patch.priority = priority;
+        // Where the question is asked is the app's decision, not the extension's.
+        if (typeof settings.askWhereToSave === 'boolean') patch.askWhereToSave = settings.askWhereToSave;
         if (Object.keys(patch).length === 0) {
           sendResponse({ ok: false, error: 'the engine sent no folder' });
           return;

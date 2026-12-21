@@ -940,6 +940,58 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 </div>
 
                 <div className="settings-card">
+                  <div className="card-title">Dialogs</div>
+                  <Row
+                    title="Ask where to save a link from the browser"
+                    description="The extension hands the link over instead of queuing it, and this window asks for the folder, the name and the category — with the real size, MIME type and free space."
+                  >
+                    <Switch
+                      checked={settings.askWhereToSave !== false}
+                      onChange={(value) => change({ askWhereToSave: value })}
+                      label="Ask where to save a link from the browser"
+                    />
+                  </Row>
+                  <Row
+                    title="Show the Download complete dialog"
+                    description="A sheet with Open, Open folder and the path every time a file lands. The toast keeps working either way."
+                  >
+                    <Switch
+                      checked={settings.doneDialog !== false}
+                      onChange={(value) => change({ doneDialog: value })}
+                      label="Show the Download complete dialog"
+                    />
+                  </Row>
+                  {Object.entries(settings.categoryDirs ?? {}).length > 0 ? (
+                    <Row
+                      title="Remembered folders"
+                      description="Set by the save dialog: a folder kept for one kind of file, so the question is skipped next time."
+                    >
+                      <div className="remember-list">
+                        {Object.entries(settings.categoryDirs ?? {}).map(([kind, dir]) => (
+                          <span className="chip" key={kind} title={dir}>
+                            <b>{kind}</b>
+                            <span className="remember-path">{dir}</span>
+                            <button
+                              className="icon-btn remember-x"
+                              type="button"
+                              aria-label={`Forget the folder for ${kind}`}
+                              title="Forget this folder"
+                              onClick={() => {
+                                const next = { ...(settings.categoryDirs ?? {}) };
+                                delete next[kind];
+                                change({ categoryDirs: next });
+                              }}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </Row>
+                  ) : null}
+                </div>
+
+                <div className="settings-card">
                   <div className="card-title">Reliability</div>
                   <Row
                     title="Retries per download"

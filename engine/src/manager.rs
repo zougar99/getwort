@@ -495,8 +495,21 @@ impl Shared {
         // Auto-sort puts each file in a per-category folder, but only when the
         // user did not pick a folder themselves.
         let rule_dir = rule.is_some_and(|rule| !rule.dir.trim().is_empty());
-        let dir = match (settings.auto_sort && !rule_dir, explicit_dir.is_some()) {
-            (true, false) => {
+        // "Remember this folder for <Category>": a folder the user chose once in
+        // the save dialog outranks the auto-sort subfolder, but never a folder
+        // the caller passed explicitly.
+        let remembered = if explicit_dir.is_none() && !rule_dir {
+            settings
+                .category_dirs
+                .get(category_of(&requested, None))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let dir = match remembered {
+            Some(folder) if std::fs::create_dir_all(&folder).is_ok() => folder,
+            _ if settings.auto_sort && !rule_dir && explicit_dir.is_none() => {
                 let folder = category_folder(category_of(&requested, None));
                 let target = std::path::Path::new(&dir).join(folder);
                 let _ = std::fs::create_dir_all(&target);
@@ -588,6 +601,8 @@ impl Shared {
             headers: input.headers.clone(),
             manual_start: Some(!input.start),
             auto_named: Some(auto_named),
+            note: None,
+            needs_target: false,
             segments: Vec::new(),
         };
 
@@ -600,6 +615,146 @@ impl Shared {
         self.save();
         self.tick();
         Ok(record)
+    }
+
+    /// A captured link that is waiting for "where do I put this?".
+    ///
+    /// The download already exists (so the UI has an id and the queue has a row),
+    /// but it is Paused and marked, and `tick()` will not start it.
+    pub fn mark_needs_target(&self, id: &str) -> Result<(), String> {
+        let mut found = false;
+        {
+            let mut items = self.downloads.lock().unwrap();
+            if let Some(download) = items.iter_mut().find(|item| item.id == id) {
+                download.needs_target = true;
+                download.status = Status::Paused;
+                download.speed = 0.0;
+                download.eta = None;
+                download.active_connections = 0;
+                found = true;
+            }
+        }
+        if !found {
+            return Err("Download not found".to_string());
+        }
+        self.emit_download(id, "target");
+        self.save();
+        Ok(())
+    }
+
+    /// Store what the one-byte probe learned, so the dialog can show the size,
+    /// the MIME type and whether the server will resume — before anything starts.
+    pub fn probed(&self, id: &str, result: &crate::probe::ProbeResult) {
+        self.update(id, |download| {
+            if result.size > 0 {
+                download.size = result.size;
+            }
+            download.resumable = result.resumable;
+            if result.content_type.is_some() {
+                download.content_type = result.content_type.clone();
+            }
+            if result.etag.is_some() {
+                download.etag = result.etag.clone();
+            }
+            if result.last_modified.is_some() {
+                download.last_modified = result.last_modified.clone();
+            }
+            if !result.final_url.is_empty() {
+                download.final_url = Some(result.final_url.clone());
+            }
+            download.category =
+                category_of(&download.file_name, download.content_type.as_deref()).to_string();
+        });
+        self.emit_download(id, "probe");
+    }
+
+    /// "Remember this folder for Compressed" — one map entry, applied by `add`.
+    pub fn remember_folder(&self, category: &str, dir: &str) -> Settings {
+        let mut settings = self.settings();
+        let category = category.trim();
+        if category.is_empty() || dir.trim().is_empty() {
+            return settings;
+        }
+        settings
+            .category_dirs
+            .insert(category.to_string(), dir.trim().to_string());
+        *self.settings.lock().unwrap() = settings.clone();
+        self.save();
+        self.log("info", format!("Remembered {} for {}", dir.trim(), category));
+        self.emit(json!({ "type": "settings", "settings": settings }));
+        settings
+    }
+
+    /// Answer the question above: folder, name, and whether to start.
+    ///
+    /// The path is computed by the same helper `add()` uses, so two files with
+    /// the same name never land on each other — the dialog cannot break that.
+    pub fn set_target(
+        &self,
+        id: &str,
+        dir: Option<String>,
+        file_name: Option<String>,
+        start: bool,
+        category: Option<String>,
+        note: Option<String>,
+    ) -> Result<Download, String> {
+        let record = self.get(id).ok_or_else(|| "Download not found".to_string())?;
+        if !record.needs_target {
+            return Err("That download is already on its way".to_string());
+        }
+        let dir = dir
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| record.dir.clone());
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Err(format!("Could not create the folder {dir}"));
+        }
+        let requested = file_name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| sanitize_file_name(&value, "download"))
+            .unwrap_or_else(|| record.file_name.clone());
+        let reserved = self.reserved_paths(Some(id));
+        let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
+        // The dialog's Category select wins when it names a real bucket.
+        let requested_category = category
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| {
+                matches!(
+                    value.as_str(),
+                    "video" | "audio" | "image" | "archive" | "document" | "program" | "other"
+                )
+            });
+        let category = requested_category.unwrap_or_else(|| {
+            crate::util::category_of(&file_name, record.content_type.as_deref()).to_string()
+        });
+
+        self.update(id, |download| {
+            download.dir = dir.clone();
+            download.file_name = file_name.clone();
+            download.file_path = file_path.clone();
+            download.part_path = format!("{file_path}.getwort.part");
+            download.category = category.clone();
+            download.needs_target = false;
+            download.note = note
+                .as_deref()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|value| value.chars().take(500).collect());
+            download.manual_start = Some(!start);
+            download.status = if start { Status::Queued } else { Status::Paused };
+            download.error = None;
+        });
+        self.log(
+            "info",
+            format!("Saving {file_name} to {dir}{}", if start { "" } else { " (paused)" }),
+        );
+        self.emit_download(id, "target");
+        self.save();
+        if start {
+            self.tick();
+        }
+        self.get(id).ok_or_else(|| "Download not found".to_string())
     }
 
     // ------------------------------------------------------------- controls
@@ -1001,6 +1156,12 @@ impl Shared {
                 settings.pairing_code = code;
             }
         }
+        if let Some(value) = patch.get("askWhereToSave").and_then(|value| value.as_bool()) {
+            settings.ask_where_to_save = value;
+        }
+        if let Some(value) = patch.get("doneDialog").and_then(|value| value.as_bool()) {
+            settings.done_dialog = value;
+        }
         if let Some(value) = patch.get("hfToken").and_then(|value| value.as_str()) {
             settings.hf_token = value.trim().to_string();
         }
@@ -1050,6 +1211,17 @@ impl Shared {
             if let Ok(rules) = serde_json::from_value::<Vec<crate::types::Rule>>(value.clone()) {
                 settings.rules = rules.into_iter().take(50).collect();
             }
+        }
+        // The save dialog's "remember this folder" map, edited from Settings.
+        if let Some(value) = patch.get("categoryDirs").and_then(|value| value.as_object()) {
+            settings.category_dirs = value
+                .iter()
+                .filter_map(|(key, value)| {
+                    let key = key.trim().to_ascii_lowercase();
+                    let dir = value.as_str().unwrap_or_default().trim().to_string();
+                    (!key.is_empty() && !dir.is_empty()).then_some((key, dir))
+                })
+                .collect();
         }
         if let Some(value) = patch.get("minFreeDisk") {
             let bytes = value

@@ -1,7 +1,7 @@
 # GetWort browser bridge
 
 A Manifest V3 extension that hands downloads to the local GetWort engine.
-Current version: **1.8.0**.
+Current version: **1.8.1**.
 
 ## Build the store packages
 
@@ -14,12 +14,34 @@ background pages:
 
 | File | For | Background |
 |---|---|---|
-| `GetWort-1.8.0-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
-| `GetWort-1.8.0-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
+| `GetWort-1.8.1-chrome.zip` | Chrome, Edge, Brave | `background.service_worker` (MV3) |
+| `GetWort-1.8.1-firefox.zip` | Firefox / addons.mozilla.org | `background.scripts` (event page — Firefox has no MV3 service workers, and AMO rejects the `service_worker` key) |
 
 `web-ext lint --source-dir extension/dist/firefox` reports **0 errors, 0 warnings**,
 and CI now runs that plus `node --check` on every script on every push, so a
 broken extension can no longer reach a release.
+
+## What 1.8.1 added: the app asks where the file goes
+
+Prism's *Download file* dialog, wired to the real engine instead of a mockup.
+A capture is no longer queued behind your back: the extension posts it to
+`POST /api/capture`, the engine creates the row **Paused** and fetches one byte
+to learn the real name, size, MIME type and range support, and the app window
+opens a dialog with the address, the name, a green **Resumable** chip, the
+`host:port`, the size over the **free space behind the folder**, *Save to* +
+*Browse…*, a *Category* select, **"Remember this folder for …"**, an optional
+description and **Download later / Cancel / Start download**. Answering it is
+`POST /api/downloads/:id/target`; a remembered folder is kept in
+`settings.categoryDirs` and applied by every later download of that kind.
+
+*Options → Ask where to save, in GetWort* is the extension's copy of the switch
+and *Sync from GetWort* overwrites it from the app, so the app's
+*Settings → Downloads → Ask where to save* is the one that counts. With it off,
+capture behaves like 1.8.0: queued immediately, no questions.
+
+The other half is the **Download complete** sheet — name,
+`size · finished in Ns · average X MB/s`, the path, *Open* / *Open folder* /
+copy path, and *Don't show again*.
 
 ## What 1.8.0 fixed (and why it looked like "the extension does not work")
 
@@ -132,7 +154,7 @@ a commit.
 
 **By hand:** sign in to <https://addons.mozilla.org/en-US/developers/addons>,
 open the add-on → **Upload New Version** → pick
-`extension/dist/GetWort-1.8.0-firefox.zip`. AMO runs its own validation; the zip
+`extension/dist/GetWort-1.8.1-firefox.zip`. AMO runs its own validation; the zip
 has to keep the same `browser_specific_settings.gecko.id`
 (`getwort@local`) as the published version, otherwise AMO treats it as a new
 add-on.

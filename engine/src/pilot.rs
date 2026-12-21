@@ -486,6 +486,8 @@ mod tests {
             headers: None,
             manual_start: None,
             auto_named: None,
+            note: None,
+            needs_target: false,
             segments: Vec::new(),
         }
     }

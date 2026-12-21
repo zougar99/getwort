@@ -208,6 +208,13 @@ pub struct Download {
     pub manual_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_named: Option<bool>,
+    /// Free-form note the user typed in the save dialog ("shown in the list").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A captured link waiting for the user to say where it should go. It sits
+    /// Paused; `POST /api/downloads/:id/target` clears this and starts it.
+    #[serde(default)]
+    pub needs_target: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -324,6 +331,16 @@ pub struct Settings {
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
     pub pairing_code: String,
+    /// Category → folder, learned by the "remember this folder" checkbox in the
+    /// save dialog. Consulted before the auto-sort subfolder.
+    #[serde(default)]
+    pub category_dirs: HashMap<String, String>,
+    /// Ask "where should this go?" when the browser extension captures a link.
+    #[serde(default = "default_true")]
+    pub ask_where_to_save: bool,
+    /// Show the "Download complete" dialog when a file finishes.
+    #[serde(default = "default_true")]
+    pub done_dialog: bool,
     /// Hugging Face token, for gated repositories. Sent only to the Hub.
     #[serde(default)]
     pub hf_token: String,
@@ -400,6 +417,9 @@ impl Default for Settings {
             api_token: String::new(),
             pairing_code: String::new(),
             yt_dlp_bin: String::new(),
+            category_dirs: HashMap::new(),
+            ask_where_to_save: true,
+            done_dialog: true,
             hf_token: String::new(),
             hf_mirror: String::new(),
             pipelines: Vec::new(),

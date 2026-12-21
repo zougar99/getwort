@@ -57,8 +57,13 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/watchers/check", post(check_watchers))
         .route("/api/downloads/:id", get(get_download).delete(delete_download))
         .route("/api/downloads/:id/action", post(download_action))
+        .route("/api/downloads/:id/target", post(set_download_target))
+        // "Click a link": create it paused and hand back everything a save
+        // dialog needs (real size, range support, MIME, free space).
+        .route("/api/capture", post(capture_download))
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/browse", get(browse))
+        .route("/api/space", get(folder_space))
         .route("/api/open", post(open_path))
         .route("/api/events", get(events))
         .fallback(get(static_file))
@@ -1603,6 +1608,140 @@ async fn create_download(
     })))
 }
 
+/// The engine's half of Prism's "Download file" dialog.
+///
+/// The extension hands over the link (with the browser's session headers), the
+/// record is created Paused and flagged `needsTarget`, one byte is fetched to
+/// learn the real name/size/MIME, and the dialog answers it later. Nothing
+/// starts until the user says so.
+async fn capture_download(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let url = body
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    if url.is_empty() {
+        return Err(ApiError::bad_request("Paste a link to download"));
+    }
+    let dir = body
+        .get("dir")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let asked_name = body
+        .get("fileName")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let headers = body.get("headers").and_then(|value| value.as_object()).map(|map| {
+        map.iter()
+            .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_string())))
+            .collect::<HashMap<String, String>>()
+    });
+
+    // One byte, best effort: an unreachable host still opens the dialog, it just
+    // shows an unknown size and lets Start fail with the real reason.
+    let client = shared.client.read().unwrap().clone();
+    let probed = crate::probe::probe(&client, &url, headers.as_ref())
+        .await
+        .ok();
+    let name = asked_name
+        .clone()
+        .or_else(|| probed.as_ref().and_then(|result| result.disposition.clone()))
+        .or_else(|| probed.as_ref().and_then(|result| result.url_name.clone()));
+
+    let download = shared
+        .add(AddInput {
+            url,
+            mirrors: Vec::new(),
+            priority: None,
+            limit: None,
+            max_retries: None,
+            dir,
+            file_name: name,
+            connections: None,
+            checksum: None,
+            checksum_type: None,
+            headers,
+            start: false,
+        })
+        .map_err(ApiError::from_message)?;
+    shared
+        .mark_needs_target(&download.id)
+        .map_err(ApiError::from_message)?;
+    if let Some(result) = probed.as_ref() {
+        shared.probed(&download.id, result);
+    }
+
+    let record = shared.get(&download.id).unwrap_or(download);
+    let dir = record.dir.clone();
+    let category = record.category.clone();
+    let sent_headers = record.headers.is_some();
+    let (free, total) = crate::config::disk_space(&dir);
+    let remembered = shared.settings().category_dirs.get(&category).cloned();
+    Ok(Json(json!({
+        "download": record,
+        "dir": dir,
+        "free": free,
+        "total": total,
+        "remembered": remembered,
+        "headers": sent_headers,
+        "downloads": shared.list(),
+    })))
+}
+
+/// Where do you want it? — the answer to a capture.
+async fn set_download_target(
+    State(shared): State<Arc<Shared>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let dir = body
+        .get("dir")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let file_name = body
+        .get("fileName")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let start = body
+        .get("start")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
+    let category = body
+        .get("category")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let note = body
+        .get("note")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    let remember = body
+        .get("remember")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let download = shared
+        .set_target(&id, dir, file_name, start, category, note)
+        .map_err(ApiError::from_message)?;
+    if remember {
+        shared.remember_folder(&download.category, &download.dir);
+    }
+    let (free, total) = crate::config::disk_space(&download.dir);
+    Ok(Json(json!({
+        "download": download,
+        "free": free,
+        "total": total,
+        "downloads": shared.list(),
+    })))
+}
+
 async fn delete_download(
     State(shared): State<Arc<Shared>>,
     AxumPath(id): AxumPath<String>,
@@ -1692,6 +1831,28 @@ async fn patch_settings(
 ) -> Json<Value> {
     let settings = shared.update_settings(&body);
     Json(json!({ "settings": settings, "system": shared.system() }))
+}
+
+/// Free space behind a folder — the dialog prints it under the size.
+async fn folder_space(
+    State(shared): State<Arc<Shared>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let requested = params
+        .get("path")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| shared.settings().download_dir);
+    // A folder that does not exist yet borrows its parent's numbers.
+    let mut probe = std::path::PathBuf::from(&requested);
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) if parent != probe.as_path() => probe = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    let (free, total) = crate::config::disk_space(&probe.to_string_lossy());
+    Json(json!({ "path": requested, "free": free, "total": total }))
 }
 
 async fn browse(

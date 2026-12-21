@@ -54,6 +54,10 @@ export interface Download {
   headers?: Record<string, string>;
   manualStart?: boolean;
   autoNamed?: boolean;
+  /** Note typed in the save dialog. */
+  note?: string;
+  /** Waiting for the save dialog: a link the extension captured, going nowhere yet. */
+  needsTarget?: boolean;
   segments: Segment[];
 }
 
@@ -104,6 +108,12 @@ export interface Settings {
   closeToTray: boolean;
   watchers: Watcher[];
   apiToken: string;
+  /** Category → folder remembered by the save dialog. */
+  categoryDirs?: Record<string, string>;
+  /** Ask "where should this go?" when the browser captures a link. */
+  askWhereToSave?: boolean;
+  /** Show the "Download complete" dialog when a file finishes. */
+  doneDialog?: boolean;
   /** Short code the browser extension trades for the API token. */
   pairingCode: string;
   /** Where yt-dlp lives; empty means "on PATH". */
