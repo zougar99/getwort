@@ -400,10 +400,12 @@ mod tests {
         assert!(entries[0].lfs);
         assert_eq!(entries[0].size, 4_000_000_000);
         assert_eq!(entries[0].sha256.as_deref(), Some("aa".repeat(32).as_str()));
-        // A 40-character git oid is a SHA-1, not something we can verify.
         assert_eq!(entries[1].path, "README.md");
         assert_eq!(entries[1].sha256, None);
-        assert!(!entries[2].lfs);
+        // A file the Hub lists under LFS but with a 40-character oid: it is LFS,
+        // yet the hash is a git SHA-1 and verifying against it would be wrong.
+        assert_eq!(entries[2].path, "config.json");
+        assert!(entries[2].lfs);
         assert_eq!(entries[2].sha256, None);
     }
 
