@@ -73,6 +73,19 @@ export function SaveDialog({ download, onClose }: Props) {
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [free, setFree] = useState<{ free: number; total: number } | null>(null);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [categoryTouched, setCategoryTouched] = useState(false);
+
+  // The probe lands after the dialog opened: follow what it learned until the
+  // user has typed over it, then leave their text alone.
+  useEffect(() => {
+    if (!nameTouched && download.fileName) setName(download.fileName);
+  }, [download.fileName, nameTouched]);
+
+  useEffect(() => {
+    if (categoryTouched) return;
+    if (CATEGORIES.some((entry) => entry.id === download.category)) setCategory(download.category as string);
+  }, [download.category, categoryTouched]);
 
   // Free space follows the folder, like Prism's "2.7 TB free" line.
   useEffect(() => {
@@ -172,7 +185,10 @@ export function SaveDialog({ download, onClose }: Props) {
             <input
               className="input save-name"
               value={name}
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => {
+                setNameTouched(true);
+                setName(event.target.value);
+              }}
               spellCheck={false}
               aria-label="File name"
             />
@@ -195,7 +211,7 @@ export function SaveDialog({ download, onClose }: Props) {
             </div>
           </div>
           <div className="save-size">
-            <b>{size > 0 ? formatBytes(size) : 'size unknown'}</b>
+            <b>{size > 0 ? formatBytes(size) : 'checking…'}</b>
             <span>
               {free ? `${formatBytes(free.free)} free` : size > 0 ? 'probing the disk…' : ' '}
             </span>
@@ -234,7 +250,10 @@ export function SaveDialog({ download, onClose }: Props) {
           <select
             className="input"
             value={category}
-            onChange={(event) => setCategory(event.target.value)}
+            onChange={(event) => {
+              setCategoryTouched(true);
+              setCategory(event.target.value);
+            }}
             aria-label="Category"
           >
             {CATEGORIES.map((entry) => (

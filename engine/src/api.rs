@@ -1642,39 +1642,38 @@ async fn capture_download(
             .collect::<HashMap<String, String>>()
     });
 
-    // One byte, best effort: an unreachable host still opens the dialog, it just
-    // shows an unknown size and lets Start fail with the real reason.
-    let client = shared.client.read().unwrap().clone();
-    let probed = crate::probe::probe(&client, &url, headers.as_ref())
-        .await
-        .ok();
-    let name = asked_name
-        .clone()
-        .or_else(|| probed.as_ref().and_then(|result| result.disposition.clone()))
-        .or_else(|| probed.as_ref().and_then(|result| result.url_name.clone()));
-
+    let auto_named = asked_name.is_none();
     let download = shared
         .add(AddInput {
-            url,
+            url: url.clone(),
             mirrors: Vec::new(),
             priority: None,
             limit: None,
             max_retries: None,
             dir,
-            file_name: name,
+            file_name: asked_name,
             connections: None,
             checksum: None,
             checksum_type: None,
-            headers,
+            headers: headers.clone(),
             start: false,
         })
         .map_err(ApiError::from_message)?;
     shared
         .mark_needs_target(&download.id)
         .map_err(ApiError::from_message)?;
-    if let Some(result) = probed.as_ref() {
-        shared.probed(&download.id, result);
-    }
+
+    // The dialog has to open *now*: the extension only waits 1.2 s before it
+    // gives the download back to the browser. One byte is fetched behind it and
+    // arrives as a second event — size, MIME type, ranges, and the real name.
+    let probe_shared = shared.clone();
+    let probe_id = download.id.clone();
+    tokio::spawn(async move {
+        let client = probe_shared.client.read().unwrap().clone();
+        if let Ok(result) = crate::probe::probe(&client, &url, headers.as_ref()).await {
+            probe_shared.probe_capture(&probe_id, &result, auto_named);
+        }
+    });
 
     let record = shared.get(&download.id).unwrap_or(download);
     let dir = record.dir.clone();

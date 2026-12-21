@@ -159,9 +159,13 @@ buttons. GetWort had the data for both and neither dialog.
 
 - **"Download file" (save dialog).** A capture is now a **record**, not a
   request: `POST /api/capture` creates the download *Paused*, marks it
-  `needsTarget` so `tick()` will not start it, and runs the one-byte probe
-  (`size`, `Range` support, MIME, real name) *before* the dialog opens — Prism's
-  "✓ Resumable" and "64.0 MB" come from the same place. `GET /api/space?path=`
+  `needsTarget` so `tick()` will not start it, and spawns the one-byte probe
+  (`size`, `Range` support, MIME, real name) *behind* the dialog: the extension
+  only holds the browser's download for 1.2 s, so the HTTP answer cannot wait for
+  a foreign server. The probe arrives as a second event and rewrites the row —
+  including the filename, when `Content-Disposition` knows better than the URL
+  did and the user has not typed over it. Prism's "✓ Resumable" and "64.0 MB"
+  come from the same one-byte request. `GET /api/space?path=`
   answers the free-space line, walking up to the nearest parent that exists so a
   folder that is about to be created still shows numbers. The answer is
   `POST /api/downloads/:id/target`, which re-runs `unique_path_avoiding` — the

@@ -642,9 +642,14 @@ impl Shared {
         Ok(())
     }
 
-    /// Store what the one-byte probe learned, so the dialog can show the size,
-    /// the MIME type and whether the server will resume — before anything starts.
-    pub fn probed(&self, id: &str, result: &crate::probe::ProbeResult) {
+    /// Store what the one-byte probe learned, so the save dialog can show the
+    /// size, the MIME type and range support before anything starts.
+    ///
+    /// Runs *behind* the dialog (the extension only waits 1.2 s for the capture
+    /// call), so it also renames the file when the server's `Content-Disposition`
+    /// knows better than the URL did — but only while the question is still open
+    /// and only when the name came from the URL in the first place.
+    pub fn probe_capture(&self, id: &str, result: &crate::probe::ProbeResult, auto_named: bool) {
         self.update(id, |download| {
             if result.size > 0 {
                 download.size = result.size;
@@ -665,6 +670,28 @@ impl Shared {
             download.category =
                 category_of(&download.file_name, download.content_type.as_deref()).to_string();
         });
+
+        if auto_named {
+            let rename = self.get(id).filter(|download| download.needs_target).and_then(|record| {
+                let suggested = result
+                    .disposition
+                    .clone()
+                    .or_else(|| result.url_name.clone())
+                    .map(|name| sanitize_file_name(&name, "download"))?;
+                (suggested != record.file_name).then_some((record.dir.clone(), suggested))
+            });
+            if let Some((dir, requested)) = rename {
+                let reserved = self.reserved_paths(Some(id));
+                let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
+                self.update(id, |download| {
+                    download.category = category_of(&file_name, download.content_type.as_deref())
+                        .to_string();
+                    download.file_name = file_name.clone();
+                    download.file_path = file_path.clone();
+                    download.part_path = format!("{file_path}.getwort.part");
+                });
+            }
+        }
         self.emit_download(id, "probe");
     }
 
