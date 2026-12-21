@@ -179,6 +179,7 @@ struct Opts {
     direct_bps: Option<f64>,
     direct: bool,
     keep: bool,
+    allow_loopback: bool,
     timeout: Option<u64>,
 }
 
@@ -277,6 +278,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 )
             }
             "--direct" => opts.direct = true,
+            "--allow-loopback" => opts.allow_loopback = true,
             "--keep" => opts.keep = true,
             "--local" => opts.local = Some(next("--local")?),
             "--remote" => opts.remote = Some(next("--remote")?),
@@ -345,6 +347,7 @@ RELAY (phase 1 of docs/HYBRID.md: agent fetches once, you pull it back)
   --direct                   relay: also measure the direct download for the gain
   --direct-bps N             relay: reuse a number from an earlier `measure`
   --keep                     relay: keep the job on the agent instead of deleting it
+  --allow-loopback           agent: let jobs point at 127.0.0.1 (off by default)
   --timeout 7200             relay: give up waiting for the agent after N seconds
   --json                     print the JSON instead of the table
   --write FILE               also write the JSON there
@@ -1029,6 +1032,8 @@ mod agent {
         pub port: u16,
         pub token: String,
         pub max_bytes: u64,
+        /// Off by default: an agent is not a proxy for this machine's loopback.
+        pub allow_loopback: bool,
     }
 
     /// What the PC sees about a job.
@@ -1190,8 +1195,16 @@ mod agent {
         // SSRF guard: this machine is not a proxy for whoever holds the token.
         if let Some(host) = url.split('/').nth(2) {
             let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
-            if host == "localhost" || host == "[::1]" || host.starts_with("127.") || host.starts_with("169.254.") {
-                return problem(StatusCode::BAD_REQUEST, "loopback and link-local hosts are refused");
+            let loopback = host == "localhost"
+                || host == "[::1]"
+                || host == "::1"
+                || host.starts_with("127.")
+                || host.starts_with("169.254.");
+            if loopback && !agent.config.allow_loopback {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "loopback and link-local hosts are refused (start the agent with --allow-loopback if that is really what you want)",
+                );
             }
         }
         let expected = body.get("expectedSize").and_then(Value::as_u64);
@@ -1911,6 +1924,7 @@ async fn run_agent(opts: &Opts) -> Result<(), String> {
         port: opts.port.unwrap_or(5199),
         token,
         max_bytes: opts.max_bytes.unwrap_or(64 * 1024 * MIB),
+        allow_loopback: opts.allow_loopback,
     };
     if config.token.len() < 8 {
         return Err("--token must be at least 8 characters: it is the only door".to_string());
@@ -2327,6 +2341,8 @@ mod tests {
             port: 0,
             token: token.to_string(),
             max_bytes,
+            // the test origin lives on 127.0.0.1
+            allow_loopback: true,
         };
         let agent = agent::Agent::new(config).unwrap();
         let app = agent::router(agent.clone());
