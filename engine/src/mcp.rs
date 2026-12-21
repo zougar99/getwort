@@ -109,7 +109,9 @@ fn tool_names() -> Vec<&'static str> {
     ]
 }
 
-fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
+/// JSON-RPC errors are called `failure` on purpose: a helper named `error` is
+/// shadowed by every `Err(error)` binding, and that mistake is caught late.
+fn failure(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -142,7 +144,7 @@ impl<E: Engine> Server<E> {
             Ok(value) => value,
             Err(error) => {
                 return Some(
-                    error(Value::Null, -32700, format!("That is not JSON: {error}")).to_string(),
+                    failure(Value::Null, -32700, format!("That is not JSON: {error}")).to_string(),
                 )
             }
         };
@@ -173,7 +175,7 @@ impl<E: Engine> Server<E> {
             "tools/list" => result(id, json!({ "tools": tools() })),
             "tools/call" => self.call_tool(id, &params).await,
             "shutdown" => result(id, Value::Null),
-            other => error(id, -32601, format!("Method not found: {other}")),
+            other => failure(id, -32601, format!("Method not found: {other}")),
         };
         Some(answer.to_string())
     }
@@ -184,7 +186,7 @@ impl<E: Engine> Server<E> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if !tool_names().contains(&name) {
-            return error(id, -32602, format!("Unknown tool: {name}"));
+            return failure(id, -32602, format!("Unknown tool: {name}"));
         }
         // `arguments` is optional in the protocol; an explicit `null` is common
         // enough that it is normalised here rather than in every tool.
