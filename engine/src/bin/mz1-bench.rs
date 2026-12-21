@@ -21,13 +21,17 @@
 //! `measure` defaults to **8** of them. A hybrid only helps if it beats what the
 //! multi-connection downloader already reaches, not what `curl` reaches.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, LAST_MODIFIED, RANGE,
 };
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -106,6 +110,22 @@ fn looks_client_bound(url: &str) -> Option<&'static str> {
     None
 }
 
+/// `a1b2·c3d4` — the same shape the Finished page shows.
+fn short_hash(hash: &str) -> String {
+    if hash.len() < 8 {
+        return hash.to_string();
+    }
+    format!("{}·{}", &hash[..4], &hash[4..8])
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 fn mbps(bytes_per_second: f64) -> f64 {
     bytes_per_second * 8.0 / 1_000_000.0
 }
@@ -149,6 +169,17 @@ struct Opts {
     connections: Option<u32>,
     json: bool,
     no_check: bool,
+    // relay / agent
+    agent: Option<String>,
+    token: Option<String>,
+    bind: Option<String>,
+    port: Option<u16>,
+    dir: Option<String>,
+    max_bytes: Option<u64>,
+    direct_bps: Option<f64>,
+    direct: bool,
+    keep: bool,
+    timeout: Option<u64>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -215,6 +246,38 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                         .map_err(|_| "--connections wants a number".to_string())?,
                 )
             }
+            "--agent" => opts.agent = Some(next("--agent")?),
+            "--token" => opts.token = Some(next("--token")?),
+            "--bind" => opts.bind = Some(next("--bind")?),
+            "--port" => {
+                opts.port = Some(
+                    next("--port")?
+                        .parse()
+                        .map_err(|_| "--port wants a number".to_string())?,
+                )
+            }
+            "--dir" => opts.dir = Some(next("--dir")?),
+            "--max-bytes" => {
+                let value = next("--max-bytes")?;
+                opts.max_bytes =
+                    Some(parse_size(&value).ok_or_else(|| format!("bad size: {value}"))?);
+            }
+            "--direct-bps" => {
+                opts.direct_bps = Some(
+                    next("--direct-bps")?
+                        .parse()
+                        .map_err(|_| "--direct-bps wants a number".to_string())?,
+                )
+            }
+            "--timeout" => {
+                opts.timeout = Some(
+                    next("--timeout")?
+                        .parse()
+                        .map_err(|_| "--timeout wants a number".to_string())?,
+                )
+            }
+            "--direct" => opts.direct = true,
+            "--keep" => opts.keep = true,
             "--local" => opts.local = Some(next("--local")?),
             "--remote" => opts.remote = Some(next("--remote")?),
             "-h" | "--help" => {
@@ -231,9 +294,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         positional.remove(0);
     }
     match opts.command.as_str() {
-        "check" | "measure" | "bench" => {
+        "check" | "measure" | "bench" | "relay" => {
             opts.url = positional.first().cloned();
         }
+        "agent" => {}
         "compare" => {
             if opts.local.is_none() {
                 opts.local = positional.first().cloned();
@@ -256,6 +320,8 @@ USAGE
   mz1-bench measure <url> [--write FILE]       throughput from THIS machine
   mz1-bench bench   <url> [--link-mbps N]      check + measure, one file
   mz1-bench compare --local PC.json --remote VPS.json --link-mbps N
+  mz1-bench agent   --dir DIR --token T [--bind 0.0.0.0] [--port 5199] [--max-bytes 64GiB]
+  mz1-bench relay   <url> --agent URL --token T [--direct | --direct-bps N] [--keep]
 
 FLAGS
   --link-mbps N              your downlink (speedtest, one number)
@@ -268,6 +334,18 @@ FLAGS
   --role pc|vps              label the measurement (default pc)
   --host NAME                label for the machine (default hostname-less 'local')
   --no-check                 skip the capability probe before measuring
+
+RELAY (phase 1 of docs/HYBRID.md: agent fetches once, you pull it back)
+  --agent URL                the agent's base URL, e.g. http://vps.example:5199
+  --token T                  the token the agent printed (bearer, both directions)
+  --dir PATH                 agent: where the files land (default ./getwort-relay)
+  --bind IP                  agent: default 127.0.0.1 (0.0.0.0 needs a good reason)
+  --port N                   agent: default 5199
+  --max-bytes 64GiB          agent: refuse anything bigger (disk guard)
+  --direct                   relay: also measure the direct download for the gain
+  --direct-bps N             relay: reuse a number from an earlier `measure`
+  --keep                     relay: keep the job on the agent instead of deleting it
+  --timeout 7200             relay: give up waiting for the agent after N seconds
   --json                     print the JSON instead of the table
   --write FILE               also write the JSON there
 
@@ -609,6 +687,9 @@ struct Run {
     timed_out: bool,
     samples: Vec<f64>,
     error: Option<String>,
+    /// SHA-256 of the bytes this run actually pulled, when it was asked to hash.
+    /// Only meaningful when `bytes` covers the whole file.
+    digest: Option<String>,
 }
 
 impl Run {
@@ -638,6 +719,7 @@ async fn measure_once(
     budget: u64,
     seconds: u64,
     connections: u32,
+    hash: bool,
 ) -> Run {
     let budget = match size {
         Some(size) => budget.min(size),
@@ -647,6 +729,7 @@ async fn measure_once(
     let counter = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let hasher = Arc::new(Mutex::new(Sha256::new()));
 
     let per = (budget / connections as u64).max(1);
     let mut handles = Vec::new();
@@ -661,6 +744,7 @@ async fn measure_once(
         let counter = counter.clone();
         let stop = stop.clone();
         let failure = failure.clone();
+        let hasher = hasher.clone();
         handles.push(tokio::spawn(async move {
             let request = if budget >= 1 {
                 client
@@ -693,6 +777,9 @@ async fn measure_once(
                 }
                 match chunk {
                     Ok(bytes) => {
+                        if hash {
+                            hasher.lock().unwrap().update(&bytes);
+                        }
                         let total = counter.fetch_add(bytes.len() as u64, Ordering::Relaxed)
                             + bytes.len() as u64;
                         // A server that ignores Range answers 200: stop at the
@@ -753,13 +840,20 @@ async fn measure_once(
     }
 
     let error = failure.lock().unwrap().clone();
+    let bytes = counter.load(Ordering::Relaxed);
+    let digest = if hash && bytes > 0 {
+        Some(to_hex(hasher.lock().unwrap().finalize().as_slice()))
+    } else {
+        None
+    };
     Run {
-        bytes: counter.load(Ordering::Relaxed),
+        bytes,
         seconds: started.elapsed().as_secs_f64(),
         connections,
         timed_out,
         samples,
         error,
+        digest,
     }
 }
 
@@ -771,12 +865,13 @@ async fn measure(
     seconds: u64,
     reps: u32,
     connections: u32,
+    hash: bool,
 ) -> Vec<Run> {
     let mut runs = Vec::new();
     for index in 0..reps.max(1) {
         // Alternate nothing inside one arm: each run is the same shape, and the
         // best steady rate is what the origin actually gave us.
-        let run = measure_once(client, url, size, budget, seconds, connections).await;
+        let run = measure_once(client, url, size, budget, seconds, connections, hash).await;
         if index + 1 < reps && run.error.is_none() {
             // Let the origin's queue drain between runs.
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -903,6 +998,491 @@ fn gates(forecast: &Forecast, measurements: bool) -> Vec<Gate> {
         detail: "cost per GiB of improvement, in dollars, against the minutes it saves".to_string(),
     });
     out
+}
+
+
+// ----------------------------------------------------------------- relay agent
+//
+// Phase 1 of docs/HYBRID.md: a **relay** instead of a coordinator. The agent
+// fetches the file once, hashes it, and serves it back with Range support, so
+// the PC's last leg is the only thing between the VPS copy and the disk. It is
+// the reference implementation of the speed claim and the simplest thing that
+// can verify a round trip end to end.
+
+mod agent {
+    use super::*;
+    use axum::body::{Body, Bytes};
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::{middleware, Json, Router};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+    #[derive(Clone)]
+    pub struct Config {
+        pub dir: PathBuf,
+        pub bind: String,
+        pub port: u16,
+        pub token: String,
+        pub max_bytes: u64,
+    }
+
+    /// What the PC sees about a job.
+    #[derive(Clone, Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JobView {
+        pub id: String,
+        pub url: String,
+        /// `fetching` | `ready` | `failed`
+        pub state: String,
+        pub bytes: u64,
+        pub total: Option<u64>,
+        pub etag: Option<String>,
+        pub sha256: Option<String>,
+        pub error: Option<String>,
+        pub started_at: u64,
+        pub finished_at: Option<u64>,
+        pub file_name: String,
+    }
+
+    #[derive(Clone)]
+    struct Job {
+        view: JobView,
+        path: PathBuf,
+    }
+
+    #[derive(Clone)]
+    pub struct Agent {
+        config: Config,
+        jobs: Arc<Mutex<HashMap<String, Job>>>,
+        client: reqwest::Client,
+    }
+
+    impl Agent {
+        pub fn new(config: Config) -> anyhow::Result<Self> {
+            std::fs::create_dir_all(&config.dir)?;
+            let client = reqwest::Client::builder()
+                .user_agent(concat!("getwort-agent/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(20))
+                .build()?;
+            Ok(Self {
+                config,
+                jobs: Arc::new(Mutex::new(HashMap::new())),
+                client,
+            })
+        }
+
+        fn view(&self, id: &str) -> Option<JobView> {
+            self.jobs
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|job| job.view.clone())
+        }
+
+        fn update(&self, id: &str, patch: impl FnOnce(&mut JobView)) {
+            if let Some(job) = self.jobs.lock().unwrap().get_mut(id) {
+                patch(&mut job.view);
+            }
+        }
+
+        pub fn job_count(&self) -> usize {
+            self.jobs.lock().unwrap().len()
+        }
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn new_id() -> String {
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(12)
+            .collect()
+    }
+
+    fn error(status: StatusCode, message: &str) -> Response {
+        (status, Json(json!({ "error": message }))).into_response()
+    }
+
+    /// Bearer auth on every route. An agent with no token is refused at startup,
+    /// not here, so this only ever compares.
+    async fn require_token(
+        State(config): State<Config>,
+        request: axum::extract::Request,
+        next: middleware::Next,
+    ) -> Response {
+        let presented = request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or_default();
+        if presented == config.token {
+            next.run(request).await
+        } else {
+            error(StatusCode::UNAUTHORIZED, "missing or wrong bearer token")
+        }
+    }
+
+    pub fn router(agent: Agent) -> Router {
+        Router::new()
+            .route("/health", get(health))
+            .route("/job", post(create_job))
+            .route("/job/:id", get(job_status).delete(delete_job))
+            .route("/job/:id/data", get(job_data))
+            .with_state(agent.clone())
+            .layer(middleware::from_fn_with_state(agent.config.clone(), require_token))
+    }
+
+    pub async fn serve(config: Config) -> anyhow::Result<()> {
+        let agent = Agent::new(config.clone())?;
+        let app = router(agent.clone());
+        let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
+        let address = listener.local_addr()?;
+        println!(
+            "agent listening on http://{address} · dir {} · max {} · token {}",
+            config.dir.display(),
+            format_bytes(config.max_bytes),
+            config.token
+        );
+        if config.bind != "127.0.0.1" && config.bind != "localhost" {
+            println!("warning: bound to {} — anyone with the token can use this machine", config.bind);
+        }
+        axum::serve(listener, app).await?;
+        Ok(())
+    }
+
+    async fn health(State(agent): State<Agent>) -> Json<Value> {
+        Json(json!({
+            "ok": true,
+            "tool": "mz1-bench-agent",
+            "version": env!("CARGO_PKG_VERSION"),
+            "jobs": agent.job_count(),
+            "dir": agent.config.dir.to_string_lossy(),
+            "maxBytes": agent.config.max_bytes,
+        }))
+    }
+
+    async fn create_job(State(agent): State<Agent>, Json(body): Json<Value>) -> Response {
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return error(StatusCode::BAD_REQUEST, "only http(s) URLs can be fetched");
+        }
+        // SSRF guard: this machine is not a proxy for whoever holds the token.
+        if let Some(host) = url.split('/').nth(2) {
+            let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
+            if host == "localhost" || host == "[::1]" || host.starts_with("127.") || host.starts_with("169.254.") {
+                return error(StatusCode::BAD_REQUEST, "loopback and link-local hosts are refused");
+            }
+        }
+        let expected = body.get("expectedSize").and_then(Value::as_u64);
+        if let Some(expected) = expected {
+            if expected > agent.config.max_bytes {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "expectedSize is above the agent's max-bytes");
+            }
+        }
+
+        let id = new_id();
+        let path = agent.config.dir.join(format!("{id}.bin"));
+        let file_name = url
+            .split('?')
+            .next()
+            .unwrap_or(&url)
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or("file.bin")
+            .to_string();
+        let view = JobView {
+            id: id.clone(),
+            url: url.clone(),
+            state: "fetching".to_string(),
+            bytes: 0,
+            total: expected,
+            etag: None,
+            sha256: None,
+            error: None,
+            started_at: now_ms(),
+            finished_at: None,
+            file_name,
+        };
+        agent.jobs.lock().unwrap().insert(
+            id.clone(),
+            Job {
+                view: view.clone(),
+                path: path.clone(),
+            },
+        );
+
+        let fetch_agent = agent.clone();
+        let fetch_id = id.clone();
+        tokio::spawn(async move {
+            fetch(fetch_agent, fetch_id, url, path).await;
+        });
+
+        (StatusCode::ACCEPTED, Json(json!(view))).into_response()
+    }
+
+    /// Download the whole file once, hash it, then publish it.
+    async fn fetch(agent: Agent, id: String, url: String, path: PathBuf) {
+        let part = path.with_extension("bin.part");
+        let fail = |agent: &Agent, message: String| {
+            agent.update(&id, |view| {
+                view.state = "failed".to_string();
+                view.error = Some(message);
+                view.finished_at = Some(now_ms());
+            });
+        };
+
+        let response = match agent.client.get(&url).send().await {
+            Ok(response) => response,
+            Err(error) => return fail(&agent, format!("request failed: {error}")),
+        };
+        let status = response.status().as_u16();
+        if status != 200 && status != 206 {
+            return fail(&agent, format!("origin answered {status}"));
+        }
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let total = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| {
+                response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_content_range)
+                    .and_then(|(_, _, total)| total)
+            });
+        if let Some(total) = total {
+            if total > agent.config.max_bytes {
+                return fail(
+                    &agent,
+                    format!(
+                        "the file is {} but the agent's --max-bytes is {}",
+                        format_bytes(total),
+                        format_bytes(agent.config.max_bytes)
+                    ),
+                );
+            }
+        }
+        agent.update(&id, |view| {
+            view.etag = etag.clone();
+            // 200 means Content-Length; a 206 without it is unusual, keep what we found.
+            if view.total.is_none() {
+                view.total = total;
+            }
+        });
+
+        let mut file = match tokio::fs::File::create(&part).await {
+            Ok(file) => file,
+            Err(error) => return fail(&agent, format!("cannot write {}: {error}", part.display())),
+        };
+        let mut stream = response.bytes_stream();
+        let mut written = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) => return fail(&agent, format!("read failed: {error}")),
+            };
+            written += bytes.len() as u64;
+            if written > agent.config.max_bytes {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                return fail(&agent, "the download crossed --max-bytes, stopped".to_string());
+            }
+            if let Err(error) = file.write_all(&bytes).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                return fail(&agent, format!("write failed: {error}"));
+            }
+            agent.update(&id, |view| view.bytes = written);
+        }
+        if let Err(error) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return fail(&agent, format!("flush failed: {error}"));
+        }
+        drop(file);
+
+        if let Some(total) = total {
+            if written != total {
+                let _ = tokio::fs::remove_file(&part).await;
+                return fail(
+                    &agent,
+                    format!("the origin sent {written} of {total} bytes"),
+                );
+            }
+        }
+
+        // Hash the file we are about to serve: this is what G5 compares against.
+        let part_for_hash = part.clone();
+        let hash = tokio::task::spawn_blocking(move || {
+            getwort_engine::job::hash_file(&part_for_hash.to_string_lossy(), "sha256")
+        })
+        .await;
+        let hash = match hash {
+            Ok(Ok(hash)) => hash,
+            Ok(Err(error)) => return fail(&agent, format!("hashing failed: {error}")),
+            Err(error) => return fail(&agent, format!("hashing crashed: {error}")),
+        };
+        if let Err(error) = tokio::fs::rename(&part, &path).await {
+            return fail(&agent, format!("cannot publish the file: {error}"));
+        }
+        agent.update(&id, |view| {
+            view.state = "ready".to_string();
+            view.bytes = written;
+            view.total = Some(written);
+            view.sha256 = Some(hash);
+            view.finished_at = Some(now_ms());
+        });
+    }
+
+    async fn job_status(State(agent): State<Agent>, AxumPath(id): AxumPath<String>) -> Response {
+        match agent.view(&id) {
+            Some(view) => Json(json!(view)).into_response(),
+            None => error(StatusCode::NOT_FOUND, "no such job"),
+        }
+    }
+
+    async fn delete_job(State(agent): State<Agent>, AxumPath(id): AxumPath<String>) -> Response {
+        let removed = agent.jobs.lock().unwrap().remove(&id);
+        match removed {
+            Some(job) => {
+                let _ = tokio::fs::remove_file(&job.path).await;
+                let _ = tokio::fs::remove_file(job.path.with_extension("bin.part")).await;
+                Json(json!({ "ok": true, "id": id })).into_response()
+            }
+            None => error(StatusCode::NOT_FOUND, "no such job"),
+        }
+    }
+
+    /// Serve the finished file, with Range support: the PC's pull uses the same
+    /// eight-connection measurement as any other URL.
+    async fn job_data(
+        State(agent): State<Agent>,
+        AxumPath(id): AxumPath<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        let job = {
+            let jobs = agent.jobs.lock().unwrap();
+            jobs.get(&id).cloned()
+        };
+        let Some(job) = job else {
+            return error(StatusCode::NOT_FOUND, "no such job");
+        };
+        if job.view.state != "ready" {
+            return error(StatusCode::CONFLICT, "the job is not ready yet");
+        }
+        let total = match std::fs::metadata(&job.path) {
+            Ok(meta) => meta.len(),
+            Err(error) => return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+        };
+        if total == 0 {
+            return error(StatusCode::CONFLICT, "the file is empty");
+        }
+
+        let wanted = headers
+            .get(header::RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().strip_prefix("bytes="))
+            .and_then(|spec| spec.split_once('-'))
+            .map(|(start, end)| (start.trim().to_string(), end.trim().to_string()));
+
+        let (start, end, partial) = match wanted {
+            Some((start, end)) => {
+                let start = start.parse::<u64>().unwrap_or(0);
+                if start >= total {
+                    let mut response = error(StatusCode::RANGE_NOT_SATISFIABLE, "range beyond the file");
+                    response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&format!("bytes */{total}")).unwrap(),
+                    );
+                    return response;
+                }
+                let end = if end.is_empty() {
+                    total - 1
+                } else {
+                    end.parse::<u64>().unwrap_or(total - 1).min(total - 1)
+                };
+                (start, end, true)
+            }
+            None => (0, total - 1, false),
+        };
+        let count = end - start + 1;
+
+        let mut file = match tokio::fs::File::open(&job.path).await {
+            Ok(file) => file,
+            Err(error) => return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+        };
+        if start > 0 {
+            if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        }
+
+        let stream = futures_util::stream::unfold((file, count), |(mut file, left)| async move {
+            if left == 0 {
+                return None;
+            }
+            let take = left.min(256 * 1024) as usize;
+            let mut buffer = vec![0u8; take];
+            match file.read_exact(&mut buffer).await {
+                Ok(_) => {
+                    let chunk: Bytes = Bytes::from(buffer);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (file, left - take as u64)))
+                }
+                Err(error) => Some((Err(error), (file, 0))),
+            }
+        });
+
+        let mut response = Response::new(Body::from_stream(stream));
+        *response.status_mut() = if partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&count.to_string()).unwrap(),
+        );
+        if partial {
+            headers.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
+            );
+        }
+        if let Some(hash) = &job.view.sha256 {
+            if let Ok(value) = HeaderValue::from_str(hash) {
+                headers.insert(header::ETAG, value);
+            }
+        }
+        response
+    }
 }
 
 // -------------------------------------------------------------------- commands
@@ -1043,7 +1623,7 @@ async fn run_measure(client: &Client, url: &str, opts: &Opts) -> Result<Value, S
     let budget = opts.bytes.unwrap_or(64 * MIB).max(MIB);
     let seconds = opts.seconds.unwrap_or(20).clamp(1, 600);
     let reps = opts.reps.unwrap_or(3).clamp(1, 20);
-    let runs = measure(client, url, capability.size, budget, seconds, reps, connections).await;
+    let runs = measure(client, url, capability.size, budget, seconds, reps, connections, false).await;
 
     let role = opts.role.clone().unwrap_or_else(|| "pc".to_string());
     let value = summary_json(
@@ -1304,6 +1884,330 @@ fn run_compare(opts: &Opts) -> Result<bool, String> {
     Ok(!stop)
 }
 
+
+// --------------------------------------------------------------- relay driver
+
+fn random_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+async fn run_agent(opts: &Opts) -> Result<(), String> {
+    let dir = opts
+        .dir
+        .clone()
+        .unwrap_or_else(|| "getwort-relay".to_string());
+    let bind = opts.bind.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+    let token = opts
+        .token
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(random_token);
+    let config = agent::Config {
+        dir: PathBuf::from(dir),
+        bind,
+        port: opts.port.unwrap_or(5199),
+        token,
+        max_bytes: opts.max_bytes.unwrap_or(64 * 1024 * MIB),
+    };
+    if config.token.len() < 8 {
+        return Err("--token must be at least 8 characters: it is the only door".to_string());
+    }
+    agent::serve(config).await.map_err(|error| error.to_string())
+}
+
+/// The PC side of phase 1: ask the agent to fetch the file, wait, then pull it
+/// back over the same measurement path as every other URL.
+async fn run_relay(client: &Client, url: &str, opts: &Opts) -> Result<Value, String> {
+    let base = opts
+        .agent
+        .clone()
+        .ok_or_else(|| "relay needs --agent http://vps:5199".to_string())?
+        .trim_end_matches('/')
+        .to_string();
+    let token = opts
+        .token
+        .clone()
+        .ok_or_else(|| "relay needs --token (the one the agent printed)".to_string())?;
+    let bearer = format!("Bearer {token}");
+
+    // 1. Ask for the job.
+    let created = client
+        .post(format!("{base}/job"))
+        .header(AUTHORIZATION, bearer.clone())
+        .header(CONTENT_TYPE, "application/json")
+        .body(json!({ "url": url }).to_string())
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach the agent at {base}: {error}"))?;
+    let status = created.status();
+    let text = created.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("the agent refused the job ({status}): {text}"));
+    }
+    let view: Value = serde_json::from_str(&text).map_err(|error| format!("agent answered junk: {error}"))?;
+    let id = view
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the agent did not return an id".to_string())?
+        .to_string();
+    let status_url = format!("{base}/job/{id}");
+    if !opts.json {
+        println!("relay — {url}");
+        println!("  agent    {base} · job {id}");
+    }
+
+    // 2. Wait for the fetch, printing progress (this is the VPS→origin leg).
+    let deadline = Duration::from_secs(opts.timeout.unwrap_or(7200));
+    let started = Instant::now();
+    let mut polls = 0u32;
+    let view = loop {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        polls += 1;
+        let response = client
+            .get(&status_url)
+            .header(AUTHORIZATION, bearer.clone())
+            .send()
+            .await
+            .map_err(|error| format!("lost the agent: {error}"))?;
+        let text = response.text().await.unwrap_or_default();
+        let view: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match view.get("state").and_then(Value::as_str).unwrap_or("") {
+            "ready" => break view,
+            "failed" => {
+                return Err(format!(
+                    "the agent could not fetch it: {}",
+                    view.get("error").and_then(Value::as_str).unwrap_or("unknown")
+                ))
+            }
+            "" => return Err(format!("the agent answered {text}")),
+            _ => {
+                if !opts.json && polls % 4 == 0 {
+                    let bytes = view.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                    let total = view.get("total").and_then(Value::as_u64);
+                    let rate = bytes as f64 / started.elapsed().as_secs_f64().max(0.001);
+                    match total {
+                        Some(total) if total > 0 => println!(
+                            "  fetch    {} / {} ({:.0}%) at {:.1} MB/s",
+                            format_bytes(bytes),
+                            format_bytes(total),
+                            bytes as f64 / total as f64 * 100.0,
+                            mb(rate)
+                        ),
+                        _ => println!("  fetch    {} at {:.1} MB/s", format_bytes(bytes), mb(rate)),
+                    }
+                }
+            }
+        }
+        if started.elapsed() > deadline {
+            return Err(format!(
+                "the agent did not finish within {}s — it keeps fetching in the background, \
+                 check `{status_url}` later",
+                deadline.as_secs()
+            ));
+        }
+    };
+
+    let size = view.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let agent_hash = view.get("sha256").and_then(Value::as_str).map(str::to_string);
+    let finished = view.get("finishedAt").and_then(Value::as_u64).unwrap_or(0);
+    let agent_started = view.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+    let fetch_seconds = finished.saturating_sub(agent_started) as f64 / 1000.0;
+    let fetch_bps = if fetch_seconds > 0.0 {
+        size as f64 / fetch_seconds
+    } else {
+        0.0
+    };
+
+    // 3. Pull it back. A small file is pulled whole on one connection, which is
+    //    also what lets us verify the bytes; a big one is measured on N.
+    let budget = opts.bytes.unwrap_or(64 * MIB);
+    let seconds = opts.seconds.unwrap_or(30).clamp(1, 600);
+    let whole_file = size > 0 && size <= budget;
+    let connections = if whole_file {
+        1
+    } else {
+        opts.connections.unwrap_or(8).clamp(1, 32)
+    };
+    let reps = if whole_file { 1 } else { opts.reps.unwrap_or(1).clamp(1, 10) };
+
+    // The data endpoint is behind the token, so the measuring client carries it.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&bearer).map_err(|error| error.to_string())?,
+    );
+    let pull_client = Client::builder()
+        .default_headers(headers)
+        .user_agent(concat!("mz1-bench/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let data_url = format!("{status_url}/data");
+    let runs = measure(
+        &pull_client,
+        &data_url,
+        Some(size),
+        budget,
+        seconds,
+        reps,
+        if whole_file { 1 } else { connections },
+        whole_file,
+    )
+    .await;
+    let pull_bps = best_steady(&runs);
+    let pulled_digest = runs.iter().find_map(|run| run.digest.clone());
+    let pulled_all = runs
+        .iter()
+        .filter(|run| run.error.is_none())
+        .map(|run| run.bytes)
+        .max()
+        .unwrap_or(0);
+    let pulled_seconds = runs
+        .iter()
+        .filter(|run| run.error.is_none())
+        .map(|run| run.seconds)
+        .fold(0.0, f64::max);
+    let verified = whole_file
+        && pulled_all == size
+        && matches!((&pulled_digest, &agent_hash), (Some(ours), Some(theirs)) if ours == theirs);
+
+    // 4. The comparison. Sequential relay is what phase 1 actually is; the
+    //    pipelined number is the floor a coordinator could reach (phase 2).
+    let relay_seconds = fetch_seconds + pulled_seconds;
+    let pipelined_seconds = fetch_seconds.max(pulled_seconds);
+    let direct_bps = if opts.direct {
+        let capability = capability(client, url).await;
+        let runs = measure(client, url, capability.size, budget, seconds, 1, connections, false).await;
+        best_steady(&runs)
+    } else {
+        opts.direct_bps.unwrap_or(0.0)
+    };
+    let direct_seconds = if direct_bps > 0.0 {
+        size as f64 / direct_bps
+    } else {
+        0.0
+    };
+    let gain_sequential = if direct_seconds > 0.0 {
+        (direct_seconds - relay_seconds) / direct_seconds
+    } else {
+        0.0
+    };
+    let gain_pipelined = if direct_seconds > 0.0 {
+        (direct_seconds - pipelined_seconds) / direct_seconds
+    } else {
+        0.0
+    };
+
+    let g3 = if direct_bps <= 0.0 {
+        "manual"
+    } else if gain_sequential >= 0.25 || gain_pipelined >= 0.25 {
+        "pass"
+    } else {
+        "stop"
+    };
+    let g5 = if !whole_file {
+        "manual"
+    } else if verified {
+        "pass"
+    } else {
+        "stop"
+    };
+
+    let value = json!({
+        "schema": SCHEMA,
+        "tool": "mz1-bench",
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": "relay",
+        "url": url,
+        "agent": base,
+        "job": id,
+        "size": size,
+        "fetch": { "seconds": fetch_seconds, "bytesPerSecond": fetch_bps, "sha256": agent_hash },
+        "pull": {
+            "seconds": pulled_seconds,
+            "bytesPerSecond": pull_bps,
+            "bytes": pulled_all,
+            "connections": connections,
+            "wholeFile": whole_file,
+            "sha256": pulled_digest,
+            "errors": runs.iter().filter_map(|run| run.error.clone()).collect::<Vec<_>>(),
+        },
+        "relay": { "sequentialSeconds": relay_seconds, "pipelinedSeconds": pipelined_seconds },
+        "direct": { "bytesPerSecond": direct_bps, "seconds": direct_seconds, "measured": opts.direct },
+        "gain": { "sequential": gain_sequential, "pipelined": gain_pipelined },
+        "verify": { "wholeFile": whole_file, "identical": verified },
+        "gates": [ { "id": "G3", "status": g3 }, { "id": "G5", "status": g5 } ],
+    });
+
+    if !opts.json {
+        println!(
+            "\n  agent fetch  {} in {} → {:.1} MB/s   (B_origin_vps)",
+            format_bytes(size),
+            human_seconds(fetch_seconds),
+            mb(fetch_bps)
+        );
+        println!(
+            "  pull         {} in {} → {:.1} MB/s   ({} connection{})",
+            format_bytes(pulled_all),
+            human_seconds(pulled_seconds),
+            mb(pull_bps),
+            if whole_file { 1 } else { connections },
+            if whole_file || connections == 1 { "" } else { "s" }
+        );
+        println!(
+            "  relay total  {}   (fetch then pull, sequential — phase 1)",
+            human_seconds(relay_seconds)
+        );
+        println!(
+            "  pipelined    {}   (the floor a coordinator could reach — phase 2)",
+            human_seconds(pipelined_seconds)
+        );
+        if direct_bps > 0.0 {
+            println!(
+                "  direct       {} at {:.1} MB/s{}",
+                human_seconds(direct_seconds),
+                mb(direct_bps),
+                if opts.direct { " (measured now)" } else { " (from --direct-bps)" }
+            );
+            println!(
+                "  gain         {:+.0}% sequential, {:+.0}% pipelined",
+                gain_sequential * 100.0,
+                gain_pipelined * 100.0
+            );
+        } else {
+            println!("  direct       not measured — pass --direct (or --direct-bps N) to compare");
+        }
+        println!(
+            "\n  sha256       {}",
+            match (&pulled_digest, &agent_hash) {
+                (Some(ours), Some(theirs)) if ours == theirs && verified =>
+                    format!("{} — verified, identical to what the agent fetched", short_hash(ours)),
+                (Some(ours), Some(theirs)) if ours == theirs =>
+                    format!("{} — matches, but the pull was partial", short_hash(ours)),
+                (Some(_), Some(_)) => "MISMATCH — do not trust this path".to_string(),
+                _ => "not verified (pass --bytes ≥ the file size to hash the whole pull)".to_string(),
+            }
+        );
+        println!("\n  gates: G3 {g3}, G5 {g5}");
+        if g3 == "stop" {
+            println!("  verdict: no gain over the direct download on this origin — the relay is not worth running here.");
+        }
+    }
+    emit(&value, opts);
+
+    // 5. Free the VPS disk unless asked to keep the job.
+    if !opts.keep && verified {
+        let _ = client
+            .delete(&status_url)
+            .header(AUTHORIZATION, bearer)
+            .send()
+            .await;
+    } else if !opts.json {
+        println!("  job left on the agent: {status_url} ({} to delete)", "DELETE".to_string());
+    }
+    Ok(value)
+}
+
 // ------------------------------------------------------------------------ main
 
 async fn run(opts: Opts) -> Result<bool, String> {
@@ -1313,6 +2217,22 @@ async fn run(opts: Opts) -> Result<bool, String> {
             Ok(true)
         }
         "compare" => run_compare(&opts),
+        "agent" => match run_agent(&opts).await {
+            Ok(()) => Ok(true),
+            Err(error) => Err(error),
+        },
+        "relay" => {
+            let url = opts
+                .url
+                .clone()
+                .ok_or_else(|| "relay needs a URL to fetch".to_string())?;
+            let client = Client::builder()
+                .user_agent(concat!("mz1-bench/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|error| error.to_string())?;
+            run_relay(&client, &url, &opts).await.map(|_| true)
+        }
         "check" | "measure" | "bench" => {
             let url = opts
                 .url
@@ -1372,6 +2292,218 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------- relay (phase 1)
+
+    /// A source server that serves one payload, like the origin in a real run.
+    async fn serve_payload(axum::extract::State(data): axum::extract::State<Arc<Vec<u8>>>) -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header(CONTENT_LENGTH, data.len().to_string())
+            .body(axum::body::Body::from(data.as_ref().clone()))
+            .unwrap()
+    }
+
+    async fn spawn_source(payload: Vec<u8>) -> String {
+        let router = axum::Router::new()
+            .route("/file.bin", axum::routing::get(serve_payload))
+            .with_state(Arc::new(payload));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{address}/file.bin")
+    }
+
+    /// Start an agent on a random port; returns its base URL and a handle.
+    async fn spawn_agent(dir: &std::path::Path, token: &str, max_bytes: u64) -> (String, agent::Agent) {
+        let config = agent::Config {
+            dir: dir.to_path_buf(),
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            token: token.to_string(),
+            max_bytes,
+        };
+        let agent = agent::Agent::new(config).unwrap();
+        let app = agent::router(agent.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), agent)
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "getwort-relay-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn wait_ready(client: &Client, base: &str, id: &str, token: &str) -> Value {
+        let bearer = format!("Bearer {token}");
+        let mut view = Value::Null;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let text = client
+                .get(format!("{base}/job/{id}"))
+                .header(AUTHORIZATION, bearer.clone())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            view = serde_json::from_str(&text).unwrap_or(Value::Null);
+            match view.get("state").and_then(Value::as_str).unwrap_or("") {
+                "ready" | "failed" => break,
+                _ => {}
+            }
+        }
+        view
+    }
+
+    /// G5 in miniature: what the agent fetches is exactly what the PC pulls back,
+    /// byte for byte, and it says so with the same hash — including a ranged read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_agent_fetches_hashes_and_serves_the_same_bytes() {
+        let payload: Vec<u8> = (0..200_000u32).map(|index| (index % 251) as u8).collect();
+        let source = spawn_source(payload.clone()).await;
+        let dir = temp_dir("round-trip");
+        let (base, agent) = spawn_agent(&dir, "test-token-123", 10 * MIB).await;
+        let client = Client::new();
+        let bearer = format!("Bearer {}", "test-token-123");
+
+        // No token, no job.
+        let refused = client
+            .post(format!("{base}/job"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({ "url": source }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 401);
+
+        // With the token: accepted, then ready.
+        let created = client
+            .post(format!("{base}/job"))
+            .header(AUTHORIZATION, bearer.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({ "url": source }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status().as_u16(), 202);
+        let text = created.text().await.unwrap();
+        let created: Value = serde_json::from_str(&text).unwrap();
+        let id = created.get("id").and_then(Value::as_str).unwrap().to_string();
+
+        let view = wait_ready(&client, &base, &id, "test-token-123").await;
+        assert_eq!(view.get("state").and_then(Value::as_str), Some("ready"), "{view}");
+        assert_eq!(view.get("bytes").and_then(Value::as_u64), Some(payload.len() as u64));
+        assert_eq!(
+            view.get("total").and_then(Value::as_u64),
+            Some(payload.len() as u64)
+        );
+        let claimed = view.get("sha256").and_then(Value::as_str).unwrap().to_string();
+        assert_eq!(claimed.len(), 64);
+
+        // The whole file comes back identical.
+        let whole = client
+            .get(format!("{base}/job/{id}/data"))
+            .header(AUTHORIZATION, bearer.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(whole.status().as_u16(), 200);
+        let bytes = whole.bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_slice(), "the relay changed the bytes");
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        assert_eq!(to_hex(hasher.finalize().as_slice()), claimed, "the hash must match");
+
+        // A range is honoured, so the PC can measure with 8 connections.
+        let ranged = client
+            .get(format!("{base}/job/{id}/data"))
+            .header(AUTHORIZATION, bearer.clone())
+            .header(RANGE, "bytes=100-199")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status().as_u16(), 206);
+        assert_eq!(
+            ranged
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("bytes 100-199/{}", payload.len()).as_str())
+        );
+        let slice = ranged.bytes().await.unwrap();
+        assert_eq!(slice.as_ref(), &payload[100..200]);
+
+        // Deleting frees the disk and the registry.
+        let deleted = client
+            .delete(format!("{base}/job/{id}"))
+            .header(AUTHORIZATION, bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status().as_u16(), 200);
+        assert_eq!(agent.job_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The disk guard: an agent refuses a file bigger than it was told to hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_refuses_a_file_over_max_bytes() {
+        let payload = vec![7u8; 30_000];
+        let source = spawn_source(payload).await;
+        let dir = temp_dir("max-bytes");
+        let (base, _agent) = spawn_agent(&dir, "test-token-123", 10_000).await;
+        let client = Client::new();
+        let bearer = format!("Bearer {}", "test-token-123");
+
+        let created = client
+            .post(format!("{base}/job"))
+            .header(AUTHORIZATION, bearer)
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({ "url": source }).to_string())
+            .send()
+            .await
+            .unwrap();
+        let text = created.text().await.unwrap();
+        let created: Value = serde_json::from_str(&text).unwrap();
+        let id = created.get("id").and_then(Value::as_str).unwrap().to_string();
+
+        let view = wait_ready(&client, &base, &id, "test-token-123").await;
+        assert_eq!(view.get("state").and_then(Value::as_str), Some("failed"), "{view}");
+        let error = view.get("error").and_then(Value::as_str).unwrap_or_default();
+        assert!(error.contains("max-bytes"), "unexpected error: {error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_hashes_and_hex_are_stable() {
+        assert_eq!(short_hash("a1b2c3d4e5"), "a1b2·c3d4");
+        assert_eq!(short_hash("abc"), "abc");
+        assert_eq!(to_hex(&[0x00, 0x0f, 0xff]), "000fff");
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        // sha256("abc"), the vector the engine's own tests use.
+        assert_eq!(
+            to_hex(hasher.finalize().as_slice()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn sizes_and_ranges_parse() {
@@ -1488,6 +2620,7 @@ mod tests {
             timed_out: false,
             samples: vec![3.0e6, 5.0e6, 5.0e6],
             error: None,
+            digest: None,
         };
         assert!((run.steady() - 13.0e6 / 3.0).abs() < 1.0);
         assert!((run.bytes_per_second() - 5.0e6).abs() < 1.0);
