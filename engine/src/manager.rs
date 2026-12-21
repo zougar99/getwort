@@ -86,6 +86,9 @@ pub struct Shared {
     pub limiters: Mutex<HashMap<String, (u64, Arc<SpeedLimiter>)>>,
     pub started: Instant,
     pub last_save: Mutex<Instant>,
+    /// Fingerprint of the per-host lessons already on disk, so `hosts.json` is
+    /// only rewritten when a server actually taught us something new.
+    pub remembered: Mutex<String>,
 }
 
 impl Shared {
@@ -376,8 +379,26 @@ impl Shared {
         let downloads = self.downloads.lock().unwrap().clone();
         let all_time = self.all_time();
         store::save(&self.data_dir, &settings, &downloads, all_time);
+        self.save_remembered();
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();
+    }
+
+    /// `hosts.json`: what each server taught us about how many sockets it
+    /// tolerates, so a restart does not start the lesson over.
+    pub fn save_remembered(&self) {
+        let learned = self.hosts.learned();
+        let fingerprint = learned
+            .iter()
+            .map(|(host, limit)| format!("{host}={limit}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut written = self.remembered.lock().unwrap();
+        if *written == fingerprint {
+            return;
+        }
+        crate::hosts::save_remembered(&self.data_dir, &learned);
+        *written = fingerprint;
     }
 
     pub fn maybe_save(&self) {
@@ -979,6 +1000,9 @@ impl Shared {
             if code.len() == 8 {
                 settings.pairing_code = code;
             }
+        }
+        if let Some(value) = patch.get("ytDlpBin").and_then(|value| value.as_str()) {
+            settings.yt_dlp_bin = value.trim().to_string();
         }
         // AutoPilot pipelines: the UI sends the whole list, so replacing it is
         // the only operation. Invalid entries are dropped instead of failing the

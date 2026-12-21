@@ -106,6 +106,8 @@ export interface Settings {
   apiToken: string;
   /** Short code the browser extension trades for the API token. */
   pairingCode: string;
+  /** Where yt-dlp lives; empty means "on PATH". */
+  ytDlpBin: string;
   pipelines?: Pipeline[];
   allowLan: boolean;
   uploadUrl: string;

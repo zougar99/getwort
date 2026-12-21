@@ -16,6 +16,21 @@ fn port() -> u16 {
         .unwrap_or(5178)
 }
 
+/// Percent-encode what has to be encoded in a query value, and nothing else.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'?' | b'=' | b'&' | b'#' | b'+');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn usage() -> &'static str {
     "getwort — talk to a running GetWort engine
 
@@ -26,6 +41,7 @@ USAGE
   getwort remove <id> [--file]    stats
   getwort turbo <minutes|off>     logs [n]
   getwort check <url>
+  getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
 
 ENV
   GETWORT_PORT   engine port (default 5178)
@@ -182,6 +198,103 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             }
             if added.is_empty() {
                 return Err("nothing was added".to_string());
+            }
+        }
+        "video" => {
+            // A page, not a file: yt-dlp resolves it, the engine downloads it.
+            let mut url = String::new();
+            let mut format: Option<String> = None;
+            let mut mode = "video";
+            let mut dir: Option<String> = None;
+            let mut dry = false;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--format" | "-f" => {
+                        format = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    "--audio" => {
+                        mode = "audio";
+                        index += 1;
+                    }
+                    "--dir" => {
+                        dir = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    "--dry" => {
+                        dry = true;
+                        index += 1;
+                    }
+                    other => {
+                        url = other.to_string();
+                        index += 1;
+                    }
+                }
+            }
+            if url.is_empty() {
+                return Err("video needs a page URL".to_string());
+            }
+            let probe = call(
+                "GET",
+                &format!("/api/video?url={}", encode(&url)),
+                None,
+            )
+            .await?;
+            if probe.get("available").and_then(Value::as_bool) != Some(true) {
+                return Err(probe
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("yt-dlp is not available")
+                    .to_string());
+            }
+            let info = probe.get("info").cloned().unwrap_or(Value::Null);
+            if let Some(error) = probe.get("error").and_then(Value::as_str) {
+                return Err(error.to_string());
+            }
+            let title = info.get("title").and_then(Value::as_str).unwrap_or("video");
+            let formats = info
+                .get("formats")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if formats.is_empty() {
+                return Err("no downloadable format".to_string());
+            }
+            match &format {
+                Some(chosen) if !formats.iter().any(|row| row["id"] == chosen.as_str()) => {
+                    return Err(format!("`{chosen}` is not one of the offered formats"))
+                }
+                _ => {}
+            }
+            if dry {
+                println!("{title}");
+                for row in &formats {
+                    println!(
+                        "  {:<10} {:<8} {:>10}  {}",
+                        row.get("id").and_then(Value::as_str).unwrap_or("?"),
+                        row.get("label").and_then(Value::as_str).unwrap_or(""),
+                        human(row.get("filesize").and_then(Value::as_f64).unwrap_or(0.0)),
+                        row.get("kind").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+                return Ok(());
+            }
+            let result = call(
+                "POST",
+                "/api/video/add",
+                Some(json!({ "url": url, "formatId": format, "mode": mode, "dir": dir })),
+            )
+            .await?;
+            if let Some(row) = result.get("download") {
+                print_download(row);
+            }
+            if let Some(resolved) = result.get("resolved") {
+                println!(
+                    "{} → format {}",
+                    resolved.get("fileName").and_then(Value::as_str).unwrap_or("?"),
+                    resolved.get("formatId").and_then(Value::as_str).unwrap_or("?")
+                );
             }
         }
         "list" => {

@@ -278,6 +278,22 @@ export const actions = {
       return result;
     }),
 
+  videoProbe: (url: string) => guard(() => api.videoProbe(url)),
+
+  videoAdd: (payload: { url: string; formatId?: string; mode?: 'video' | 'audio'; dir?: string }) =>
+    guard(async () => {
+      const result = await api.videoAdd(payload);
+      pushToast(
+        result.resolved.stream
+          ? `Added ${result.resolved.fileName} — segmented stream`
+          : `Added ${result.resolved.fileName}`,
+        'success',
+      );
+      playCue('add');
+      await refresh();
+      return result;
+    }),
+
   pause: (id: string) => guard(() => api.action(id, 'pause')),
   resume: (id: string) => guard(() => api.action(id, 'resume')),
   retry: (id: string) => guard(() => api.action(id, 'retry')),

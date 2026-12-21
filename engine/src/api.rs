@@ -37,6 +37,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/webhook/test", post(test_webhook))
         .route("/api/hosts", get(list_hosts))
         .route("/api/hosts/forget", post(forget_host))
+        .route("/api/video", get(video_probe))
+        .route("/api/video/add", post(video_add))
         .route("/api/mission", get(mission))
         .route("/api/dna", get(list_dna))
         .route("/api/dna/verify", post(verify_dna))
@@ -315,6 +317,134 @@ async fn test_webhook(State(shared): State<Arc<Shared>>) -> Result<Json<Value>, 
 
 /// Sockets held per host right now and the limit in force (`hosts.rs`), so the
 /// UI can show what a server actually allows instead of guessing.
+/// What is behind a page, according to `yt-dlp` — the first half of a video
+/// download. `available: false` with a readable `error` is a valid answer: the
+/// binary is optional and the UI has to say so instead of breaking.
+async fn video_probe(
+    State(shared): State<Arc<Shared>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let settings = shared.settings();
+    let bin = crate::video::binary(&settings.yt_dlp_bin);
+    let url = query.get("url").cloned().unwrap_or_default();
+    if url.trim().is_empty() {
+        return Json(json!({
+            "available": false,
+            "bin": bin,
+            "error": "Pass ?url=https://… to resolve a page",
+        }));
+    }
+    match crate::video::version(&bin).await {
+        Err(error) => Json(json!({ "available": false, "bin": bin, "error": error })),
+        Ok(version) => match crate::video::probe(&bin, url.trim()).await {
+            Ok(info) => Json(json!({
+                "available": true,
+                "bin": bin,
+                "version": version,
+                "info": info,
+            })),
+            Err(error) => Json(json!({
+                "available": true,
+                "bin": bin,
+                "version": version,
+                "error": error,
+            })),
+        },
+    }
+}
+
+/// Resolve the chosen quality into a direct URL and hand it to the normal queue:
+/// the download then has every feature any other download has.
+async fn video_add(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let settings = shared.settings();
+    let bin = crate::video::binary(&settings.yt_dlp_bin);
+    let url = body
+        .get("url")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if url.is_empty() {
+        return Err(ApiError::bad_request("Pass {url}"));
+    }
+    let mode = body
+        .get("mode")
+        .and_then(|value| value.as_str())
+        .unwrap_or("video");
+
+    // Which format? An explicit id wins; otherwise ask yt-dlp for the list and
+    // take the best one for the mode.
+    let format_id = match body.get("formatId").and_then(|value| value.as_str()) {
+        Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => {
+            let info = crate::video::probe(&bin, &url)
+                .await
+                .map_err(|error| ApiError::bad_request(error))?;
+            crate::video::best(&info, mode)
+                .map(|format| format.id)
+                .ok_or_else(|| ApiError::bad_request("yt-dlp found no format for that mode"))?
+        }
+    };
+
+    let resolved = crate::video::resolve(&bin, &url, &format_id)
+        .await
+        .map_err(|error| ApiError::bad_request(error))?;
+
+    let record = shared
+        .add(AddInput {
+            url: resolved.url.clone(),
+            mirrors: Vec::new(),
+            priority: body
+                .get("priority")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as u8),
+            limit: None,
+            max_retries: None,
+            dir: body
+                .get("dir")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            file_name: Some(resolved.file_name.clone()),
+            connections: None,
+            checksum: None,
+            checksum_type: None,
+            headers: Some(resolved.headers.clone()),
+            start: body
+                .get("start")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
+        })
+        .map_err(|error| ApiError::bad_request(error))?;
+
+    shared.log(
+        "info",
+        format!(
+            "Video: {} → {} (format {}{})",
+            url,
+            resolved.file_name,
+            resolved.format_id,
+            if resolved.stream {
+                ", segmented stream"
+            } else {
+                ""
+            }
+        ),
+    );
+
+    Ok(Json(json!({
+        "download": record,
+        "resolved": {
+            "formatId": resolved.format_id,
+            "fileName": resolved.file_name,
+            "page": url,
+            "stream": resolved.stream,
+        },
+    })))
+}
+
 /// Everything the Mission Control screen needs, in one call: the queue, the
 /// bytes, the hosts, the disk guard, what is waiting for attention and what the
 /// automation layer did last.

@@ -51,6 +51,8 @@ records every step it took, in order, so a surprise is explainable afterwards.
 | — | Privacy center | partly | Settings → Browser integration (pairing, token, native host) |
 | — | Resource governor | partly | global/per-host/per-download limits, AIMD |
 | — | Multi-engine hub | not started | — |
+| — | Video & audio pages (yt-dlp as a lookup tool) | **shipped 1.5.0** | `engine/src/video.rs`, `GET /api/video`, `POST /api/video/add`, `getwort video` |
+| — | Remembered per-host limits | **shipped 1.5.0** | `engine/src/hosts.rs` (`hosts.json`), `HostLimits::restore` |
 | — | Recovery simulator | not started | crash-safe parts + `*.getwort.part` cleanup |
 
 Ideas that must **not** be re-implemented, because they already exist under

@@ -90,6 +90,34 @@ export interface AddPayload {
   maxRetries?: number;
 }
 
+export interface VideoFormat {
+  id: string;
+  ext: string;
+  kind: 'video' | 'audio';
+  label: string;
+  height: number | null;
+  fps: number | null;
+  filesize: number | null;
+  tbr: number | null;
+}
+
+export interface VideoInfo {
+  title: string;
+  uploader: string | null;
+  duration: number | null;
+  thumbnail: string | null;
+  webpageUrl: string;
+  formats: VideoFormat[];
+}
+
+export interface VideoProbe {
+  available: boolean;
+  bin: string;
+  version?: string;
+  info?: VideoInfo;
+  error?: string;
+}
+
 export interface BrowseResult {
   path: string;
   parent: string | null;
@@ -136,6 +164,18 @@ export const api = {
 
   state: () =>
     request<{ downloads: Download[]; settings: Settings; system: SystemInfo; stats: Stats }>('/api/state'),
+
+  // Resolve a video/audio page with yt-dlp, then download it like anything else.
+  videoProbe: (url: string) => request<VideoProbe>(`/api/video?url=${encodeURIComponent(url)}`),
+
+  videoAdd: (payload: { url: string; formatId?: string; mode?: 'video' | 'audio'; dir?: string }) =>
+    request<{
+      download: Download;
+      resolved: { formatId: string; fileName: string; page: string; stream: boolean };
+    }>(
+      '/api/video/add',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   add: (payload: AddPayload) =>
     request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads', {

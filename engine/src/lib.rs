@@ -24,6 +24,7 @@ pub mod ratelimit;
 pub mod store;
 pub mod webhook;
 pub mod types;
+pub mod video;
 pub mod util;
 
 use crate::manager::Shared;
@@ -123,7 +124,40 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         limiters: Mutex::new(HashMap::new()),
         started: Instant::now(),
         last_save: Mutex::new(Instant::now()),
+        remembered: Mutex::new(String::new()),
     });
+
+    // Servers remember: bring back the per-host limits learned before the last
+    // shutdown, each with its own age, so the first run is not throttled twice.
+    let remembered = crate::hosts::load_remembered(&data_dir);
+    if !remembered.is_empty() {
+        let mut restored = 0;
+        for (host, limit, age) in &remembered {
+            if shared.hosts.restore(host, *limit, *age) {
+                restored += 1;
+            }
+        }
+        // Anything already written to disk is not new.
+        {
+            let mut written = shared.remembered.lock().unwrap();
+            *written = shared
+                .hosts
+                .learned()
+                .iter()
+                .map(|(host, limit)| format!("{host}={limit}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if restored > 0 {
+            shared.log(
+                "info",
+                format!(
+                    "remembered per-host limits for {restored} server{}",
+                    if restored == 1 { "" } else { "s" }
+                ),
+            );
+        }
+    }
 
     let app = api::router(shared.clone());
     // LAN mode: the engine listens on every interface, not just loopback.

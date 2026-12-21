@@ -3,8 +3,9 @@ import type { Settings } from '../types';
 import { actions, pushToast } from '../store';
 import { Modal } from './Modal';
 import { FolderPicker } from './FolderPicker';
-import { Download, Folder, Link, Sliders } from './Icons';
-import { PRIORITY_LABELS } from '../format';
+import { Download, Folder, Link, Sliders, Video } from './Icons';
+import { formatBytes, PRIORITY_LABELS } from '../format';
+import type { VideoFormat, VideoProbe } from '../api';
 
 interface Props {
   settings: Settings;
@@ -24,6 +25,10 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
   const [mirrorText, setMirrorText] = useState('');
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Video pages: yt-dlp resolves a quality, the engine downloads it.
+  const [video, setVideo] = useState<VideoProbe | null>(null);
+  const [videoBusy, setVideoBusy] = useState(false);
+  const [formatId, setFormatId] = useState('');
 
   const urls = useMemo(() => {
     const seen = new Set<string>();
@@ -53,6 +58,13 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
     if (!dir) setDir(settings.downloadDir);
   }, [dir, settings.downloadDir]);
 
+  // A probe answers for one link only: drop it when the link changes.
+  const singleUrl = urls.length === 1 ? urls[0]! : '';
+  useEffect(() => {
+    setVideo(null);
+    setFormatId('');
+  }, [singleUrl]);
+
   const submit = async () => {
     if (urls.length === 0 || busy) return;
     setBusy(true);
@@ -69,6 +81,29 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
     });
     setBusy(false);
     if (result && result.added.length > 0) onClose();
+  };
+
+  const probeVideo = async () => {
+    if (!singleUrl || videoBusy) return;
+    setVideoBusy(true);
+    setVideo(null);
+    const result = await actions.videoProbe(singleUrl);
+    setVideoBusy(false);
+    if (!result) return;
+    setVideo(result);
+    setFormatId(result.info?.formats[0]?.id ?? '');
+  };
+
+  const addVideo = async () => {
+    if (!singleUrl || videoBusy) return;
+    setVideoBusy(true);
+    const result = await actions.videoAdd({
+      url: singleUrl,
+      formatId: formatId || undefined,
+      dir: dir || undefined,
+    });
+    setVideoBusy(false);
+    if (result) onClose();
   };
 
   const paste = async () => {
@@ -143,6 +178,84 @@ export function AddDownloadModal({ settings, onClose, initialText = '' }: Props)
             </span>
           </div>
         </div>
+
+        {singleUrl ? (
+          <div className="field">
+            <div className="label">
+              <Video size={13} />
+              Video or audio page
+              <span className="hint">yt-dlp resolves it, GetWort downloads it</span>
+            </div>
+            {video === null ? (
+              <div className="input-row">
+                <button className="btn btn-sm" onClick={() => void probeVideo()} disabled={videoBusy} type="button">
+                  <Video size={15} />
+                  {videoBusy ? 'Asking yt-dlp…' : 'Check qualities'}
+                </button>
+                <span className="hint-text" style={{ alignSelf: 'center' }}>
+                  Optional — a plain file link needs none of this.
+                </span>
+              </div>
+            ) : !video.available ? (
+              <div className="hint-text" style={{ color: 'var(--warning, #f59e0b)' }}>
+                {video.error ?? 'yt-dlp is not available'}{' '}
+                <a href="https://github.com/yt-dlp/yt-dlp#installation" target="_blank" rel="noreferrer">
+                  Installation
+                </a>
+              </div>
+            ) : video.error || !video.info ? (
+              <div className="hint-text" style={{ color: 'var(--danger)' }}>
+                {video.error ?? 'Nothing to download on that page'}
+              </div>
+            ) : (
+              <>
+                <div className="hint-text">
+                  {video.info.title}
+                  {video.info.uploader ? ` — ${video.info.uploader}` : ''}
+                  {video.info.formats.length > 0
+                    ? ` · ${video.info.formats.length} formats`
+                    : ''}
+                </div>
+                <div className="input-row">
+                  <select
+                    className="input"
+                    value={formatId}
+                    aria-label="Video quality"
+                    onChange={(event) => setFormatId(event.target.value)}
+                  >
+                    {(['video', 'audio'] as const).map((kind) => {
+                      const group = video.info?.formats.filter((format) => format.kind === kind) ?? [];
+                      if (group.length === 0) return null;
+                      return (
+                        <optgroup key={kind} label={kind === 'video' ? 'Video' : 'Audio'}>
+                          {group.map((format: VideoFormat) => (
+                            <option key={format.id} value={format.id}>
+                              {format.label} · {format.ext}
+                              {format.filesize ? ` · ${formatBytes(format.filesize)}` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
+                  </select>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void addVideo()}
+                    disabled={videoBusy || !formatId}
+                    type="button"
+                  >
+                    <Download size={15} />
+                    {videoBusy ? 'Resolving…' : 'Download this quality'}
+                  </button>
+                </div>
+                <span className="hint-text">
+                  The engine downloads the resolved URL with {settings.connections} connections, resume and checksum —
+                  yt-dlp is only used to look the page up.
+                </span>
+              </>
+            )}
+          </div>
+        ) : null}
 
         <div className="field">
           <div className="label">Save to</div>

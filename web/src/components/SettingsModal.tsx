@@ -1658,6 +1658,25 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 </div>
 
                 <div className="settings-card">
+                  <div className="card-title">Video and audio</div>
+                  <div className="card-field">
+                    <span className="field-label">yt-dlp path</span>
+                    <input
+                      className="input mono"
+                      placeholder="yt-dlp (found on PATH)"
+                      spellCheck={false}
+                      value={settings.ytDlpBin}
+                      aria-label="yt-dlp path"
+                      onChange={(event) => change({ ytDlpBin: event.target.value })}
+                    />
+                    <small className="hint-text">
+                      Optional, never bundled. yt-dlp looks a page up and returns a direct link; the engine does the
+                      downloading, so a video gets the same connections, resume and checksums as any other file.
+                    </small>
+                  </div>
+                </div>
+
+                <div className="settings-card">
                   <div className="card-title">Webhook</div>
                   <Row
                     title="POST a JSON body when a download ends"

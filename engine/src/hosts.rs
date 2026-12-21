@@ -15,6 +15,8 @@
 //!   connections teaches us that once instead of being hammered on every run.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -297,6 +299,32 @@ impl HostLimits {
         self.changed.notify_waiters();
     }
 
+    /// Bring a limit learned before a restart back, keeping its **age**: a host
+    /// that taught us "four connections" five minutes before the last shutdown
+    /// has twenty-five minutes of that lesson left, not a fresh thirty.
+    /// Returns false when the lesson is already too old to be worth anything.
+    pub fn restore(&self, host: &str, connections: usize, age: Duration) -> bool {
+        if age >= LEARNED_TTL || host.trim().is_empty() {
+            return false;
+        }
+        let Some(at) = Instant::now().checked_sub(age) else {
+            return false;
+        };
+        {
+            let mut table = self.inner.lock().expect("host limit lock");
+            let entry = table.entry(host.to_string()).or_default();
+            let current = entry
+                .learned
+                .filter(|(_, at)| at.elapsed() < LEARNED_TTL)
+                .map(|(connections, _)| connections)
+                .unwrap_or(UNLIMITED);
+            entry.learned = Some((connections.max(1).min(current), at));
+            entry.clean = 0;
+        }
+        self.changed.notify_waiters();
+        true
+    }
+
     /// Hosts with a limit we learned from the server, newest first.
     pub fn learned(&self) -> Vec<(String, usize)> {
         let table = self.inner.lock().expect("host limit lock");
@@ -399,6 +427,85 @@ impl HostLimits {
             self.granted.load(Ordering::Relaxed),
             self.waits.load(Ordering::Relaxed),
         )
+    }
+}
+
+// ---------------------------------------------------------------- memory
+//
+// A lesson is worth keeping. `hosts.json` holds what each server taught us, so
+// the first run after a restart does not have to be throttled all over again.
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RememberedRow {
+    host: String,
+    limit: usize,
+    /// When we learned it, unix ms — the file is read back with an age.
+    #[serde(default)]
+    saved_ms: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct RememberedFile {
+    #[serde(default = "remembered_version")]
+    version: u32,
+    #[serde(default)]
+    hosts: Vec<RememberedRow>,
+}
+
+fn remembered_version() -> u32 {
+    1
+}
+
+pub fn remembered_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("hosts.json")
+}
+
+/// What `hosts.json` remembers, with how long ago each lesson was learned.
+pub fn load_remembered(data_dir: &Path) -> Vec<(String, usize, Duration)> {
+    let Ok(raw) = fs::read_to_string(remembered_path(data_dir)) else {
+        return Vec::new();
+    };
+    let Ok(file) = serde_json::from_str::<RememberedFile>(&raw) else {
+        return Vec::new();
+    };
+    let now = crate::util::now_ms();
+    file.hosts
+        .into_iter()
+        .filter(|row| row.limit >= 1 && !row.host.trim().is_empty())
+        .map(|row| {
+            let age_ms = now.saturating_sub(row.saved_ms);
+            (row.host, row.limit, Duration::from_millis(age_ms))
+        })
+        .collect()
+}
+
+/// Write the remembered lessons atomically (temp file, then rename).
+pub fn save_remembered(data_dir: &Path, rows: &[(String, usize)]) {
+    let file = RememberedFile {
+        version: remembered_version(),
+        hosts: rows
+            .iter()
+            .map(|(host, limit)| RememberedRow {
+                host: host.clone(),
+                limit: *limit,
+                saved_ms: crate::util::now_ms(),
+            })
+            .collect(),
+    };
+    let Ok(text) = serde_json::to_string(&file) else {
+        return;
+    };
+    if fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+    let path = remembered_path(data_dir);
+    let tmp = data_dir.join("hosts.json.tmp");
+    if fs::write(&tmp, text).is_err() {
+        return;
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        let _ = fs::rename(&tmp, &path);
     }
 }
 
@@ -601,6 +708,71 @@ mod tests {
         // No learned limit at all: a clean request has nothing to raise.
         limits.forget("fast.example");
         assert_eq!(limits.record_success("fast.example"), None);
+    }
+
+    #[test]
+    fn lessons_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "getwort-hosts-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let first = HostLimits::new(16);
+        first.learn("slow.example", 3);
+        first.learn("worse.example", 1);
+        save_remembered(&dir, &first.learned());
+
+        // A fresh process: same lessons, no traffic yet.
+        let second = HostLimits::new(16);
+        assert_eq!(second.limit_for("slow.example"), None);
+        let rows = load_remembered(&dir);
+        assert_eq!(rows.len(), 2);
+        for (host, limit, age) in &rows {
+            assert!(*age < Duration::from_secs(5), "a lesson just written is young");
+            assert!(second.restore(host, *limit, *age));
+        }
+        assert_eq!(second.limit_for("slow.example"), Some(3));
+        assert_eq!(second.limit_for("worse.example"), Some(1));
+
+        // Not newer than what the configured cap allows.
+        let narrow = HostLimits::new(2);
+        assert!(narrow.restore("slow.example", 3, Duration::from_secs(0)));
+        assert_eq!(narrow.limit_for("slow.example"), Some(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_lesson_is_not_restored() {
+        let limits = HostLimits::new(16);
+        assert!(!limits.restore("stale.example", 2, LEARNED_TTL));
+        assert!(!limits.restore("stale.example", 2, LEARNED_TTL + Duration::from_secs(60)));
+        assert_eq!(limits.limit_for("stale.example"), None);
+
+        // Half of the lesson is already spent, so half of it is left.
+        let fresh = HostLimits::new(16);
+        assert!(fresh.restore("aged.example", 4, LEARNED_TTL / 2));
+        let budget = fresh.list().into_iter().find(|row| row.host == "aged.example").unwrap();
+        assert_eq!(budget.learned, Some(4));
+        assert!(budget.learned_seconds.unwrap() >= LEARNED_TTL.as_secs() / 2);
+    }
+
+    #[test]
+    fn a_broken_memory_file_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "getwort-hosts-broken-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(remembered_path(&dir), "{not json").unwrap();
+        assert!(load_remembered(&dir).is_empty());
+        // No file at all is the normal first run.
+        let _ = fs::remove_dir_all(&dir);
+        assert!(load_remembered(&dir).is_empty());
     }
 
     #[test]
