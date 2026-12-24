@@ -37,6 +37,21 @@ const path = process.argv[2];
 const fs = require('fs');
 const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));
 manifest.background = { scripts: ['background.js'] };
+// Firefox-only, exactly as Prism's build does it: the blocking form of
+// webRequest is what lets Firefox decide *before* a download starts instead of
+// cancelling one that already began.
+manifest.permissions = [...manifest.permissions, 'webRequestBlocking'];
+// A temporary add-on has no identity, so its storage and its native-messaging
+// host registration do not survive a restart.
+manifest.browser_specific_settings = {
+  gecko: {
+    id: 'getwort@zougar99.github.io',
+    strict_min_version: '128.0',
+    // AMO now asks every add-on to declare this, and it is true: nothing leaves
+    // the browser except the request to the app on this machine.
+    data_collection_permissions: { required: ['none'] },
+  },
+};
 fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
 NODE
 

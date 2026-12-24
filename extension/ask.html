@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>GetWort — download now?</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0; padding: 18px 18px 14px; background: #14101f; color: #f2f2f7;
+        font: 500 13px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      h1 { font-size: 14px; margin: 0 0 6px; }
+      p { margin: 0 0 16px; color: #a9a9bd; word-break: break-all; }
+      .row { display: flex; gap: 8px; }
+      button {
+        flex: 1; padding: 9px 10px; border-radius: 9px; border: 1px solid rgba(139,92,246,.5);
+        background: linear-gradient(180deg, #9a6bff, #7c3aed); color: #fff;
+        font: 600 12.5px/1 inherit; cursor: pointer;
+      }
+      button.ghost { background: transparent; color: #cfcfdd; }
+      button:hover { filter: brightness(1.1); }
+    </style>
+  </head>
+  <body>
+    <h1>GetWort — download now?</h1>
+    <p id="what">this file</p>
+    <div class="row">
+      <button id="now" type="button">Download now</button>
+      <button id="later" type="button" class="ghost">Later</button>
+      <button id="cancel" type="button" class="ghost">Cancel</button>
+    </div>
+    <script src="ask.js"></script>
+  </body>
+</html>

@@ -1424,6 +1424,85 @@ async function latestRowId(url) {
   return '';
 }
 
+/** Firefox answers with a `moz-extension:` URL; Chromium with `chrome-extension:`. */
+const IS_FIREFOX = (() => {
+  try {
+    return chrome.runtime.getURL('').startsWith('moz-extension');
+  } catch {
+    return false;
+  }
+})();
+
+/** Downloads the blocking hook has already dealt with, so nothing is offered twice. */
+const handledByHeaders = new Map();
+
+function touchedByHeaders(url) {
+  const at = handledByHeaders.get(url);
+  if (!at) return false;
+  if (Date.now() - at > 10_000) {
+    handledByHeaders.delete(url);
+    return false;
+  }
+  return true;
+}
+
+/** A response that is a file, not a page. */
+function looksLikeFile(details) {
+  const url = String(details.url || '');
+  if (!/^https?:/i.test(url)) return false;
+  const disposition = headerValue(details.responseHeaders, 'content-disposition');
+  if (/attachment/i.test(disposition)) return true;
+  const type = headerValue(details.responseHeaders, 'content-type').toLowerCase();
+  if (/^(application\/(zip|x-7z-compressed|x-rar-compressed|vnd\.rar|octet-stream|x-iso9660-image|pdf|vnd\.android\.package-archive)|video\/|audio\/)/.test(type)) {
+    return true;
+  }
+  return MEDIA_EXTENSION.test(url) || /\.(zip|rar|7z|iso|exe|msi|dmg|apk|pdf|tar|gz|deb|rpm)([?#]|$)/i.test(url);
+}
+
+/**
+ * Firefox: decide **before** the browser writes anything.
+ *
+ * Chromium has `onDeterminingFilename`, which is a hook into the download the
+ * browser is already preparing. Firefox has no such event, so the other way in
+ * is the blocking form of `webRequest`: the response headers are ours to look
+ * at, and returning `{cancel: true}` stops the download before the first byte.
+ * This is what Prism does, and it is the difference between "the file appears in
+ * Downloads and then disappears" and "the file never appears".
+ */
+function initBlockingCapture() {
+  if (!IS_FIREFOX || !chrome.webRequest || !chrome.webRequest.onHeadersReceived) return;
+  try {
+    chrome.webRequest.onHeadersReceived.addListener(
+      (details) =>
+        (async () => {
+          try {
+            if (details.tabId < 0) return {};
+            if (!looksLikeFile(details)) return {};
+            if (captureRefusal(details.url, 0, headerValue(details.responseHeaders, 'content-type'))) {
+              return {};
+            }
+            handledByHeaders.set(details.url, Date.now());
+            const verdict = await offerToEngine({
+              url: details.url,
+              referrer: headerValue(details.requestHeaders, 'referer') || details.originUrl || '',
+            });
+            if (!verdict.accepted) return {};
+            await askNowOrLater(verdict, details.url.split('/').pop() || details.url);
+            // Cancelled here means the browser never wrote it: the app owns it.
+            return { cancel: true };
+          } catch {
+            return {};
+          }
+        })(),
+      { urls: ['<all_urls>'], types: ['main_frame', 'object', 'other'] },
+      ['blocking', 'responseHeaders'],
+    );
+  } catch {
+    /* a Firefox without the blocking form: onCreated still runs below */
+  }
+}
+initBlockingCapture();
+
 /**
  * Why the last capture did not happen — `HTTP 401`, `no answer`, `the app
  * refused it`. The popup prints it, so "it just downloaded in the browser" has
@@ -1490,8 +1569,24 @@ async function enableCapture() {
 async function askNowOrLater(verdict, label) {
   if (!verdict.shouldAsk) return; // the user asked for no questions
   if (verdict.hasDialog) return; // the app is asking, with its own window
-  if (!chrome.notifications || !verdict.id) return;
+  if (!verdict.id) return;
   const short = String(label || 'this file').slice(0, 90);
+  if (IS_FIREFOX || !chrome.notifications) {
+    // Firefox notifications have no buttons, so the question is a window.
+    try {
+      await chrome.windows.create({
+        url: chrome.runtime.getURL(
+          `ask.html?id=${encodeURIComponent(verdict.id)}&label=${encodeURIComponent(short)}`,
+        ),
+        type: 'popup',
+        width: 400,
+        height: 190,
+      });
+    } catch {
+      /* no windows API in this context */
+    }
+    return;
+  }
   const notificationId = `${ASK_KEY}${verdict.id}`;
   try {
     await chrome.notifications.create(notificationId, {
@@ -1622,6 +1717,7 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (alreadyDecided(item.id)) return;
+  if (touchedByHeaders(url)) return;
   const refusal = captureRefusal(url, size, item.mime);
   if (refusal) {
     lastCaptureFailure = refusal;
@@ -1747,6 +1843,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastFrameCount = 0;
         const added = await grabKind(Number(message.tabId), String(message.kind || 'links'), message.overrides || {});
         sendResponse({ ok: true, added, frames: lastFrameCount });
+        return;
+      }
+      if (message.type === 'answer-download') {
+        const id = String(message.id || '');
+        const choice = String(message.choice || 'later');
+        if (id && choice === 'now') {
+          await engineCall(`/api/downloads/${encodeURIComponent(id)}/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'start' }),
+          }).catch(() => {});
+        } else if (id && choice === 'cancel') {
+          await engineCall(`/api/downloads/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(
+            () => {},
+          );
+        }
+        sendResponse({ ok: true });
         return;
       }
       if (message.type === 'set-capture') {
