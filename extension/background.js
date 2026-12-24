@@ -1277,7 +1277,10 @@ async function offerToEngine({ url, filename, referrer }) {
     lastCaptureFailure = '';
     // The row's id is what makes "now / later / cancel" possible when the app
     // has no dialog of its own: each answer is an action on that row.
-    const id = verdict && verdict.download && verdict.download.id ? String(verdict.download.id) : '';
+    let id = verdict && verdict.download && verdict.download.id ? String(verdict.download.id) : '';
+    // The plain queue endpoint answers with a list, so the row it just made has
+    // to be found by url — otherwise "now / later / cancel" cannot be answered.
+    if (!id) id = await latestRowId(url);
     // `shouldAsk` is the user's preference; `hasDialog` says whether the app is
     // doing the asking. When the first is true and the second is false, the
     // extension puts the question itself.
@@ -1346,6 +1349,32 @@ async function dropBrowserCopy(id) {
       /* best effort */
     }
   }
+}
+
+/**
+ * The id of the row that was just created, when the reply did not carry it.
+ *
+ * `POST /api/downloads` answers with the whole list, not with the row it just
+ * made — v1.0.2 has no `/api/capture` at all, so that is the only reply there
+ * is. Without an id there is nothing to start or delete, and the
+ * now/later/cancel question would have no answer to act on.
+ */
+async function latestRowId(url) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await engineFetch({ notify: false }, '/api/downloads');
+      if (response && response.ok) {
+        const state = await response.json().catch(() => null);
+        const list = (state && state.downloads) || [];
+        const hit = list.find((item) => item && item.url === url);
+        if (hit && hit.id) return String(hit.id);
+      }
+    } catch {
+      /* the app is busy; one more try */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return '';
 }
 
 /**

@@ -111,6 +111,10 @@ jobs:
         # `node --check` proves the file parses. This runs the real functions,
         # extracted from background.js at run time, against 26 cases.
         run: node extension/test/sniffer.test.mjs 2>&1 | tee -a build.log
+      - name: The capture path must behave
+        # background.js in a VM with a `chrome` stand-in, against a local server
+        # that speaks both the v1.0.2 API and this branch's. 21 cases.
+        run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
       - name: Build both archives
         run: ./extension/build.sh 2>&1 | tee build.log
       - name: Lint the Firefox build (manifest + API use)
