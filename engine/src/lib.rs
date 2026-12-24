@@ -58,6 +58,34 @@ impl Default for StartOptions {
     }
 }
 
+/// One engine per data directory.
+///
+/// A second launch used to bind the next free port and run a second copy of the
+/// scheduler against the same files. Prism gets this from a Tauri plugin; the
+/// part that actually matters needs no dependency at all — an exclusive lock on
+/// a file that the process holds for as long as it lives, released by the OS if
+/// it dies badly.
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+impl InstanceLock {
+    /// `None` means another process already holds this data directory.
+    pub fn acquire(data_dir: &std::path::Path) -> Option<InstanceLock> {
+        std::fs::create_dir_all(data_dir).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(data_dir.join("engine.lock"))
+            .ok()?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Some(InstanceLock { _file: file }),
+            Err(_) => None,
+        }
+    }
+}
+
 pub struct RunningServer {
     pub url: String,
     pub addr: SocketAddr,
@@ -220,4 +248,29 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
 /// Settings with defaults applied for the current machine (used by tests).
 pub fn default_settings() -> Settings {
     Settings::default()
+}
+
+#[cfg(test)]
+mod instance_lock_tests {
+    use super::InstanceLock;
+
+    #[test]
+    fn the_second_holder_is_refused_until_the_first_lets_go() {
+        let dir = std::env::temp_dir().join(format!(
+            "getwort-lock-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let first = InstanceLock::acquire(&dir).expect("first instance takes the lock");
+        assert!(
+            InstanceLock::acquire(&dir).is_none(),
+            "a second instance must not take the same data directory"
+        );
+        drop(first);
+        assert!(
+            InstanceLock::acquire(&dir).is_some(),
+            "the lock is free again once the holder is gone"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -86,6 +86,23 @@ fn main() {
     // port: bind the documented 5178 first and only walk upwards when something
     // else owns it. A random (port 0) bind stays as the last resort.
     let data_dir = portable_data_dir();
+
+    // One engine per data folder. A second launch used to bind the next free
+    // port and run a second scheduler over the same files; now it steps aside.
+    // Prism does this with a plugin, which needs a Cargo.lock refresh; an
+    // exclusive file lock needs nothing.
+    let instance_dir = data_dir
+        .clone()
+        .unwrap_or_else(getwort_engine::config::data_dir);
+    let _instance = match getwort_engine::InstanceLock::acquire(&instance_dir) {
+        Some(lock) => lock,
+        None => {
+            startup_log("another GetWort already owns this data folder; leaving it alone");
+            eprintln!("[getwort] a second copy would fight the first one for the same files");
+            return;
+        }
+    };
+
     let mut started = None;
     for port in (5178u16..=5197).chain(std::iter::once(0)) {
         match runtime.block_on(async {
