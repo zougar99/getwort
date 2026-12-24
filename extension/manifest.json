@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GetWort Download Manager",
-  "version": "1.9.6",
+  "version": "1.9.7",
   "description": "Hand every download to the local GetWort engine: click capture, take-over of the browser downloader, link grabber, live badge and a floating video button.",
   "permissions": [
     "contextMenus",
@@ -14,11 +14,11 @@
     "nativeMessaging",
     "cookies",
     "webRequest",
-    "tabs"
+    "tabs",
+    "webNavigation"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"
@@ -69,7 +69,8 @@
       "js": [
         "clickguard.js"
       ],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     },
     {
       "matches": [
@@ -78,12 +79,14 @@
       "js": [
         "media.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "homepage_url": "https://github.com/zougar99/getwort",
   "developer": {
     "name": "zougar99",
     "url": "https://github.com/zougar99"
-  }
+  },
+  "minimum_chrome_version": "116"
 }
