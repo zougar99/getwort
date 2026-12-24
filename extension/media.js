@@ -9,7 +9,14 @@
 // Injected everywhere, but it stays silent unless the user enabled it and the
 // page really has something to download.
 (async () => {
-  const settings = await chrome.storage.local.get({ mediaButton: true, blockedSites: '' });
+  const settings = await chrome.storage.local.get({
+    mediaButton: true,
+    blockedSites: '',
+    smallButton: false,
+    movableButton: false,
+    qualitySites: 'youtube.com, youtu.be, youtube-nocookie.com',
+    buttonPositions: {},
+  });
   if (!settings.mediaButton) return;
 
   const host = location.hostname;
@@ -18,6 +25,22 @@
     .filter(Boolean)
     .some((entry) => host.includes(entry.toLowerCase()));
   if (blocked) return;
+
+  const small = Boolean(settings.smallButton);
+  const movable = Boolean(settings.movableButton);
+  const qualityHosts = String(settings.qualitySites || '')
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  /** Sites where a click asks which stream, instead of guessing. */
+  const asksQuality = qualityHosts.some((entry) => host === entry || host.endsWith(`.${entry}`));
+
+  /** A spot the user dragged the pill to, per site. Prism keeps the same map. */
+  const POSITIONS_KEY = 'buttonPositions';
+  const MAX_SITES = 100;
+  let spots = { ...(settings.buttonPositions || {}) };
+  let draggedFrom = null;
+  let dragEnded = 0;
 
   /** Below this a `<video>` is an icon, an ad pixel or a background loop. */
   const MIN_WIDTH = 200;
@@ -92,6 +115,10 @@
         background: linear-gradient(180deg, #9a6bff, #7c3aed); color: #fff; font-size: 11px; }
       .close { all: unset; cursor: pointer; color: #9a9ab0; font: 600 13px/1 sans-serif; padding: 0 3px; }
       .close:hover { color: #f2f2f7; }
+      .pill.small { padding: 5px 6px; gap: 0; }
+      .pill.small .close { display: none; }
+      .pill.small .dot { width: 16px; height: 16px; font-size: 10px; }
+      .pill.dragging { cursor: grabbing; }
       .panel {
         position: fixed; z-index: 2147483647; width: 300px; overflow: auto;
         border-radius: 14px; border: 1px solid rgba(139,92,246,.45);
@@ -109,7 +136,7 @@
       .row.subtle { color: #9a9ab0; }
     `;
     const button = document.createElement('button');
-    button.className = 'pill';
+    button.className = small ? 'pill small' : 'pill';
     button.type = 'button';
     mark = document.createElement('span');
     mark.className = 'dot';
@@ -137,7 +164,9 @@
   function setPill(symbol, label) {
     if (!mark || !text) return;
     mark.textContent = symbol;
-    text.textContent = label;
+    // The small variant is the icon alone: the point of it is to cover less.
+    text.textContent = small ? '' : label;
+    text.hidden = small;
   }
 
   function hide() {
@@ -154,6 +183,14 @@
   /** Put the pill just above the player's top-right corner, inside the viewport. */
   function place(video) {
     if (!hostElement || !pill || !video) return;
+    const saved = movable ? spots[host] : null;
+    if (saved) {
+      // A spot the user chose outranks the corner we would pick: it is the
+      // whole reason the option exists.
+      pill.style.left = `${Math.round(Math.max(8, Math.min(saved.x, window.innerWidth - (pill.offsetWidth || 120) - 8)))}px`;
+      pill.style.top = `${Math.round(Math.max(8, Math.min(saved.y, window.innerHeight - (pill.offsetHeight || 34) - 8)))}px`;
+      return;
+    }
     const box = video.getBoundingClientRect();
     if (box.width < MIN_WIDTH || box.height < MIN_HEIGHT) {
       hide();
@@ -168,6 +205,53 @@
     pill.style.top = `${Math.round(Math.max(8, top))}px`;
   }
 
+  function saveSpot(x, y) {
+    spots = { ...spots, [host]: { x, y } };
+    // Bounded, like Prism's MAX_SITES: a per-site map that grows forever is a
+    // storage leak with a friendly name.
+    const entries = Object.entries(spots);
+    if (entries.length > MAX_SITES) {
+      spots = Object.fromEntries(entries.slice(entries.length - MAX_SITES));
+    }
+    try {
+      chrome.storage.local.set({ [POSITIONS_KEY]: spots });
+    } catch {
+      /* storage full or unavailable: the drag still works for this page */
+    }
+  }
+
+  function wireDrag() {
+    if (!movable || !pill || !hostElement) return;
+    pill.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      draggedFrom = { x: event.clientX, y: event.clientY };
+      pill.classList.add('dragging');
+      pill.setPointerCapture(event.pointerId);
+      event.stopPropagation();
+    });
+    pill.addEventListener('pointermove', (event) => {
+      if (!draggedFrom) return;
+      const left = event.clientX - 20;
+      const top = event.clientY - 14;
+      pill.style.left = `${Math.round(Math.max(4, left))}px`;
+      pill.style.top = `${Math.round(Math.max(4, top))}px`;
+    });
+    pill.addEventListener('pointerup', (event) => {
+      if (!draggedFrom) return;
+      const moved =
+        Math.abs(event.clientX - draggedFrom.x) + Math.abs(event.clientY - draggedFrom.y) > 4;
+      draggedFrom = null;
+      pill.classList.remove('dragging');
+      if (!moved) return; // a click, not a drag
+      saveSpot(
+        Math.round(Math.max(4, event.clientX - 20)),
+        Math.round(Math.max(4, event.clientY - 14)),
+      );
+      // A drag must not also queue a download.
+      dragEnded = Date.now();
+    });
+  }
+
   function showFor(video) {
     if (!video || isDismissed(video) || isFurniture(video)) return;
     const url = sourceOf(video);
@@ -176,6 +260,7 @@
     if (!hostElement) {
       hostElement = build();
       document.documentElement.append(hostElement);
+      wireDrag();
     }
     if (current !== video) {
       current = video;
@@ -360,6 +445,7 @@
     'click',
     (event) => {
       if (!pill || !hostElement) return;
+      if (Date.now() - dragEnded < 300) return; // that click was the end of a drag
       const path = event.composedPath ? event.composedPath() : [];
       if (!path.includes(hostElement)) return;
       // The capture listener on `document` runs before the × button's own one, so
@@ -375,8 +461,9 @@
         return;
       }
       // With streams in hand, the click opens the list instead of guessing that
-      // the element's `src` is the thing the user wants.
-      if (sniffedCount > 0) {
+      // the element's `src` is the thing the user wants — but only on the sites
+      // the user listed for it, as Prism's quality picker does.
+      if (sniffedCount > 0 && asksQuality) {
         setPill('\u2026', 'looking\u2026');
         chrome.runtime.sendMessage({ type: 'tab-media' }, (answer) => {
           const media = (answer && answer.ok && answer.media) || [];

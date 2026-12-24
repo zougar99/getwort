@@ -170,6 +170,25 @@
             <small>Shows a small button on pages that contain a video, an audio player or a link to a media file.</small>
           </div>
         </div>
+        <div class="check">
+          <input id="smallButton" type="checkbox" />
+          <div>
+            <b>Small button</b>
+            <small>Just the icon, with no label — it covers less of the video.</small>
+          </div>
+        </div>
+        <div class="check">
+          <input id="movableButton" type="checkbox" />
+          <div>
+            <b>Let me move the button</b>
+            <small>Drag it where you want it; the spot is remembered for that site.</small>
+          </div>
+        </div>
+        <label>
+          <span>Sites where the button asks which stream (comma separated)</span>
+          <input id="qualitySites" type="text" placeholder="youtube.com, youtu.be" />
+          <small>Everywhere else the button sends what the player itself is playing. On these sites it lists the streams it has seen, with quality and size.</small>
+        </label>
         <label>
           <span>Sites without the floating button (comma separated)</span>
           <input id="blockedSites" type="text" placeholder="bank.example, intranet.local" />

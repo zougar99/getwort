@@ -12,6 +12,9 @@ async function load() {
     notify: true,
     batchLimit: 50,
     mediaButton: true,
+    smallButton: false,
+    movableButton: false,
+    qualitySites: 'youtube.com, youtu.be, youtube-nocookie.com',
     blockedSites: '',
     paused: false,
     excludedSites: '',
@@ -31,6 +34,9 @@ async function load() {
   $('priority').value = String(stored.priority);
   $('notify').checked = stored.notify;
   $('mediaButton').checked = stored.mediaButton;
+  $('smallButton').checked = stored.smallButton;
+  $('movableButton').checked = stored.movableButton;
+  $('qualitySites').value = stored.qualitySites;
   $('blockedSites').value = stored.blockedSites;
   $('batchLimit').value = stored.batchLimit;
   $('paused').checked = stored.paused;
@@ -156,6 +162,9 @@ $('save').addEventListener('click', async () => {
     priority: Number($('priority').value),
     notify: $('notify').checked,
     mediaButton: $('mediaButton').checked,
+    smallButton: $('smallButton').checked,
+    movableButton: $('movableButton').checked,
+    qualitySites: $('qualitySites').value.trim(),
     blockedSites: $('blockedSites').value.trim(),
     batchLimit: Math.max(1, Number($('batchLimit').value) || 50),
     paused: $('paused').checked,
