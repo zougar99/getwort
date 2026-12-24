@@ -162,6 +162,32 @@ async function discoverPort({ force = false } = {}) {
   return found;
 }
 
+/**
+ * Why the app is not answering, in words a user can act on.
+ *
+ * Prism's `classifyDisconnect`. The three failures look identical from the
+ * popup — "not connected" — but the fix is different for each: start the app,
+ * register the native host, or look at the pairing.
+ */
+function classifyDisconnect(message) {
+  const text = String(message || '').toLowerCase();
+  if (!text) return { state: 'unknown', reason: 'no answer yet', hint: 'Open the GetWort app.' };
+  if (text.includes('not installed') || text.includes('not found') || text.includes('forbidden')) {
+    return {
+      state: 'host_missing',
+      reason: 'the native host is not registered',
+      hint: 'Settings → Browser integration → install the helper, then reload the extension.',
+    };
+  }
+  if (text.includes('did not answer') || text.includes('timeout')) {
+    return { state: 'app_down', reason: 'the app did not answer in time', hint: 'Open the GetWort app.' };
+  }
+  if (text.includes('denied') || text.includes('401') || text.includes('token')) {
+    return { state: 'error', reason: 'the app wants a pairing code', hint: 'Options → Pairing.' };
+  }
+  return { state: 'error', reason: text, hint: 'Check the app log.' };
+}
+
 /** The bearer token obtained by pairing, if the user paired this browser. */
 async function pairedToken() {
   const { pairingToken } = await chrome.storage.local.get({ pairingToken: '' });
@@ -192,7 +218,10 @@ async function nativeRequest(message, timeoutMs = 5000) {
     port.onMessage.addListener((reply) => finish(resolve, reply));
     port.onDisconnect.addListener(() => {
       const error = chrome.runtime.lastError;
-      finish(reject, new Error(error ? error.message : 'native host is not installed'));
+      const message = error ? error.message : 'native host is not installed';
+      // Kept so the popup can name the fix instead of saying "not connected".
+      void chrome.storage.local.set({ lastConnectError: String(message) }).catch(() => {});
+      finish(reject, new Error(message));
     });
     try {
       port.postMessage(message);
@@ -546,6 +575,35 @@ async function rememberMedia(tabId, entry) {
   } catch {
     /* session storage can be unavailable in private windows */
   }
+  void announceMedia(tabId, next.length);
+}
+
+/**
+ * Tell the tab how many streams it has: the in-page button appears on the first
+ * one, and the badge counts them (Prism's `setTabCount`).
+ *
+ * Both calls are per-tab, so a tab with seven streams does not make every other
+ * tab read "7". A failure here is silent — the media list is the real state.
+ */
+async function announceMedia(tabId, count) {
+  if (!tabId || tabId < 0) return;
+  try {
+    await chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' });
+    if (count > 0) {
+      await chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR });
+      await chrome.action.setTitle({
+        tabId,
+        title: `GetWort — ${count} stream${count === 1 ? '' : 's'} on this page`,
+      });
+    }
+  } catch {
+    /* a closed tab, or a browser without badges on this surface */
+  }
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'getwort-media-count', count });
+  } catch {
+    /* no content script in this tab: a chrome:// page, or one that loaded before install */
+  }
 }
 
 /**
@@ -666,6 +724,7 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
     } catch {
       /* ignore */
     }
+    void announceMedia(tabId, 0);
   });
 }
 
@@ -878,6 +937,8 @@ function extensionFilter(list, extensions) {
  * in a player iframe (the common case) has nothing in the top frame at all.
  * Prism's `collect.ts` does the same and reports how many frames answered.
  */
+let lastFrameCount = 0;
+
 async function collectInAllFrames(tabId, func, args = []) {
   const results = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
@@ -886,6 +947,10 @@ async function collectInAllFrames(tabId, func, args = []) {
   });
   const seen = new Set();
   const found = [];
+  // How many documents answered. A batch that suddenly reports 1 frame where it
+  // used to report 5 is the difference between "the site changed" and "the
+  // extension broke", and the popup says which.
+  lastFrameCount = (results || []).length;
   for (const entry of results || []) {
     for (const item of (entry && entry.result) || []) {
       const url = typeof item === 'string' ? item : item && item.url;
@@ -1340,8 +1405,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.type === 'grab') {
+        lastFrameCount = 0;
         const added = await grabLinks(message.tabId, message.overrides || {});
-        sendResponse({ ok: true, added });
+        sendResponse({ ok: true, added, frames: lastFrameCount });
         return;
       }
       if (message.type === 'find-streams') {
@@ -1354,9 +1420,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, media });
         return;
       }
-      if (message.type === 'grab-kind') {
-        const added = await grabKind(Number(message.tabId), String(message.kind || 'links'), message.overrides || {});
+      if (message.type === 'tab-media') {
+        // The in-page button asks about its own tab; it never passes an id, so
+        // the answer cannot be for a tab the caller does not own.
+        const tabId = sender.tab ? sender.tab.id : 0;
+        const media = tabId ? await listMedia(tabId) : [];
+        sendResponse({ ok: true, media });
+        return;
+      }
+      if (message.type === 'download-media') {
+        // One stream the user picked by hand in the page overlay.
+        const added = await addDownloads([String(message.url || '')], message.overrides || {});
         sendResponse({ ok: true, added });
+        return;
+      }
+      if (message.type === 'location-changed') {
+        // A single-page app changed its address without a load. The old page's
+        // streams are no longer true, and `tabs.onUpdated` does not fire.
+        const tabId = sender.tab ? sender.tab.id : 0;
+        if (tabId) {
+          try {
+            await chrome.storage.session.remove(mediaKey(tabId));
+          } catch {
+            /* no session storage in this window */
+          }
+          void announceMedia(tabId, 0);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (message.type === 'grab-kind') {
+        lastFrameCount = 0;
+        const added = await grabKind(Number(message.tabId), String(message.kind || 'links'), message.overrides || {});
+        sendResponse({ ok: true, added, frames: lastFrameCount });
         return;
       }
       if (message.type === 'pause-capture') {
@@ -1401,10 +1497,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             summary = null;
           }
         }
-        const { unauthorized, engineVersion } = await chrome.storage.local.get({
+        const { unauthorized, engineVersion, lastConnectError } = await chrome.storage.local.get({
           unauthorized: false,
           engineVersion: '',
+          lastConnectError: '',
         });
+        // Prism's five states, collapsed onto what this extension can tell apart.
+        let state = 'connected';
+        if (!port) {
+          state = classifyDisconnect(lastConnectError || 'did not answer').state;
+        } else if (unauthorized) {
+          state = 'error';
+        }
         // The version comes with the health answer already; the popup shows it so
         // an old app and a new extension are visible without reading a log.
         sendResponse({
@@ -1413,6 +1517,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           summary,
           unauthorized: Boolean(unauthorized),
           version: engineVersion || '',
+          state,
+          hint: state === 'connected' ? '' : classifyDisconnect(lastConnectError || 'did not answer').hint,
         });
         return;
       }

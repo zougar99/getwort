@@ -31,6 +31,21 @@
   let mark = null;
   let current = null;
   let hideTimer = 0;
+  let chooser = null;
+  let sniffedCount = 0;
+
+  // The sniffer tells the tab when its stream count changes. Until it says
+  // otherwise there is nothing but the element's own `src` — which for an HLS
+  // player is a `blob:` URL that names nothing the engine could fetch.
+  try {
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message && message.type === 'getwort-media-count') {
+        sniffedCount = Number(message.count) || 0;
+      }
+    });
+  } catch {
+    /* an older browser without runtime messaging in this world */
+  }
 
   function isDismissed(element) {
     return dismissed.has(element);
@@ -77,6 +92,21 @@
         background: linear-gradient(180deg, #9a6bff, #7c3aed); color: #fff; font-size: 11px; }
       .close { all: unset; cursor: pointer; color: #9a9ab0; font: 600 13px/1 sans-serif; padding: 0 3px; }
       .close:hover { color: #f2f2f7; }
+      .panel {
+        position: fixed; z-index: 2147483647; width: 300px; overflow: auto;
+        border-radius: 14px; border: 1px solid rgba(139,92,246,.45);
+        background: linear-gradient(180deg, #1c1730, #14101f); color: #f2f2f7;
+        font: 500 12.5px/1.35 -apple-system, "Segoe UI", Roboto, sans-serif;
+        box-shadow: 0 18px 48px rgba(0,0,0,.55); padding: 6px;
+      }
+      .panel-head { padding: 6px 8px 8px; color: #9a9ab0; font-weight: 600; }
+      .row {
+        all: unset; display: block; padding: 8px; border-radius: 9px; cursor: pointer;
+        color: #f2f2f7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .row:hover { background: rgba(139,92,246,.22); }
+      .row[disabled] { opacity: .6; cursor: default; }
+      .row.subtle { color: #9a9ab0; }
     `;
     const button = document.createElement('button');
     button.className = 'pill';
@@ -116,6 +146,9 @@
     hostElement = null;
     pill = null;
     current = null;
+    // The panel lives in the same host element; dropping the reference keeps a
+    // later click from being swallowed by a chooser that no longer exists.
+    chooser = null;
   }
 
   /** Put the pill just above the player's top-right corner, inside the viewport. */
@@ -180,6 +213,22 @@
     if (hostElement) hideTimer = window.setTimeout(hide, 600);
   });
 
+  // A single-page app changes address without a load, so `tabs.onUpdated` never
+  // fires and yesterday's stream list would sit under today's page. Polling the
+  // address costs one string comparison every 1.5 s and needs no permission.
+  let lastHref = location.href;
+  window.setInterval(() => {
+    if (location.href === lastHref) return;
+    lastHref = location.href;
+    sniffedCount = 0;
+    hide();
+    try {
+      chrome.runtime.sendMessage({ type: 'location-changed' });
+    } catch {
+      /* the extension was reloaded under this page */
+    }
+  }, 1500);
+
   window.addEventListener('scroll', () => place(current), { passive: true, capture: true });
   window.addEventListener('resize', () => place(current), { passive: true });
   document.addEventListener('fullscreenchange', () => {
@@ -199,6 +248,113 @@
     );
   }
 
+  /**
+   * The streams the sniffer saw, as a list the user picks from.
+   *
+   * A page with a player usually has several: a 1080p and a 720p variant of the
+   * same manifest, a separate audio track, a progressive fallback. The `<video>`
+   * element names at most one of them — and often names a blob instead.
+   */
+  function hideChooser() {
+    if (chooser && chooser.parentNode) chooser.remove();
+    chooser = null;
+  }
+
+  function labelOf(entry) {
+    const kind = entry.kind === 'dash' ? 'DASH' : entry.kind === 'hls' ? 'HLS' : 'file';
+    const quality = entry.quality ? ` \u00b7 ${entry.quality}` : '';
+    const size = entry.size ? ` \u00b7 ${formatSize(entry.size)}` : '';
+    return `${kind}${quality}${size}`;
+  }
+
+  function formatSize(bytes) {
+    const value = Number(bytes) || 0;
+    if (value <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+    return `${(value / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+  }
+
+  function showChooser(media) {
+    hideChooser();
+    window.clearTimeout(hideTimer);
+    if (!hostElement) {
+      hostElement = build();
+      document.documentElement.append(hostElement);
+    }
+    const shadow = hostElement.shadowRoot;
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+
+    const head = document.createElement('div');
+    head.className = 'panel-head';
+    head.textContent = `Streams on this page \u00b7 ${media.length}`;
+    panel.append(head);
+
+    for (const entry of media.slice(0, 6)) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'row';
+      // textContent throughout: a stream URL is page-controlled text.
+      row.textContent = labelOf(entry);
+      row.title = entry.url;
+      row.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        sendStream(entry.url, row);
+      });
+      row.addEventListener('pointerenter', () => window.clearTimeout(hideTimer));
+      panel.append(row);
+    }
+
+    const direct = current ? sourceOf(current) : '';
+    if (direct && !/^blob:/i.test(direct)) {
+      const fallback = document.createElement('button');
+      fallback.type = 'button';
+      fallback.className = 'row subtle';
+      fallback.textContent = 'the video element\u2019s own source';
+      fallback.title = direct;
+      fallback.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        sendStream(direct, fallback);
+      });
+      panel.append(fallback);
+    }
+
+    panel.addEventListener('pointerenter', () => window.clearTimeout(hideTimer));
+    panel.addEventListener('pointerleave', () => {
+      hideTimer = window.setTimeout(hideChooser, 1200);
+    });
+    shadow.append(panel);
+
+    // Anchor the panel under the pill, kept inside the viewport.
+    const box = pill ? pill.getBoundingClientRect() : { right: 200, top: 100 };
+    const width = 300;
+    panel.style.left = `${Math.round(Math.min(Math.max(8, box.right - width), window.innerWidth - width - 8))}px`;
+    const room = window.innerHeight - box.top - 16;
+    panel.style.top = `${Math.round(box.top + 8)}px`;
+    panel.style.maxHeight = `${Math.max(120, Math.min(320, room))}px`;
+    chooser = panel;
+  }
+
+  function sendStream(url, row) {
+    if (!url) return;
+    row.disabled = true;
+    row.textContent = 'sending\u2026';
+    chrome.runtime.sendMessage({ type: 'download-media', url }, (response) => {
+      if (response && response.ok) {
+        row.textContent = '\u2713 sent to GetWort';
+        hideChooser();
+        setPill('\u2713', 'sent to GetWort');
+        window.setTimeout(hide, 2000);
+      } else {
+        row.disabled = false;
+        row.textContent = (response && response.error) || 'engine offline';
+      }
+    });
+  }
+
   /** One click, one request; the engine either takes it or says why. */
   document.addEventListener(
     'click',
@@ -214,19 +370,49 @@
       if (onClose) return;
       event.preventDefault();
       event.stopPropagation();
-      const url = pill.dataset.url;
-      if (!url) return;
-      setPill('\u2026', 'sending\u2026');
-      chrome.runtime.sendMessage({ type: 'add', url }, (response) => {
+      if (chooser) {
+        hideChooser();
+        return;
+      }
+      // With streams in hand, the click opens the list instead of guessing that
+      // the element's `src` is the thing the user wants.
+      if (sniffedCount > 0) {
+        setPill('\u2026', 'looking\u2026');
+        chrome.runtime.sendMessage({ type: 'tab-media' }, (answer) => {
+          const media = (answer && answer.ok && answer.media) || [];
+          if (media.length > 0) {
+            setPill('\u2193', 'choose a stream');
+            showChooser(media);
+            return;
+          }
+          setPill('\u2193', `GetWort \u00b7 ${current ? current.tagName.toLowerCase() : 'media'}`);
+          sendFromElement();
+        });
+        return;
+      }
+      sendFromElement();
+    },
+    true,
+  );
+
+  function sendFromElement() {
+    const url = pill && pill.dataset.url;
+    if (!url) return;
+    if (/^blob:/i.test(url)) {
+      // A MediaSource URL names nothing outside this page: say so instead of
+      // sending a request that cannot work.
+      setPill('!', 'stream not seen yet \u2014 use the popup');
+      return;
+    }
+    setPill('\u2026', 'sending\u2026');
+    chrome.runtime.sendMessage({ type: 'add', url }, (response) => {
         if (response && response.ok) {
           pill.classList.add('done');
           setPill('\u2713', 'sent to GetWort');
           window.setTimeout(hide, 2500);
         } else {
-          setPill('!', (response && response.error) || 'engine offline');
-        }
-      });
-    },
-    true,
-  );
+        setPill('!', (response && response.error) || 'engine offline');
+      }
+    });
+  }
 })();

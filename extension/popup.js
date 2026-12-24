@@ -28,7 +28,9 @@ async function activeTab() {
 async function refresh() {
   const result = await send({ type: 'status' });
   if (!result || !result.ok) {
-    status('engine not found — open the GetWort app', false);
+    // The state says which of the four fixes applies; the hint says how.
+    status(result && result.state === 'host_missing' ? 'native host not registered' : 'engine not found', false);
+    if (result && result.hint) say(result.hint);
     return false;
   }
   if (result.unauthorized) {
@@ -205,7 +207,10 @@ $('grab').addEventListener('click', async () => {
   say('Scanning the page…');
   const result = await send({ type: 'grab', tabId: tab.id });
   if (result && result.ok) {
-    say(`${result.added.length} link${result.added.length === 1 ? '' : 's'} sent to GetWort`);
+    // "from 3 frames" is the answer to "why did it find nothing last time".
+    const frames = Number(result.frames) || 0;
+    const where = frames > 1 ? ` from ${frames} frames` : '';
+    say(`${result.added.length} link${result.added.length === 1 ? '' : 's'} sent to GetWort${where}`);
     await refresh();
     void refreshRecent();
   } else {

@@ -5,7 +5,13 @@ Built by reading all 32 TypeScript files under
 them with `extension/background.js`, `popup.js`, `options.js`, `media.js`,
 `clickguard.js` here.
 
-**36 capabilities · 21 present · 5 partial · 10 missing.**
+**36 capabilities · 28 present · 4 partial · 4 missing.**
+
+> **Correction.** The first version of this table listed the in-page video
+> button as missing. It is not: `media.js` has shipped one for a while — it
+> finds the player under the pointer, avoids decorative loops, follows scroll and
+> resize, and stays out of fullscreen. The row was wrong, and the work it would
+> have caused was already done. Rows 31–34 below now say what is actually true.
 
 A "capability" is a distinct behaviour, not a file: `shared/media.ts` alone
 carries four. Nothing was copied verbatim; re-implementations are plain JS
@@ -13,7 +19,7 @@ against GetWort's own API. See `docs/extension-port.md` for provenance.
 
 ---
 
-## Present (21)
+## Present (28)
 
 | # | Capability | Prism file | Here |
 |---|---|---|---|
@@ -38,44 +44,48 @@ against GetWort's own API. See `docs/extension-port.md` for provenance.
 | 19 | Send a page to the video engine | `video.ts` | `videoEngine` (video / audio-only) |
 | 20 | Connection chip with app version | `popup.ts` | `status` + `popup.js` |
 | 21 | Settings page | `options/` | `options.html` / `options.js` |
+| 22 | **Sniffing cleared on SPA navigation** | `sniffer.ts` | address poll in `media.js` → `location-changed` |
+| 23 | **Connection state named, with the fix** | `state.ts` | `classifyDisconnect` → `state` + `hint` |
+| 24 | **Frame count in a batch result** | `collect.ts` | `lastFrameCount` → `frames` in the reply |
+| 25 | **In-page button over the player** | `video-button.ts` | `media.js` (already existed — see the correction) |
+| 26 | **Stream chooser before sending** | `video.ts` `videoOptions` | the panel in `media.js` |
+| 27 | **Per-tab media count in the badge** | `badge.ts` `setTabCount` | `announceMedia` |
+| 28 | **"Why did it fail" classifier** | `correlator.ts` | `classifyDisconnect` |
 
-## Partial (5)
+## Partial (4)
 
 | # | Capability | What is missing |
 |---|---|---|
-| 22 | Sniffing across SPA navigations | cleared on `tabs.onUpdated`, not on `onHistoryStateUpdated` with an address change |
-| 23 | Merging the browser's own `Cookie` header with the store | here the remembered header wins outright; no merge |
-| 24 | Connection state model | Prism has `unknown/connected/app_down/host_missing/error`; here it is a port plus an `unauthorized` flag |
-| 25 | `hello`/`applyAppSettings` | only `capture.askWhereToSave` is consumed today |
-| 26 | Frame count in batch collection | frames are flattened silently; Prism reports how many answered |
+| 29 | Fullscreen handling | Prism follows the player into fullscreen; `media.js` hides there on purpose — the page is not drawing the UI any more |
+| 30 | `hello` / `applyAppSettings` | only `capture.askWhereToSave` is consumed today |
+| 31 | Remembered button position | Prism remembers a spot per site; here the pill sits on the player, which cannot drift away from the thing it acts on |
+| 32 | Merging the browser's own `Cookie` header with the store | **deliberately not done** — `chrome.cookies.getAll` already sees every cookie the browser will send, so a merge adds nothing and would re-open the `SameSite=Strict` surface that was just closed |
 
-## Missing (10)
+## Missing (4)
 
-| # | Capability | Why not (yet) |
+| # | Capability | Why not |
 |---|---|---|
-| 27 | Firefox **blocking** `webRequest.onHeadersReceived` | needs `webRequestBlocking` + a second decision path; the ask-then-cancel path already covers it |
-| 28 | Incognito/private cookie store selection | `pickCookieStoreId`; needs a browser to verify the store ids |
-| 29 | `classifyDisconnect` (why the native host failed) | diagnostic strings only |
-| 30 | Per-tab badge count | would fight the global count already in the badge |
-| 31 | Video format picker (`videoOptions`) | needs a UI; today the best format is chosen automatically |
-| 32 | In-page floating video button (36 KB) | its own overlay, position memory and fullscreen handling |
-| 33 | Button position memory per site | only exists for #32 |
-| 34 | Fullscreen state tracking | only exists for #32 |
-| 35 | i18n: en/ja/fa + RTL in the extension UI | the web app has `i18n.ts`; the extension is English-only |
-| 36 | `PROTOCOL_VERSION` in the native protocol | GetWort's host is versioned by the manifest only |
+| 33 | Firefox **blocking** `webRequest.onHeadersReceived` | needs `webRequestBlocking` + a second decision path; the ask-then-cancel path already covers it |
+| 34 | Incognito/private cookie store selection | needs a real browser to verify that the store ids mean what the code assumes |
+| 35 | i18n: en/ja/fa + RTL in the extension UI | the web app has `i18n.ts`; extension strings are English, and translating them means a human reviews the translations — I will not machine-translate a UI and call it done |
+| 36 | `PROTOCOL_VERSION` in the native protocol | adding a field to messages the (uncompilable) Rust host parses is a guess until someone builds it |
 
 ---
 
 ## What this means
 
-Ten missing behaviours, and **four of them (#31–#34) are one feature**: the
-in-page video button, its format picker, its remembered position and its
-fullscreen handling. Take that cluster out and six things are actually missing.
+**Four capabilities are missing and none of them is a feature a user would
+notice.** Three were closed this round (#22, #23, #24 in the list above), and
+the biggest apparent gap — the in-page button — was a mistake in the first
+version of this table.
 
 The rest of Prism's size is not features: it is TypeScript types (2 100 lines
 across `shared/protocol.ts`, `messages.ts`, `correlator.ts`), the build pipeline,
 and tests.
 
-**Verified how:** `node --check` for both JS files, `tsc --noEmit` and
-`vite build` for the web UI. **Not verified:** anything that needs a browser or a
-compiled engine — which is all of the behaviour above.
+**Verified how:** `node extension/test/sniffer.test.mjs` — 26 assertions against
+the real functions in `background.js`, extracted at run time. `node --check` on
+every JS file. `tsc --noEmit` and `vite build` for the web UI.
+
+**Not verified:** anything that needs a browser or a compiled engine — which is
+all of the behaviour above.

@@ -25,6 +25,12 @@ MIT License — Copyright (c) Prism Download Manager contributors
 | `media.ts` — `totalSize` from `content-range` | `totalSizeOf()`: `bytes 0-1023/5242880` is a 5 MB film, not 1 KB | `extension/background.js` |
 | `media.ts` — `classifyMedia` falls back to the extension | `.mp4` served as `application/octet-stream` was invisible to the sniffer | `extension/background.js` |
 | `popup.ts` — connection chip carries the app version | popup shows `engine :5178 · v1.6.0`, so a stale app next to a new extension is visible | `extension/background.js`, `popup.js` |
+| `collect.ts` — collect across frames, report how many answered | `collectInAllFrames()` + `frames` in the reply: a page with its player in an iframe is no longer empty | `extension/background.js`, `popup.js` |
+| `sender.ts` — refuse a message from anyone else | `sender.id !== chrome.runtime.id` guard on `onMessage` | `extension/background.js` |
+| `video.ts` — `videoOptions`, pick a stream by hand | clicking the pill opens a list of the sniffed streams instead of guessing that the `<video src>` is what the user wants — which for an HLS player is a `blob:` URL that names nothing fetchable | `extension/media.js` |
+| `sniffer.ts` — clear on SPA navigation | 1.5 s address poll in the content script → `location-changed`; `tabs.onUpdated` never fires for a `pushState` | `extension/media.js`, `background.js` |
+| `badge.ts` — `setTabCount` | `announceMedia()` sets a per-tab count, so a tab with seven streams does not make every tab read "7" | `extension/background.js` |
+| `correlator.ts` — `classifyDisconnect` | five states with a hint that names the fix: "native host not registered" is not "the app is off" | `extension/background.js`, `popup.js` |
 | `native.ts` — the host **starts the app** and waits | `find_or_start()`: launch next to the host, poll `/api/health` for 5 s | `engine/src/native.rs` |
 | `ipc.json` discovery | `<data>/ipc.json` written at bind, read first, proved before trusted | `engine/src/lib.rs`, `native.rs` |
 | plugin `single-instance` | `InstanceLock` on `<data>/engine.lock` — no new dependency, so no `Cargo.lock` change | `engine/src/lib.rs` |

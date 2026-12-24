@@ -39,7 +39,7 @@ function extractConst(name) {
   return match[0];
 }
 
-const names = ['mediaIdentity', 'totalSizeOf', 'qualityFromUrl'];
+const names = ['mediaIdentity', 'totalSizeOf', 'qualityFromUrl', 'classifyDisconnect'];
 const consts = ['MEDIA_EXTENSION', 'MEDIA_TYPE', 'MANIFEST_PATTERN'];
 
 const body = [
@@ -108,6 +108,29 @@ eq(lib.MEDIA_EXTENSION.test('https://cdn.example/audio.m4a'), true, '.m4a is med
 eq(lib.MEDIA_TYPE.test('video/webm'), true, 'video/* is media');
 eq(lib.MEDIA_TYPE.test('application/octet-stream'), false, 'octet-stream is not media by type');
 eq(lib.MANIFEST_PATTERN.test('https://cdn.example/master.m3u8?x=1'), true, 'a manifest with a query is a manifest');
+
+// --- classifyDisconnect: which fix does the popup offer -------------------
+eq(
+  lib.classifyDisconnect('Specified native messaging host not found.').state,
+  'host_missing',
+  'a missing native host is not "the app is off"',
+);
+eq(
+  lib.classifyDisconnect('native host did not answer').state,
+  'app_down',
+  'a timeout is the app, not the host',
+);
+eq(
+  lib.classifyDisconnect('401 unauthorized').state,
+  'error',
+  'an auth failure is the pairing',
+);
+eq(lib.classifyDisconnect('').state, 'unknown', 'nothing said yet is unknown');
+eq(
+  typeof lib.classifyDisconnect('anything at all').hint,
+  'string',
+  'every state comes with something to try',
+);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
