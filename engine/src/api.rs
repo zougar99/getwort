@@ -884,61 +884,117 @@ async fn forget_host(State(shared): State<Arc<Shared>>, Json(body): Json<Value>)
 
 /// Ask GitHub for the newest release tag. A network failure is reported, never
 /// fatal — the desktop app must keep working offline.
+///
+/// We ask for the release *list* rather than `/releases/latest`: GitHub's
+/// "latest" endpoint skips drafts and pre-releases, so a repository whose only
+/// releases are marked pre-release answers `404 Not Found` there even though
+/// releases exist. The list also lets us match the highest tag instead of the
+/// most recently created one.
 async fn check_update(State(shared): State<Arc<Shared>>) -> Json<Value> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = shared.client();
+    let checked_at = crate::util::now_ms();
+
     let response = client
-        .get("https://api.github.com/repos/zougar99/getwort/releases/latest")
+        .get("https://api.github.com/repos/zougar99/getwort/releases?per_page=30")
         .header(header::ACCEPT, "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await;
 
-    let latest = match response {
+    let releases = match response {
         Ok(response) if response.status().is_success() => {
             let raw = response.text().await.unwrap_or_default();
-            let body: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            let tag = body
-                .get("tag_name")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .trim_start_matches('v')
-                .to_string();
-            let url = body
-                .get("html_url")
-                .and_then(|value| value.as_str())
-                .unwrap_or("https://github.com/zougar99/getwort/releases")
-                .to_string();
-            json!({ "tag": tag, "url": url })
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => value,
+                Err(_) => {
+                    return Json(json!({
+                        "ok": false,
+                        "current": current,
+                        "checkedAt": checked_at,
+                        "error": "GitHub sent something that is not JSON",
+                    }))
+                }
+            }
         }
         Ok(response) => {
+            let status = response.status();
+            let hint = if status.as_u16() == 404 {
+                " — the repository is private, or it has no published release"
+            } else {
+                ""
+            };
             return Json(json!({
                 "ok": false,
                 "current": current,
-                "error": format!("GitHub answered {}", response.status()),
-            }))
+                "checkedAt": checked_at,
+                "error": format!("GitHub answered {status}{hint}"),
+            }));
         }
         Err(error) => {
             return Json(json!({
                 "ok": false,
                 "current": current,
+                "checkedAt": checked_at,
                 "error": format!("{error}"),
             }))
         }
     };
 
-    let tag = latest
-        .get("tag")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .to_string();
+    // Highest tag wins, not the newest `created_at`: a late patch release on an
+    // older line must not win over a higher version.
+    let mut best: Option<(String, String, bool)> = None;
+    if let Some(entries) = releases.as_array() {
+        for entry in entries {
+            if entry.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let tag = entry
+                .get("tag_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_start_matches('v')
+                .to_string();
+            if tag.is_empty() {
+                continue;
+            }
+            let url = entry
+                .get("html_url")
+                .and_then(Value::as_str)
+                .unwrap_or("https://github.com/zougar99/getwort/releases")
+                .to_string();
+            let prerelease = entry
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let take = match &best {
+                Some((tagged, _, _)) => version_is_newer(&tag, tagged),
+                None => true,
+            };
+            if take {
+                best = Some((tag, url, prerelease));
+            }
+        }
+    }
+
+    let Some((tag, url, prerelease)) = best else {
+        return Json(json!({
+            "ok": false,
+            "current": current,
+            "checkedAt": checked_at,
+            "error": "GitHub has no published release for this repository yet",
+        }));
+    };
+
     Json(json!({
         "ok": true,
         "current": current,
         "latest": tag,
-        "url": latest.get("url").cloned().unwrap_or(Value::Null),
+        "url": url,
+        "prerelease": prerelease,
         "newer": version_is_newer(&tag, &current),
-        "checkedAt": crate::util::now_ms(),
+        "ahead": version_is_newer(&current, &tag),
+        "checkedAt": checked_at,
     }))
 }
 

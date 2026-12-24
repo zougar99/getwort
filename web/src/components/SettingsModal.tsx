@@ -2201,6 +2201,11 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                           </button>
                           .
                         </>
+                      ) : update.ahead ? (
+                        <span style={{ color: 'var(--warning, #b8860b)' }}>
+                          Your build (v{update.current}) is <b>ahead</b> of the newest published release (v
+                          {update.latest}) — this is a development build, not a downgrade.
+                        </span>
                       ) : (
                         <span style={{ color: 'var(--success)' }}>
                           <Check size={12} style={{ verticalAlign: -1 }} /> You are on the latest version (v{update.current}).

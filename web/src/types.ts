@@ -335,6 +335,10 @@ export interface UpdateReport {
   latest?: string;
   url?: string;
   newer?: boolean;
+  /** The build in front of you is *ahead* of the newest published release. */
+  ahead?: boolean;
+  /** The newest published release is flagged pre-release on GitHub. */
+  prerelease?: boolean;
   error?: string;
   checkedAt?: number;
 }
