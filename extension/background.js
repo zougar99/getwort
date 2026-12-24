@@ -568,6 +568,22 @@ function mediaIdentity(url) {
   }
 }
 
+/**
+ * The quality a stream names in its own URL — `1080p`, `2160`, `4k`.
+ *
+ * Players put it there far more often than in a manifest, and it is the first
+ * thing anyone reads in a list of eight streams. Prism's `qualityFromUrl`.
+ */
+function qualityFromUrl(url) {
+  const text = String(url || '');
+  const height = /(?:^|[^0-9])(\d{3,4})p(?:[^0-9]|$)/i.exec(text);
+  if (height) return `${height[1]}p`;
+  const known = /(?:^|[^0-9])(2160|1440|1080|720|480|360)(?:[^0-9]|$)/.exec(text);
+  if (known) return `${known[1]}p`;
+  if (/[/_.-]4k([/_.-]|$)/i.test(text)) return '4K';
+  return '';
+}
+
 /** Extensions that are media whatever the server called them. */
 const MEDIA_EXTENSION = /\.(mp4|m4v|webm|mkv|mov|avi|m4a|mp3|aac|opus|ogg|flac|wav)([?#]|$)/i;
 
@@ -620,6 +636,7 @@ function sniff(details) {
     key: mediaIdentity(url),
     kind: /\.mpd([?#]|$)/i.test(url) ? 'dash' : /\.m3u8([?#]|$)/i.test(url) ? 'hls' : 'file',
     type,
+    quality: qualityFromUrl(url),
     size: length,
     at: Date.now(),
   });
@@ -854,14 +871,35 @@ function extensionFilter(list, extensions) {
  * and `only` (optional) keeps the ones whose URL ends with a listed extension —
  * "all images" on a gallery page should not queue the tracker pixels too.
  */
+/**
+ * Run a collector in the top document **and** in every iframe, then flatten.
+ *
+ * `executeScript` answers one result per frame, and a page that keeps its media
+ * in a player iframe (the common case) has nothing in the top frame at all.
+ * Prism's `collect.ts` does the same and reports how many frames answered.
+ */
+async function collectInAllFrames(tabId, func, args = []) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func,
+    args,
+  });
+  const seen = new Set();
+  const found = [];
+  for (const entry of results || []) {
+    for (const item of (entry && entry.result) || []) {
+      const url = typeof item === 'string' ? item : item && item.url;
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      found.push(typeof item === 'string' ? { url, text: '' } : item);
+    }
+  }
+  return found;
+}
+
 async function grabKind(tabId, kind, overrides = {}) {
   const config = await getSettings();
-  const [result] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: collectByKind,
-    args: [kind],
-  });
-  let found = (result && result.result) || [];
+  let found = await collectInAllFrames(tabId, collectByKind, [kind]);
   if (kind === 'links' && config.extensions) found = extensionFilter(found, config.extensions);
   if (kind === 'images') {
     found = found.filter((entry) => /\.(png|jpe?g|webp|gif|avif|svg|bmp|tiff?)([?#]|$)/i.test(entry.url));
@@ -873,11 +911,7 @@ async function grabKind(tabId, kind, overrides = {}) {
 
 async function grabLinks(tabId, overrides = {}) {
   const config = await getSettings();
-  const [result] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: collectLinks,
-  });
-  const found = (result && result.result) || [];
+  const found = await collectInAllFrames(tabId, collectLinks);
   const filtered = extensionFilter(found, config.extensions);
   const urls = filtered.slice(0, Number(config.batchLimit) || LINK_LIMIT).map((entry) => entry.url);
   if (urls.length === 0) throw new Error('no matching links on this page');
@@ -1266,7 +1300,12 @@ if (filenameHook) {
   });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only this extension may drive capture: a page cannot reach an extension's
+  // onMessage, but a second channel appearing later (externally_connectable,
+  // another extension's content script) must not inherit the handlers. Prism
+  // has the same guard in `sender.ts`.
+  if (!sender || sender.id !== chrome.runtime.id) return false;
   (async () => {
     try {
       if (message.type === 'takeover-click') {
@@ -1306,11 +1345,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message.type === 'find-streams') {
-        const [result] = await chrome.scripting.executeScript({
-          target: { tabId: message.tabId },
-          func: collectStreams,
-        });
-        sendResponse({ ok: true, streams: (result && result.result) || [] });
+        const streams = await collectInAllFrames(Number(message.tabId), collectStreams);
+        sendResponse({ ok: true, streams: streams.map((entry) => entry.url) });
         return;
       }
       if (message.type === 'media') {
@@ -1351,11 +1387,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       if (message.type === 'count-links') {
         const config = await getSettings();
-        const [result] = await chrome.scripting.executeScript({
-          target: { tabId: message.tabId },
-          func: collectLinks,
-        });
-        const found = (result && result.result) || [];
+        const found = await collectInAllFrames(Number(message.tabId), collectLinks);
         sendResponse({ ok: true, count: extensionFilter(found, config.extensions).length });
         return;
       }

@@ -99,7 +99,7 @@ async function refreshMedia(tabId) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'ghost';
-    button.textContent =
+    const kindLabel =
       entry.kind === 'dash'
         ? 'DASH'
         : entry.kind === 'hls'
@@ -107,6 +107,8 @@ async function refreshMedia(tabId) {
           : entry.size
             ? formatBytes(entry.size)
             : 'file';
+    // "HLS · 1080p" reads better than eight identical HLS buttons.
+    button.textContent = entry.quality ? `${kindLabel} · ${entry.quality}` : kindLabel;
     button.title = 'Send this to GetWort';
     button.addEventListener('click', async () => {
       const added = await send({ type: 'add', url: entry.url });
