@@ -9,22 +9,63 @@ Raw annotation on all five jobs of run `51513102840`:
 Every job failed in **0–9 seconds** with that text. Nothing in the repository
 caused it.
 
-## Root cause
+## Resolved: the repository is public now
 
-`gh repo view zougar99/getwort --json isPrivate` → **`isPrivate: true`**.
+`gh repo view zougar99/getwort --json isPrivate` → **`false`**. Public
+repositories get free standard runners, and the five jobs started immediately:
 
-Actions minutes on a **private** repository are billed against the account's
-plan and spending limit. On a **public** repository, standard runners are free.
-So the same five jobs would start, for nothing, the moment the repository is
-public — and that is a decision about exposure, not about code, so it is not
-mine to take.
+```
+Engine · tests               success   1m00s
+UI · typecheck + build       success   0m22s
+Extension · syntax + lint    success   0m19s
+App · compile (windows)      success   1m44s
+App · compile (ubuntu)       success   0m39s
+```
 
-Checked before even suggesting that: no tracked file matches `.env`, `secret`,
-`credential`, `*.pem`, `*.pfx` or `id_rsa`; no tracked file contains a
-`ghp_…`, `github_pat_…`, `sk-…`, `AKIA…` or `-----BEGIN … PRIVATE KEY` string.
-That covers the working tree at HEAD, not the whole history.
+This is the first time in the project's history that the Rust tree was
+compiled at all, and the first time `cargo test` ran. **0 compile evidence →
+compile evidence, from GitHub's own log.** What the test output says is not
+quoted here because job logs are served from `*.blob.core.windows.net`, which
+this sandbox cannot reach; the conclusion above comes from the Jobs API.
 
-## Reproduced here instead (2 of 5 jobs)
+## The installer build found a real defect — mine
+
+`cargo tauri build` runs `npm run build` through `beforeBuildCommand`, and the
+Installers job had never installed node. It died **56 s in**, on the first
+dispatch, with `tsc` missing. Fixed by adding `setup-node` + `npm ci` to that
+job, plus a step that turns the first lines of `build.log` into annotations,
+because a `workflow_dispatch` run has no pull request to comment on and the logs
+are unreachable from here.
+
+Second dispatch, run `51517937420`:
+
+```
+Installers (windows-latest): completed/success
+Installers (ubuntu-22.04):   completed/success
+```
+
+## The artifacts
+
+| Artifact | Size | Contents |
+|---|---|---|
+| `getwort-Windows` | 4.1 MB | `target/release/bundle/nsis/GetWort_1.6.0_x64-setup.exe` |
+| `getwort-Linux` | 239 MB | `.deb` and `.AppImage` |
+
+Run page: `https://github.com/zougar99/getwort/actions/runs/51517937420`
+Artifact: `.../actions/runs/51517937420/artifacts/17741140690` (Windows)
+
+Artifacts need a GitHub login and expire after 90 days. A release would not, and
+this job already knows how to attach its files to one (`gh release upload` on a
+`v*` tag) — it has never run, because no tag has been pushed since that step was
+written. Attaching the installer to a release is a publishing decision, so it
+waits for an explicit word.
+
+**Unsigned.** There is no code-signing certificate, so Windows SmartScreen will
+show "Windows protected your PC" on first run: *More info → Run anyway*.
+
+## Reproduced locally as well (2 of 5 jobs)
+
+
 
 `UI · typecheck + build`:
 
@@ -59,24 +100,22 @@ errors 0 · notices 0 · warnings 0
 
 That is every step of those two jobs, run here, green.
 
-## Not reproducible here (3 of 5)
+
+
+## What was not reproducible here (3 of 5 jobs)
 
 | Job | Needs | State |
 |---|---|---|
-| `App · compile (ubuntu-latest)` | `cargo check -p getwort-app` | no toolchain — **BLOCKED** |
-| `App · compile (windows-latest)` | the same, on Windows | no toolchain — **BLOCKED** |
-| `Engine · tests` | `cargo test` for 101 tests | no toolchain — **BLOCKED** |
+| `App · compile (ubuntu-latest)` | `cargo check -p getwort-app` | **PASS on GitHub** |
+| `App · compile (windows-latest)` | the same, on Windows | **PASS on GitHub** |
+| `Engine · tests` | `cargo test` | **PASS on GitHub** |
 
-The release job (`Installers`) runs only on a tag or a manual dispatch, and it
-would be blocked by the same billing rule.
+Those three need a toolchain, and this sandbox has neither `cargo` nor `rustc`.
+They were the block for the whole project; they are now green, once.
 
-## The three ways forward
+## What is still unproven
 
-| | What | Cost | Who can do it |
-|---|---|---|---|
-| A | Fix billing / raise the spending limit | money | the account owner |
-| B | Make the repository public — free standard runners | code becomes public | the account owner's decision |
-| C | `.\build-windows.ps1` on a Windows machine | ~10 minutes, no GitHub | anyone with the toolchain |
-
-Nothing about the branch changes with any of the three: the code is the same
-tree in all cases.
+A green `cargo test` is not a green download. Nothing here shows that a file
+actually transfers, that a pause resumes, that the trailer and CRC path behaves,
+or that the app starts on Windows with the right port. The installer is a
+compile; the run is still somebody's first click.
