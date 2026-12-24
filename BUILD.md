@@ -1,0 +1,116 @@
+# BUILD — getting a GetWort you can actually run
+
+The last published release is **v1.0.2** (app 1.0.2, extension 1.3.1). The source
+in this branch is **1.6.0 / 1.8.1**, and none of the fixes below are inside that
+installer. Two differences matter more than the rest: a release whose only
+releases were marked pre-release answered `404` to the update check, and the
+extension cancelled the browser's copy of a download *before* asking the app
+whether it wanted it.
+
+Pick a path.
+
+---
+
+## A. GitHub Actions — nothing to install, needs billing
+
+`.github/workflows/ci.yml` already builds installers **on a tag**:
+
+```yaml
+on:
+  push:
+    tags: ['v*']        # → package job
+  workflow_dispatch:     # → same, by hand
+```
+
+1. Settings → **Billing & plans**: clear the failed payment / raise the spending
+   limit. While it is blocked every job fails before it starts with
+   *"The job was not started because recent account payments have failed…"*.
+2. Tag the release:
+
+```bash
+git tag v1.6.0 && git push origin v1.6.0 && gh run watch
+```
+
+3. When the `package` job finishes, the **release assets** are
+   `GetWort_1.6.0_x64-setup.exe`, `.msi`, `GetWort_1.6.0_amd64.AppImage`,
+   `.deb`, and the extension zips.
+4. Publish it as the latest release, or the update check points at `v1.0.2`:
+
+```bash
+gh release edit v1.6.0 -R zougar99/getwort --draft=false --prerelease=false --latest
+```
+
+> A release marked **pre-release** is invisible to `/releases/latest`. That is
+> exactly why "Check now" used to answer 404.
+
+## B. Build on Windows — no CI, no billing
+
+Once, for the toolchain:
+
+```powershell
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools   # "Desktop development with C++"
+# Rust 1.83+ is required (check: rustc --version)
+cargo install tauri-cli --version "^2" --locked
+```
+
+Every build wants WebView2: it ships with Windows 11 and current Windows 10;
+otherwise install the Evergreen Runtime from Microsoft.
+
+Then, from the repository root:
+
+```powershell
+cargo tauri build
+```
+
+Output:
+
+```
+src-tauri\target\release\bundle\nsis\GetWort_1.6.0_x64-setup.exe
+src-tauri\target\release\getwort.exe            # the app itself
+```
+
+## C. Extension alone — no Rust at all
+
+The packaged build is already in the repository:
+
+```
+extension/dist/chrome/      → chrome://extensions → Developer mode → Load unpacked
+extension/dist/firefox/     → about:debugging → This Firefox → Load Temporary Add-on
+```
+
+or build it fresh (needs `node` and `zip`):
+
+```bash
+cd extension && ./build.sh      # → dist/GetWort-1.8.1-{chrome,firefox}.zip
+```
+
+Pair the **same generation** of both halves. An old app with a new extension (or
+the reverse) is a protocol mismatch that looks like a bug.
+
+---
+
+## After installing — the three things worth checking
+
+| check | how | what it proves |
+|---|---|---|
+| does the app start? | `%TEMP%\getwort-startup.log` | one line per launch, plus `engine listening on …` |
+| did it die? | `%TEMP%\getwort-crash.log` | the panic message |
+| is the engine up? | `http://127.0.0.1:5178/api/health` | JSON with `"app":"getwort"` |
+| where is it? | `<data>/ipc.json` | `{port, pid, version, tokenRequired}` |
+
+`<data>` is `%APPDATA%\GetWort` on Windows, `~/.config/GetWort` on Linux — or
+`<folder-of-exe>\data` in portable mode (a `getwort.portable` marker file next
+to the executable, or `GETWORT_PORTABLE=1`).
+
+## Known limits of a build from this branch
+
+* **Not code-signed.** Windows SmartScreen will warn; *More info → Run anyway*.
+  No signing key exists in the workflow, so this stays true until one is added.
+* **Untested.** The changes on this branch were written without a Rust toolchain
+  and without running anything: `tree-sitter` and `node --check` are the only
+  checks that ran. The first real compile is yours.
+* **No torrents.** `/api/video` (yt-dlp) exists; a BitTorrent engine does not.
+* **No single instance.** A second launch starts a second engine on the next
+  free port. `tauri-plugin-single-instance` fixes it in three lines, but adding
+  the dependency needs a `Cargo.lock` refresh, which needs this build.
