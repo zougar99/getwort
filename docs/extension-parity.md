@@ -68,9 +68,9 @@ against GetWort's own API. See `docs/extension-port.md` for provenance.
 
 ## What this means
 
-Ten missing behaviours, and **six of them belong to the same three features**:
-the in-page video button (#32–34), the format picker (#31), and its position
-memory (#33). Take those out and the extension is missing four things in total.
+Ten missing behaviours, and **four of them (#31–#34) are one feature**: the
+in-page video button, its format picker, its remembered position and its
+fullscreen handling. Take that cluster out and six things are actually missing.
 
 The rest of Prism's size is not features: it is TypeScript types (2 100 lines
 across `shared/protocol.ts`, `messages.ts`, `correlator.ts`), the build pipeline,
