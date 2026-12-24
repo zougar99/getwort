@@ -107,6 +107,10 @@ jobs:
             node --check "$file"
             echo "ok  $file"
           done
+      - name: The sniffer must behave, not merely parse
+        # `node --check` proves the file parses. This runs the real functions,
+        # extracted from background.js at run time, against 26 cases.
+        run: node extension/test/sniffer.test.mjs 2>&1 | tee -a build.log
       - name: Build both archives
         run: ./extension/build.sh 2>&1 | tee build.log
       - name: Lint the Firefox build (manifest + API use)
