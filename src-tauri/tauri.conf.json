@@ -4,6 +4,7 @@
   "version": "1.6.0",
   "identifier": "app.getwort.downloadmanager",
   "build": {
+    "beforeBuildCommand": "npm run build",
     "frontendDist": "../web/dist"
   },
   "app": {
