@@ -728,6 +728,24 @@ function listenForMedia() {
 }
 listenForMedia();
 
+/**
+ * A single-page app changes address without a load. With `webNavigation` this
+ * is exact; the content-script poll from before is only a 1.5 s guess, and it
+ * stays as the fallback for a browser that has the permission refused.
+ */
+if (chrome.webNavigation && chrome.webNavigation.onHistoryStateUpdated) {
+  chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+    if (!details || details.frameId !== 0) return;
+    if (!chrome.storage.session) return;
+    try {
+      void chrome.storage.session.remove(mediaKey(details.tabId));
+    } catch {
+      /* ignore */
+    }
+    void announceMedia(details.tabId, 0);
+  });
+}
+
 if (chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (!changeInfo || !(changeInfo.status === 'loading' || changeInfo.url)) return;
