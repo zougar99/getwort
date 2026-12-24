@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Download, Filter, Stats } from './types';
 import { CATEGORY_LABELS, fileKind, type FileKind } from './format';
-import { actions, connect, refresh, useApp } from './store';
+import { actions, connect, getState, refresh, useApp } from './store';
+import { startClipboardWatch } from './clipboard';
 import { AddDownloadModal } from './components/AddDownloadModal';
 import { DoneDialog } from './components/DoneDialog';
 import { SaveDialog } from './components/SaveDialog';
@@ -48,6 +49,20 @@ function computeStats(downloads: Download[]): Stats {
 
 export default function App() {
   const { downloads, settings, system, connected, ready, capture, done } = useApp();
+
+  // The clipboard watcher lives and dies with the setting. The browser only
+  // lets a focused page read the clipboard, so this runs while the window is in
+  // front — the settings row is worded to match.
+  useEffect(() => {
+    if (!settings?.clipboardWatch) return;
+    return startClipboardWatch((url) => {
+      // One dialog at a time: a second link arriving mid-answer would replace
+      // the question the user is already looking at.
+      if (getState().capture) return;
+      void actions.addFromClipboard(url);
+    });
+  }, [settings?.clipboardWatch]);
+
   const t = useT();
   const [filter, setFilter] = useState<Filter>('all');
   const [category, setCategory] = useState<FileKind | null>(null);

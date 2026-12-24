@@ -308,6 +308,14 @@ export const actions = {
       return result;
     }),
 
+  /** A link copied while the window was in front: ask where it should land. */
+  addFromClipboard: (url: string) =>
+    guard(async () => {
+      const result = await api.capture({ url });
+      set({ capture: result.download });
+      return result;
+    }),
+
   hfFiles: (input: string) => guard(() => api.hfFiles(input)),
 
   hfAdd: (payload: { input: string; path?: string; dir?: string }) =>

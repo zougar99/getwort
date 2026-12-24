@@ -880,7 +880,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-title">When a link is added</div>
                   <Row
                     title="Watch the clipboard for links"
-                    description="Copy a link anywhere and the new-download dialog opens by itself."
+                    description="Copy a link while this window is in front and the save dialog opens by itself. A background page cannot read the clipboard."
                   >
                     <Switch
                       checked={settings.clipboardWatch}
