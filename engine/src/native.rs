@@ -73,6 +73,60 @@ pub fn write_frame(writer: &mut impl Write, payload: &[u8]) -> anyhow::Result<()
     Ok(())
 }
 
+/// Where the desktop app lives: an explicit override for portable layouts and
+/// tests, otherwise the executable next to this host.
+fn app_path() -> Option<PathBuf> {
+    if let Ok(over) = std::env::var("GETWORT_APP_PATH") {
+        let path = PathBuf::from(over);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    let name = if cfg!(windows) { "getwort.exe" } else { "getwort" };
+    let candidate = dir.join(name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Start the desktop app, detached. The app is meant to outlive this host, so
+/// the handle is only used to reap the child, never to wait on it.
+fn launch_app() -> Option<std::process::Child> {
+    let path = app_path()?;
+    std::process::Command::new(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Find the engine, starting the app first when nothing is listening.
+///
+/// A browser click is a request to download, so it is also the moment to start
+/// the program that downloads: Prism's host does the same (`prism
+/// --background`, then wait up to 5 s). Without this step a capture with the
+/// app closed can only fail, and the file stays in the browser.
+pub async fn find_or_start(client: &reqwest::Client) -> Option<(u16, Value)> {
+    if let Some(found) = find_engine(client).await {
+        return Some(found);
+    }
+    let mut child = launch_app()?;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(found) = find_engine(client).await {
+            let _ = child.try_wait();
+            return Some(found);
+        }
+    }
+    let _ = child.try_wait();
+    None
+}
+
 /// Find a GetWort engine on loopback: the saved port is not known here, so the
 /// whole window is tried, and the answer must introduce itself.
 pub async fn find_engine(client: &reqwest::Client) -> Option<(u16, Value)> {
@@ -109,7 +163,7 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
         .unwrap_or("request");
 
     match command {
-        "ping" => match find_engine(client).await {
+        "ping" => match find_or_start(client).await {
             Some((port, health)) => json!({
                 "id": id,
                 "ok": true,
@@ -121,15 +175,15 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
             None => json!({
                 "id": id,
                 "ok": false,
-                "error": "GetWort engine not found on 127.0.0.1:5178-5197 — start the app",
+                "error": "GetWort is not listening on 127.0.0.1:5178-5197, and starting it did not help — open the app by hand",
             }),
         },
         "request" => {
-            let Some(port) = find_engine(client).await.map(|(port, _)| port) else {
+            let Some(port) = find_or_start(client).await.map(|(port, _)| port) else {
                 return json!({
                     "id": id,
                     "ok": false,
-                    "error": "GetWort engine not found on 127.0.0.1:5178-5197 — start the app",
+                    "error": "GetWort is not listening on 127.0.0.1:5178-5197, and starting it did not help — open the app by hand",
                 });
             };
             let method = request

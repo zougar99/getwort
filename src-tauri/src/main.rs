@@ -11,6 +11,38 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+/// Milliseconds since the epoch, for log lines only.
+fn stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// A release build has no console (`windows_subsystem = "windows"`), so a
+/// failure before the window exists gave the user nothing at all: no window, no
+/// message, no trace. Every launch now appends a line to
+/// `<temp>/getwort-startup.log`, which is the file to ask for when someone says
+/// "it does not open".
+fn startup_log(message: &str) {
+    let line = format!("{} {message}\n", stamp());
+    eprintln!("[getwort] {message}");
+    let path = std::env::temp_dir().join("getwort-startup.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
+}
+
+/// One file per crash, at a predictable path, so a silent death is recoverable.
+fn install_crash_log() {
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("{} panic: {info}\n", stamp());
+        eprintln!("[getwort] {text}");
+        let path = std::env::temp_dir().join("getwort-crash.log");
+        let _ = std::fs::write(path, text);
+    }));
+}
+
 /// Portable mode: a `getwort.portable` marker next to the executable (or
 /// `GETWORT_PORTABLE=1`) keeps everything — state, logs, settings — in a `data`
 /// folder beside the binary instead of the OS config directory.
@@ -26,6 +58,7 @@ fn portable_data_dir() -> Option<PathBuf> {
         let data = dir.join("data");
         let _ = std::fs::create_dir_all(&data);
         println!("[getwort] portable mode, data in {}", data.display());
+        startup_log(&format!("portable mode, data in {}", data.display()));
         return Some(data);
     }
 
@@ -41,6 +74,9 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 fn main() {
+    install_crash_log();
+    startup_log(&format!("starting, version {}", env!("CARGO_PKG_VERSION")));
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -73,6 +109,7 @@ fn main() {
     let url = server.url.clone();
     let shared = server.shared.clone();
     println!("[getwort] engine listening on {url}");
+    startup_log(&format!("engine listening on {url}"));
 
     let engine = shared.clone();
     let settings_handle = shared.clone();
