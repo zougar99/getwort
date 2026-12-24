@@ -428,11 +428,41 @@ function listenForHeaders() {
 listenForHeaders();
 
 /** The session's cookies for one URL, in `name=value; …` order. */
-async function cookieHeader(url) {
+/** Same scheme and host — hosts, not registrable domains: stricter than the
+ *  browser, so a Strict cookie is never re-added where the browser withheld it. */
+function sameSchemeAndHost(left, right) {
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    return a.protocol === b.protocol && a.hostname === b.hostname;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Cookie header to attach to a download the extension is about to hand over.
+ *
+ * `chrome.cookies.getAll({url})` answers as if the navigation were the user's
+ * own, which includes `SameSite=Strict` cookies. The browser deliberately leaves
+ * those out of a request another site started — and re-adding them would hand
+ * any page a signed-in GET to another site: evil.example starts a download from
+ * bank.example, GetWort fetches it with the session cookie and writes the file
+ * to disk. So Strict cookies go in only when the initiator is the download's own
+ * scheme and host; an unknown initiator counts as another site.
+ *
+ * (Same rule as Prism's `storeCookiesToAdd`; Lax and None are unaffected, the
+ * browser would send those on a plain top-level navigation anyway.)
+ */
+async function cookieHeader(url, initiator) {
   if (!chrome.cookies || !chrome.cookies.getAll) return '';
   try {
     const jar = await chrome.cookies.getAll({ url });
-    return jar
+    const sameSite = initiator && sameSchemeAndHost(initiator, url);
+    const permitted = sameSite
+      ? jar
+      : jar.filter((cookie) => String(cookie.sameSite || '').toLowerCase() !== 'strict');
+    return permitted
       .slice()
       .sort((left, right) => (right.path || '').length - (left.path || '').length)
       .map((cookie) => `${cookie.name}=${cookie.value}`)
@@ -451,11 +481,13 @@ async function requestHeadersFor(url, referer) {
   const remembered = lookupContext(url) || {};
   const headers = {};
   for (const [name, value] of Object.entries(remembered)) headers[name] = value;
+  // The page that started the download, as the browser names it. Needed before
+  // the cookie question, which is the whole reason it matters.
+  const referrer = (referer || remembered.Referer || '').trim();
   if (!headers.Cookie) {
-    const jar = await cookieHeader(url);
+    const jar = await cookieHeader(url, referrer);
     if (jar) headers.Cookie = jar;
   }
-  const referrer = (referer || remembered.Referer || '').trim();
   if (referrer && /^https?:/i.test(referrer)) headers.Referer = referrer;
   return Object.keys(headers).length > 0 ? headers : undefined;
 }
@@ -916,6 +948,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 const CAPTURE_TIMEOUT_MS = 1200;
 
+/**
+ * The last few capture decisions, with the reason.
+ *
+ * Prism keeps the same record (`lastCapture`); without it, "why did it not take
+ * my download?" has no answer short of a console the user never opens. Bounded,
+ * in memory only, readable through the `diagnostics` message.
+ */
+const recentCaptures = [];
+
+function noteCapture(url, result) {
+  recentCaptures.unshift({ at: Date.now(), url, result });
+  if (recentCaptures.length > 20) recentCaptures.length = 20;
+  if (result !== 'handed off') console.debug('[getwort] capture:', result, url);
+}
+
 /** Was this download already offered to the engine (both hooks can see it)? */
 const decided = new Map();
 
@@ -1093,6 +1140,7 @@ async function onDetermining(item, suggest) {
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (!captureRules(url, size, item.mime)) {
+    noteCapture(url, 'skipped: rules');
     release();
     return;
   }
@@ -1109,12 +1157,14 @@ async function onDetermining(item, suggest) {
   clearTimeout(guard);
 
   if (!accepted) {
+    noteCapture(url, 'declined or unreachable');
     release();
     void flashFailure();
     return;
   }
   release();
   await dropBrowserCopy(item.id);
+  noteCapture(url, 'handed off');
   if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
 }
 
@@ -1132,17 +1182,23 @@ async function onDetermining(item, suggest) {
 chrome.downloads.onCreated.addListener((item) => {
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
-  if (alreadyDecided(item.id) || !captureRules(url, size, item.mime)) return;
+  if (alreadyDecided(item.id)) return;
+  if (!captureRules(url, size, item.mime)) {
+    noteCapture(url, 'skipped: rules');
+    return;
+  }
 
   markDecided(item.id);
 
   void offerToEngine({ url, referrer: item.referrer }).then(async (accepted) => {
     if (!accepted) {
       // Nobody took it. The browser copy was never touched, so it carries on.
+      noteCapture(url, 'declined or unreachable');
       void flashFailure();
       return;
     }
     await dropBrowserCopy(item.id);
+    noteCapture(url, 'handed off');
     if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
   });
 });
@@ -1175,6 +1231,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         const accepted = await offerToEngine({ url, filename });
         sendResponse({ accepted });
+        return;
+      }
+      if (message.type === 'diagnostics') {
+        sendResponse({
+          ok: true,
+          port: cachedPort,
+          capture: engineCapture,
+          recent: recentCaptures,
+        });
         return;
       }
       if (message.type === 'add') {
