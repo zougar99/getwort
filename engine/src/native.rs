@@ -127,31 +127,58 @@ pub async fn find_or_start(client: &reqwest::Client) -> Option<(u16, Value)> {
     None
 }
 
-/// Find a GetWort engine on loopback: the saved port is not known here, so the
-/// whole window is tried, and the answer must introduce itself.
+/// Find a GetWort engine on loopback: the port it published first, then the
+/// whole window, and every answer must introduce itself.
 pub async fn find_engine(client: &reqwest::Client) -> Option<(u16, Value)> {
+    // One file first: the engine's port moves, its data directory does not.
+    // A stale file is not a failure — the port is proved before it is trusted,
+    // and the scan below still runs.
+    if let Some(port) = published_port() {
+        if let Some(body) = probe_port(client, port).await {
+            return Some((port, body));
+        }
+    }
     for offset in 0..PORT_COUNT {
         let port = PORT_FIRST + offset;
-        let url = format!("http://127.0.0.1:{port}/api/health");
-        let Ok(response) = client.get(url).timeout(Duration::from_millis(400)).send().await else {
-            continue;
-        };
-        let status = response.status();
-        // `reqwest` is built without its `json` feature on purpose: one fewer
-        // dependency edge for a single call site.
-        let Ok(text) = response.text().await else {
-            continue;
-        };
-        let Ok(body) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let ours = body.get("app").and_then(|value| value.as_str()) == Some("getwort")
-            || body.get("name").and_then(|value| value.as_str()) == Some("GetWort");
-        if status.is_success() && ours {
+        if let Some(body) = probe_port(client, port).await {
             return Some((port, body));
         }
     }
     None
+}
+
+/// The port the engine published in `ipc.json`, if it published one.
+fn published_port() -> Option<u16> {
+    let path = crate::config::data_dir().join("ipc.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let body: Value = serde_json::from_str(&text).ok()?;
+    body.get("port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+}
+
+/// Ask one port whether GetWort lives there. The answer has to introduce
+/// itself: another program on this port is not an engine.
+async fn probe_port(client: &reqwest::Client, port: u16) -> Option<Value> {
+    let url = format!("http://127.0.0.1:{port}/api/health");
+    let response = client
+        .get(url)
+        .timeout(Duration::from_millis(400))
+        .send()
+        .await
+        .ok()?;
+    let status = response.status();
+    // `reqwest` is built without its `json` feature on purpose: one fewer
+    // dependency edge for a single call site.
+    let text = response.text().await.ok()?;
+    let body = serde_json::from_str::<Value>(&text).ok()?;
+    let ours = body.get("app").and_then(|value| value.as_str()) == Some("getwort")
+        || body.get("name").and_then(|value| value.as_str()) == Some("GetWort");
+    if status.is_success() && ours {
+        Some(body)
+    } else {
+        None
+    }
 }
 
 /// Answer one request from the browser.

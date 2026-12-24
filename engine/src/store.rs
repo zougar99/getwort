@@ -2,6 +2,7 @@
 
 use crate::types::{Download, Settings};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -74,13 +75,32 @@ pub fn save(data_dir: &Path, settings: &Settings, downloads: &[Download], all_ti
     }
     let path = state_path(data_dir);
     let tmp = data_dir.join("state.json.tmp");
-    if fs::write(&tmp, text).is_err() {
-        return;
+    // The bytes have to reach the disk before the rename publishes them:
+    // `rename` is atomic visibility, not durability. A crash between the two
+    // used to leave a state.json that had never been flushed (audit F-25).
+    {
+        let Ok(mut file) = fs::File::create(&tmp) else {
+            return;
+        };
+        if file.write_all(text.as_bytes()).is_err() {
+            return;
+        }
+        if file.sync_all().is_err() {
+            return;
+        }
     }
     if fs::rename(&tmp, &path).is_err() {
         // Windows can refuse to replace; try once more after removing.
         let _ = fs::remove_file(&path);
         let _ = fs::rename(&tmp, &path);
+    }
+    // And the directory entry, or a crash can undo the rename and bring back
+    // the previous file. Windows refuses to open a directory this way, which is
+    // why the result is ignored rather than reported.
+    if let Some(dir) = path.parent() {
+        if let Ok(handle) = fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
     }
 }
 

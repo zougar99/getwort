@@ -172,6 +172,20 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     let listener = tokio::net::TcpListener::bind(address.as_str()).await?;
     let addr = listener.local_addr()?;
 
+    // A fixed name for a moving port: anything that needs to find this engine
+    // (the native messaging host first) reads one file instead of guessing a
+    // window of ports. Stale files are harmless — the reader proves the port
+    // answers and falls back to the scan when it does not.
+    let ipc = serde_json::json!({
+        "app": "getwort",
+        "port": addr.port(),
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "tokenRequired": !shared.settings().api_token.trim().is_empty(),
+    });
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::write(data_dir.join("ipc.json"), ipc.to_string());
+
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
             eprintln!("[getwort] server stopped: {error}");
