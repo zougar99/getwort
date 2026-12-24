@@ -131,6 +131,14 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
 
     // Servers remember: bring back the per-host limits learned before the last
     // shutdown, each with its own age, so the first run is not throttled twice.
+    // Reconcile the OS autostart entry with the saved setting: a user who moved
+    // the portable folder, or removed the entry by hand, gets it back. Only the
+    // desktop shell does this — `start_server` also backs the CLI and every test,
+    // and those must not touch the registry of the machine running them.
+    if options.desktop {
+        crate::manager::apply_autostart(settings.launch_at_login);
+    }
+
     let remembered = crate::hosts::load_remembered(&data_dir);
     if !remembered.is_empty() {
         let mut restored = 0;

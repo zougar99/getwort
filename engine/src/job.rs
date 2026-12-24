@@ -688,6 +688,13 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     }
     crate::pilot::dispatch(shared, &finished);
 
+    // The toggle used to be stored and never read. `reveal_in_folder` is the
+    // opener the rest of the app already uses, so this adds no new process
+    // launch site.
+    if shared.settings().open_folder_on_complete {
+        crate::manager::reveal_in_folder(&finished.file_path);
+    }
+
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
         crate::manager::run_completion_command(&settings.on_complete_command, &finished);

@@ -1069,6 +1069,7 @@ impl Shared {
         }
         if let Some(value) = patch.get("launchAtLogin").and_then(|value| value.as_bool()) {
             settings.launch_at_login = value;
+            apply_autostart(value);
         }
         if let Some(value) = patch.get("userAgent").and_then(|value| value.as_str()) {
             settings.user_agent = value.trim().to_string();
@@ -2019,6 +2020,73 @@ pub fn shutdown_machine() {
             }
         }
     });
+}
+
+/// Start with the system, or stop doing that.
+///
+/// Windows: the per-user `Run` key. Linux: an XDG autostart entry. Both are
+/// best-effort — a locked-down machine may refuse, and that must never stop the
+/// engine from running. The path is the executable that is running now, so a
+/// portable folder keeps pointing at itself.
+pub fn apply_autostart(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        let args: Vec<String> = if enabled {
+            vec![
+                "add".to_string(),
+                run_key.to_string(),
+                "/v".to_string(),
+                "GetWort".to_string(),
+                "/t".to_string(),
+                "REG_SZ".to_string(),
+                "/d".to_string(),
+                exe,
+                "/f".to_string(),
+            ]
+        } else {
+            vec![
+                "delete".to_string(),
+                run_key.to_string(),
+                "/v".to_string(),
+                "GetWort".to_string(),
+                "/f".to_string(),
+            ]
+        };
+        // `reg` with a fixed argv, never through a shell: the only variable part
+        // is our own executable path.
+        launch(vec![("reg".to_string(), args)]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(home).join(".config/autostart");
+        let file = dir.join("getwort.desktop");
+        if enabled {
+            let _ = std::fs::create_dir_all(&dir);
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName=GetWort\nComment=Download manager\nExec=\"{exe}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            );
+            let _ = std::fs::write(file, entry);
+        } else {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // A LaunchAgent plist would go in ~/Library/LaunchAgents. Not written
+        // here: it needs launchd to load it, and nothing tests that.
+        let _ = (enabled, exe);
+    }
 }
 
 pub fn open_external(path: &str) {
