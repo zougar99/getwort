@@ -45,6 +45,15 @@ async function refresh() {
     // this app version cannot honour.
     say('This app is older than the extension: downloads queue straight to your folder — it has no save dialog.');
   }
+  // The last capture decision, in the popup: the answer to "why did that file
+  // stay in the browser?" without opening the service worker console.
+  if (result.lastCapture) {
+    const when = new Date(result.lastCapture.at || Date.now()).toLocaleTimeString();
+    say(`Last capture ${when}: ${result.lastCapture.result}`);
+  }
+  if (result.lastFailure) {
+    say(`Last refusal: ${result.lastFailure}`);
+  }
   // `/api/stats` answers `{ stats, history, uptime }` — the counters live one
   // level down, which is exactly why the popup used to show three zeros.
   const summary = (result.summary && result.summary.stats) || {};

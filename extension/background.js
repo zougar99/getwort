@@ -11,7 +11,7 @@ const LINK_LIMIT = 50;
 
 const SETTING_DEFAULTS = {
   port: DEFAULT_PORT,
-  takeover: false,
+  takeover: true,
   priority: 1,
   dir: '',
   interrupt: true,
@@ -63,7 +63,7 @@ void loadState().catch(() => {});
 async function getSettings() {
   return chrome.storage.local.get({
     port: DEFAULT_PORT,
-    takeover: false,
+    takeover: true,
     priority: 1,
     dir: '',
     interrupt: true,
@@ -1112,7 +1112,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // On top of both, a content script stops the click before the browser even starts
 // a download: that is the fastest path and the one that never loses a byte.
 
-const CAPTURE_TIMEOUT_MS = 1200;
+// Two requests, not one: a 404 on `/api/capture` is followed by a plain queue.
+// The old 1.2 s budget expired between them, and the browser kept the file.
+const CAPTURE_TIMEOUT_MS = 2000;
 
 /**
  * The last few capture decisions, with the reason.
@@ -1226,6 +1228,7 @@ async function offerToEngine({ url, filename, referrer }) {
   if (filename) payload.fileName = filename;
   const headers = await requestHeadersFor(url, referrer);
   let response;
+  let askedDialog = ask;
   try {
     response = await engineFetch(
       { port: cachedPort || DEFAULT_PORT, notify: false },
@@ -1241,8 +1244,10 @@ async function offerToEngine({ url, filename, referrer }) {
       // The installed app predates the dialog. Queue it the old way rather than
       // handing the download back to the browser.
       engineMissingCapture = true;
+      askedDialog = false;
       void chrome.storage.local.set({ engineNoCapture: true });
-      const plain = queued();
+      // Paused, because the question is about to be asked here instead.
+      const plain = { ...queued(), start: false };
       if (cachedSettings.dir) plain.dir = cachedSettings.dir;
       if (filename) plain.fileName = filename;
       if (headers) plain.headers = headers;
@@ -1257,15 +1262,29 @@ async function offerToEngine({ url, filename, referrer }) {
         },
       );
     }
-    if (!response || !response.ok) return false;
+    if (!response || !response.ok) {
+      lastCaptureFailure = response ? `HTTP ${response.status}` : 'no answer';
+      return { accepted: false, reason: lastCaptureFailure };
+    }
     // The app answers with the decision it took for this link:
     //   "pending" — a row exists, the save dialog decides now/later/cancel
     //   "cancel"  — it refuses outright, so the browser keeps its own copy
     const verdict = await response.json().catch(() => null);
-    if (verdict && verdict.decision === 'cancel') return false;
-    return true;
-  } catch {
-    return false;
+    if (verdict && verdict.decision === 'cancel') {
+      lastCaptureFailure = 'the app refused it';
+      return { accepted: false, reason: lastCaptureFailure };
+    }
+    lastCaptureFailure = '';
+    // The row's id is what makes "now / later / cancel" possible when the app
+    // has no dialog of its own: each answer is an action on that row.
+    const id = verdict && verdict.download && verdict.download.id ? String(verdict.download.id) : '';
+    // `shouldAsk` is the user's preference; `hasDialog` says whether the app is
+    // doing the asking. When the first is true and the second is false, the
+    // extension puts the question itself.
+    return { accepted: true, id, shouldAsk: ask, hasDialog: askedDialog };
+  } catch (error) {
+    lastCaptureFailure = String((error && error.message) || error);
+    return { accepted: false, reason: lastCaptureFailure };
   }
 }
 
@@ -1329,6 +1348,71 @@ async function dropBrowserCopy(id) {
   }
 }
 
+/**
+ * Why the last capture did not happen — `HTTP 401`, `no answer`, `the app
+ * refused it`. The popup prints it, so "it just downloaded in the browser" has
+ * an answer without opening a console.
+ */
+let lastCaptureFailure = '';
+
+const ASK_KEY = 'ask:';
+
+/**
+ * Now, later, or not at all — asked by the extension when the app cannot ask.
+ *
+ * The newer app opens its own dialog (it answers `/api/capture`); the published
+ * v1.0.2 has no such route, so the row is created paused and the question is
+ * put here instead. Every answer is an action on that row: start it, leave it
+ * paused, or delete it.
+ */
+async function askNowOrLater(verdict, label) {
+  if (!verdict.shouldAsk) return; // the user asked for no questions
+  if (verdict.hasDialog) return; // the app is asking, with its own window
+  if (!chrome.notifications || !verdict.id) return;
+  const short = String(label || 'this file').slice(0, 90);
+  const notificationId = `${ASK_KEY}${verdict.id}`;
+  try {
+    await chrome.notifications.create(notificationId, {
+      type: 'basic',
+      iconUrl: 'icons/128.png',
+      title: 'GetWort — download now?',
+      message: `${short}\nNow, later, or not at all.`,
+      buttons: [{ title: 'Download now' }, { title: 'Later' }, { title: 'Cancel' }],
+      requireInteraction: true,
+      priority: 2,
+    });
+  } catch {
+    /* notifications are optional; the row stays paused, which is "later" */
+  }
+}
+
+if (chrome.notifications && chrome.notifications.onButtonClicked) {
+  chrome.notifications.onButtonClicked.addListener(async (notificationId, index) => {
+    if (!String(notificationId).startsWith(ASK_KEY)) return;
+    const id = String(notificationId).slice(ASK_KEY.length);
+    try {
+      if (index === 0) {
+        await engineCall(`/api/downloads/${encodeURIComponent(id)}/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'start' }),
+        });
+      } else if (index === 2) {
+        // Not at all: the row was ours, so it has to go.
+        await engineCall(`/api/downloads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      }
+      // index 1 ("Later") needs nothing: a paused row waits for the app.
+    } catch {
+      /* the app went away; the row is still there when it comes back */
+    }
+    try {
+      await chrome.notifications.clear(notificationId);
+    } catch {
+      /* already gone */
+    }
+  });
+}
+
 /** Chromium: hold the download, ask, then either cancel it or let it through. */
 async function onDetermining(item, suggest) {
   let settled = false;
@@ -1354,15 +1438,12 @@ async function onDetermining(item, suggest) {
   // Never hold the browser hostage: if the engine is slow, the browser saves it.
   const guard = setTimeout(release, CAPTURE_TIMEOUT_MS);
 
-  const accepted = await offerToEngine({
-    url,
-    filename: item.filename ? item.filename.split(/[\\/]/).pop() : undefined,
-    referrer: item.referrer,
-  });
+  const name = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
+  const verdict = await offerToEngine({ url, filename: name, referrer: item.referrer });
   clearTimeout(guard);
 
-  if (!accepted) {
-    noteCapture(url, 'declined or unreachable');
+  if (!verdict.accepted) {
+    noteCapture(url, `declined: ${verdict.reason}`);
     release();
     void flashFailure();
     return;
@@ -1370,6 +1451,7 @@ async function onDetermining(item, suggest) {
   release();
   await dropBrowserCopy(item.id);
   noteCapture(url, 'handed off');
+  await askNowOrLater(verdict, name || url);
   if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
 }
 
@@ -1395,15 +1477,16 @@ chrome.downloads.onCreated.addListener((item) => {
 
   markDecided(item.id);
 
-  void offerToEngine({ url, referrer: item.referrer }).then(async (accepted) => {
-    if (!accepted) {
+  void offerToEngine({ url, referrer: item.referrer }).then(async (verdict) => {
+    if (!verdict.accepted) {
       // Nobody took it. The browser copy was never touched, so it carries on.
-      noteCapture(url, 'declined or unreachable');
+      noteCapture(url, `declined: ${verdict.reason}`);
       void flashFailure();
       return;
     }
     await dropBrowserCopy(item.id);
     noteCapture(url, 'handed off');
+    await askNowOrLater(verdict, url);
     if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
   });
 });
@@ -1439,8 +1522,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ accepted: false, reason: 'rules' });
           return;
         }
-        const accepted = await offerToEngine({ url, filename });
-        sendResponse({ accepted });
+        const verdict = await offerToEngine({ url, filename });
+        if (verdict.accepted) await askNowOrLater(verdict, filename || url);
+        sendResponse({ accepted: verdict.accepted, reason: verdict.reason });
         return;
       }
       if (message.type === 'diagnostics') {
@@ -1518,7 +1602,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'capture-state') {
         const { paused, takeover, holdToCapture } = await chrome.storage.local.get({
           paused: false,
-          takeover: false,
+          takeover: true,
           holdToCapture: false,
         });
         sendResponse({ ok: true, paused, takeover, holdToCapture });
@@ -1575,6 +1659,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // The app cannot open a save dialog: say so instead of letting the
           // user think the toggle is broken.
           noCapture: Boolean(engineMissingCapture),
+          // "It just downloaded in the browser" — this is the answer to why.
+          lastFailure: lastCaptureFailure,
+          lastCapture: recentCaptures[0] || null,
         });
         return;
       }

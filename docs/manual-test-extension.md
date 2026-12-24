@@ -29,7 +29,31 @@ Open the popup. Expected: `engine :5178 · v1.0.2` (port may differ).
 - **No version after the port** → the app answered `/api/stats` but not
   `/api/health`, i.e. an older build. Everything else still works.
 
-### 2. A plain download is captured
+### 2. Click a download link — the extension must **ask you**
+
+This is the check that was failing: the file stayed in the browser and nothing
+asked anything.
+
+Expected now: the browser download is taken away and a notification appears —
+**GetWort — download now?** with three buttons:
+
+| Button | What happens |
+|---|---|
+| **Download now** | the row starts; the file lands in the folder GetWort remembers |
+| **Later** | the row stays paused; the app shows it and you start it whenever |
+| **Cancel** | the row is deleted from GetWort; nothing is downloaded |
+
+If the app is new enough to open its own "where do you want it?" window, that
+window is the question and no notification appears — same three answers.
+
+If **nothing** happens, open the popup: it now prints the last decision, e.g.
+`Last capture 21:04:11: declined: HTTP 404` or `Last refusal: no answer`. That
+line is the whole diagnosis.
+
+**If the popup says `take-over is off`**, that is the cause: the switch is in the
+popup and in Options, and it used to be off by default.
+
+### 2b. A plain download is captured
 
 Click any direct `.zip` or `.pdf` link. Expected: the app opens its save dialog
 (or saves straight away, depending on your setting) and the download appears in

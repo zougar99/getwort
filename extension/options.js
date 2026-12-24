@@ -4,7 +4,7 @@ async function load() {
   const stored = await chrome.storage.local.get({
     port: 5178,
     dir: '',
-    takeover: false,
+    takeover: true,
     interrupt: true,
     minSizeMb: 0,
     extensions: '',
