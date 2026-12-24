@@ -259,7 +259,22 @@ async function refreshCapture() {
       : state.holdToCapture
         ? 'capture only when the bypass key is held'
         : 'take-over is on';
+    // If it is off, the reason is on this line and the fix is one click away.
+    const fix = $('fix-row');
+    if (fix) fix.hidden = Boolean(state.takeover);
   }
+}
+
+const enable = $('enable-capture');
+if (enable) {
+  enable.addEventListener('click', async () => {
+    const reply = await send({ type: 'set-capture', value: true });
+    if (reply && reply.ok) {
+      $('capture').checked = true;
+      await refreshCapture();
+      say('Capture is on — click a download link to test it.');
+    }
+  });
 }
 
 $('capture').addEventListener('change', async (event) => {

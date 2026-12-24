@@ -997,7 +997,19 @@ async function grabLinks(tabId, overrides = {}) {
   return addDownloads(urls, overrides);
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async (details) => {
+  // Versions before 1.9.2 defaulted `takeover` to false *and* wrote it to
+  // storage the moment the options page was saved — so the new default never
+  // reached an existing profile and capture stayed silently off. `settingsVersion`
+  // is written only by this handler, so its absence identifies an old profile.
+  try {
+    const stored = await chrome.storage.local.get(['settingsVersion']);
+    if (!stored.settingsVersion) {
+      await chrome.storage.local.set({ takeover: true, settingsVersion: 2 });
+    }
+  } catch {
+    /* storage can be unavailable during an update */
+  }
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: 'getwort-link',
@@ -1166,18 +1178,24 @@ function isExcluded(url, list) {
  * `fromClick` matters: in "capture only with the key" mode the download hooks stay
  * out of the way entirely, and only a click that held the key is accepted.
  */
-function captureRules(url, size, mime, fromClick = false) {
+/**
+ * The reason a download was left alone, in a word the popup can print.
+ *
+ * A boolean said "no" without saying why, and "why" is the entire difference
+ * between a settings problem and a site the extension cannot see.
+ */
+function captureRefusal(url, size, mime, fromClick = false) {
   const config = cachedSettings;
-  if (config.paused) return false;
-  if (!config.takeover) return false;
-  if (config.holdToCapture && !fromClick) return false;
-  if (!/^https?:/i.test(url)) return false;
-  if (isExcluded(url, config.excludedSites)) return false;
+  if (config.paused) return 'capture is paused';
+  if (!config.takeover) return 'take-over is off';
+  if (config.holdToCapture && !fromClick) return 'needs the bypass key';
+  if (!/^https?:/i.test(url)) return /^blob:/i.test(url) ? 'a blob: download the page made' : 'not a link';
+  if (isExcluded(url, config.excludedSites)) return 'site is excluded';
   const minSize = Number(config.minSizeMb) || 0;
-  if (minSize > 0 && size > 0 && size < minSize * 1024 * 1024) return false;
+  if (minSize > 0 && size > 0 && size < minSize * 1024 * 1024) return `smaller than ${minSize} MB`;
   if (config.extensions) {
     const [entry] = extensionFilter([{ url }], config.extensions);
-    if (!entry) return false;
+    if (!entry) return 'not in the allowed extensions';
   }
   if (config.mimeTypes) {
     const wanted = String(config.mimeTypes)
@@ -1185,12 +1203,15 @@ function captureRules(url, size, mime, fromClick = false) {
       .map((entry) => entry.trim().toLowerCase())
       .filter(Boolean);
     const type = String(mime || '').toLowerCase().split(';')[0].trim();
-    if (wanted.length > 0 && type) {
-      const hit = wanted.some((entry) => type === entry || type.startsWith(entry));
-      if (!hit) return false;
+    if (wanted.length > 0 && type && !wanted.some((entry) => type === entry || type.startsWith(entry))) {
+      return 'not in the allowed types';
     }
   }
-  return true;
+  return '';
+}
+
+function captureRules(url, size, mime, fromClick = false) {
+  return captureRefusal(url, size, mime, fromClick) === '';
 }
 
 /**
@@ -1461,8 +1482,11 @@ async function onDetermining(item, suggest) {
     release();
     return;
   }
-  if (!captureRules(url, size, item.mime)) {
-    noteCapture(url, 'skipped: rules');
+  const refusal = captureRefusal(url, size, item.mime);
+  if (refusal) {
+    lastCaptureFailure = refusal;
+    noteCapture(url, `skipped: ${refusal}`);
+    void chrome.action.setTitle({ title: `GetWort — skipped: ${refusal}` }).catch?.(() => {});
     release();
     return;
   }
@@ -1513,8 +1537,10 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (alreadyDecided(item.id)) return;
-  if (!captureRules(url, size, item.mime)) {
-    noteCapture(url, 'skipped: rules');
+  const refusal = captureRefusal(url, size, item.mime);
+  if (refusal) {
+    lastCaptureFailure = refusal;
+    noteCapture(url, `skipped: ${refusal}`);
     return;
   }
 
@@ -1561,8 +1587,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ accepted: false, reason: 'key' });
           return;
         }
-        if (!captureRules(url, 0, message.mime, true)) {
-          sendResponse({ accepted: false, reason: 'rules' });
+        const refusal = captureRefusal(url, 0, message.mime, true);
+        if (refusal) {
+          lastCaptureFailure = refusal;
+          sendResponse({ accepted: false, reason: refusal });
           return;
         }
         const verdict = await offerToEngine({ url, filename });
@@ -1633,6 +1661,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastFrameCount = 0;
         const added = await grabKind(Number(message.tabId), String(message.kind || 'links'), message.overrides || {});
         sendResponse({ ok: true, added, frames: lastFrameCount });
+        return;
+      }
+      if (message.type === 'set-capture') {
+        // One switch, from the popup, that cannot be mistaken for the pause.
+        const patch = { takeover: Boolean(message.value) };
+        await chrome.storage.local.set(patch);
+        Object.assign(cachedSettings, patch);
+        sendResponse({ ok: true, takeover: patch.takeover });
         return;
       }
       if (message.type === 'pause-capture') {
