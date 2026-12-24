@@ -21,6 +21,10 @@ MIT License — Copyright (c) Prism Download Manager contributors
 | `cookies.ts` — `storeCookiesToAdd`: never re-add `SameSite=Strict` for a cross-site initiator | `cookieHeader(url, initiator)` filters Strict unless the referrer is the download's own scheme+host | `extension/background.js` |
 | `cookies.ts` — path length first (§5.4) | already correct here | `extension/background.js` |
 | `capture.ts` — `lastCapture` diagnostics | `recentCaptures` + `noteCapture()`, readable via the `diagnostics` message | `extension/background.js` |
+| `sniffer.ts` + `media.ts` — `mediaKey` strips fragment and byte-range params | `mediaIdentity()`: one film fetched in ranges is one entry, not twelve; the bigger size wins | `extension/background.js` |
+| `media.ts` — `totalSize` from `content-range` | `totalSizeOf()`: `bytes 0-1023/5242880` is a 5 MB film, not 1 KB | `extension/background.js` |
+| `media.ts` — `classifyMedia` falls back to the extension | `.mp4` served as `application/octet-stream` was invisible to the sniffer | `extension/background.js` |
+| `popup.ts` — connection chip carries the app version | popup shows `engine :5178 · v1.6.0`, so a stale app next to a new extension is visible | `extension/background.js`, `popup.js` |
 | `native.ts` — the host **starts the app** and waits | `find_or_start()`: launch next to the host, poll `/api/health` for 5 s | `engine/src/native.rs` |
 | `ipc.json` discovery | `<data>/ipc.json` written at bind, read first, proved before trusted | `engine/src/lib.rs`, `native.rs` |
 | plugin `single-instance` | `InstanceLock` on `<data>/engine.lock` — no new dependency, so no `Cargo.lock` change | `engine/src/lib.rs` |

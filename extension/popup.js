@@ -37,7 +37,7 @@ async function refresh() {
     say('Open the options page → Pairing and paste the code from Settings → Browser integration.');
     return false;
   }
-  status(`engine :${result.port}`, true);
+  status(`engine :${result.port}${result.version ? ` · v${result.version}` : ''}`, true);
   // `/api/stats` answers `{ stats, history, uptime }` — the counters live one
   // level down, which is exactly why the popup used to show three zeros.
   const summary = (result.summary && result.summary.stats) || {};

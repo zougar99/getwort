@@ -533,13 +533,56 @@ async function listMedia(tabId) {
 async function rememberMedia(tabId, entry) {
   if (!chrome.storage.session) return;
   const list = await listMedia(tabId);
-  if (list.some((item) => item.url === entry.url)) return;
-  const next = [entry, ...list].slice(0, 30);
+  const identity = entry.key || mediaIdentity(entry.url);
+  // Same film, another range: replace the weaker entry instead of adding one.
+  const before = list.filter((item) => (item.key || mediaIdentity(item.url)) !== identity);
+  if (before.length !== list.length) {
+    const previous = list.find((item) => (item.key || mediaIdentity(item.url)) === identity);
+    if (previous && (previous.size || 0) >= (entry.size || 0)) return;
+  }
+  const next = [{ ...entry, key: identity }, ...before].slice(0, 30);
   try {
     await chrome.storage.session.set({ [mediaKey(tabId)]: next });
   } catch {
     /* session storage can be unavailable in private windows */
   }
+}
+
+/**
+ * Identity of a media resource.
+ *
+ * A player fetches one file in byte ranges and with cache-busting parameters, so
+ * the same film arrives as a dozen URLs. Prism normalises before it dedupes; the
+ * parameters below are the ones that only ever name a range or a moment.
+ */
+function mediaIdentity(url) {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    for (const name of ['range', 'bytes', 'rn', 'rbuf', 'bytestart', 'byteend', '_']) {
+      parsed.searchParams.delete(name);
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+/** Extensions that are media whatever the server called them. */
+const MEDIA_EXTENSION = /\.(mp4|m4v|webm|mkv|mov|avi|m4a|mp3|aac|opus|ogg|flac|wav)([?#]|$)/i;
+
+/**
+ * The size of the whole thing, not of the chunk we happened to see.
+ * `content-range: bytes 0-1023/5242880` carries the total after the slash; a
+ * bare `content-length` on a ranged response is 1 KB for a 5 MB film.
+ */
+function totalSizeOf(contentLength, contentRange) {
+  if (contentRange) {
+    const after = String(contentRange).split('/').pop().trim();
+    if (/^\d+$/.test(after)) return Number(after);
+  }
+  const length = Number(contentLength) || 0;
+  return length > 0 ? length : 0;
 }
 
 function sniff(details) {
@@ -555,16 +598,26 @@ function sniff(details) {
   }
   if (IGNORED_HOSTS.test(host)) return;
 
-  const type = headerValue(details.responseHeaders, 'content-type');
-  const length = Number(headerValue(details.responseHeaders, 'content-length')) || 0;
+  // A redirect or an error is not media: only a 2xx has a body worth keeping.
+  if (details.statusCode && (details.statusCode < 200 || details.statusCode >= 300)) return;
+
+  const type = headerValue(details.responseHeaders, 'content-type') || '';
+  const length = totalSizeOf(
+    headerValue(details.responseHeaders, 'content-length'),
+    headerValue(details.responseHeaders, 'content-range'),
+  );
   const manifest = MANIFEST_PATTERN.test(url);
   if (!manifest) {
     if (SEGMENT_PATTERN.test(url)) return;
-    if (!MEDIA_TYPE.test(type)) return;
+    // MIME first, then the name: plenty of servers call an .mp4
+    // `application/octet-stream`, and those were invisible to the sniffer.
+    const looksMedia = MEDIA_TYPE.test(type) || MEDIA_EXTENSION.test(url);
+    if (!looksMedia) return;
     if (length > 0 && length < MEDIA_MIN_BYTES) return;
   }
   void rememberMedia(details.tabId, {
     url,
+    key: mediaIdentity(url),
     kind: /\.mpd([?#]|$)/i.test(url) ? 'dash' : /\.m3u8([?#]|$)/i.test(url) ? 'hls' : 'file',
     type,
     size: length,
@@ -1316,8 +1369,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             summary = null;
           }
         }
-        const { unauthorized } = await chrome.storage.local.get({ unauthorized: false });
-        sendResponse({ ok: port > 0, port, summary, unauthorized: Boolean(unauthorized) });
+        const { unauthorized, engineVersion } = await chrome.storage.local.get({
+          unauthorized: false,
+          engineVersion: '',
+        });
+        // The version comes with the health answer already; the popup shows it so
+        // an old app and a new extension are visible without reading a log.
+        sendResponse({
+          ok: port > 0,
+          port,
+          summary,
+          unauthorized: Boolean(unauthorized),
+          version: engineVersion || '',
+        });
         return;
       }
       if (message.type === 'pair') {
