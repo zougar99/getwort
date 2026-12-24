@@ -1741,8 +1741,14 @@ async fn capture_download(
     let sent_headers = record.headers.is_some();
     let (free, total) = crate::config::disk_space(&dir);
     let remembered = shared.settings().category_dirs.get(&category).cloned();
+    // The three answers the save dialog can give. "pending" means a row exists
+    // and the decision has not been taken yet: start now, keep it for later, or
+    // cancel. The extension only needs to know that the link is owned — it is
+    // told "cancel" only when the engine refuses it outright.
     Ok(Json(json!({
         "download": record,
+        "decision": "pending",
+        "choices": ["now", "later", "cancel"],
         "dir": dir,
         "free": free,
         "total": total,

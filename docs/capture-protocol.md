@@ -9,22 +9,16 @@ restated, and §7 is what GetWort would have to add.
 
 ## 1. What happens on a click, today
 
-Two hooks can see a download: a content script that stops the click before the
-browser starts one (`extension/clickguard.js`), and `chrome.downloads.onCreated`
-(`extension/background.js:1053`). The second one is the fallback, and it runs in
-this order:
+Two hooks can see a download:
 
-```
-chrome.downloads.onCreated
-  ├─ 1059  chrome.downloads.cancel(item.id)      ← the browser copy is killed FIRST
-  ├─ 1060  markDecided(item.id)
-  └─ 1063  offerToEngine({ url, referrer })       ← …then the app is asked
-             │
-             ├─ 111  GET  /api/health           (probe, 900 ms timeout)
-             └─ 962  POST /api/capture   or   POST /api/downloads
-```
+* **Chromium** — `chrome.downloads.onDeterminingFilename` holds the download
+  (`suggest()` is delayed) and calls `onDetermining` (`background.js:1012`).
+  This path already does the right thing: **ask, then cancel**.
+* **Firefox** — no `onDeterminingFilename`, so `chrome.downloads.onCreated`
+  (`background.js:1053`) reacts to a download that has already started. This
+  path used to **cancel first, then ask**.
 
-The payload is one of exactly two shapes (`background.js:962-989`):
+Both end in `offerToEngine` (`:962`), whose payload is one of two shapes:
 
 ```jsonc
 // askWhereToSave is on (default): create the row paused, let the app ask
@@ -39,12 +33,17 @@ The payload is one of exactly two shapes (`background.js:962-989`):
   "headers": { … } }
 ```
 
-`offerToEngine` returns a **boolean**: `Boolean(response && response.ok)`
-(`:985`). That is the whole vocabulary.
+`POST /api/capture` now answers with the decision it is about to take:
 
-* `true` → the browser copy is dropped (`dropBrowserCopy`, `:991`).
-* `false` / timeout / connection refused → the extension hands the download back
-  to the browser with `chrome.downloads.download()`.
+```jsonc
+{ "download": { … }, "decision": "pending", "choices": ["now", "later", "cancel"],
+  "dir": "D:\\Downloads", "free": 123, "total": 456, "remembered": null,
+  "headers": true, "downloads": [ … ] }
+```
+
+`"pending"` means a row exists and the dialog has not answered yet. A plain
+`"cancel"` means the engine refuses the link outright — the extension treats it
+as not accepted and leaves the browser's own copy alone.
 
 ## 2. What the app does with it
 
@@ -79,21 +78,27 @@ The important part is not the list — it is what the app does with `download`:
 
 ## 4. The decision: now / later / cancel
 
-| decision | Prism | GetWort today |
+The three answers already exist — in the app, not on the wire
+(`web/src/components/SaveDialog.tsx:139-155`):
+
+| answer | button | what happens |
 |---|---|---|
-| **now** | dialog → OK | ✅ `/api/downloads` `start:true`, or `/api/capture` + save dialog |
-| **later** | dialog → *Download Later* → queued, zero bytes | ❌ nothing ever puts a clicked link into `Queued`; the click either starts or is refused |
-| **cancel** | dialog → *Cancel* → the extension keeps its own copy | ❌ no such answer exists; the extension killed the browser copy **before** asking (`:1059`) |
+| **now** | *Start download* | `save(true)` → the row starts |
+| **later** | *Download later* | `save(false)` → `Status::Queued`, zero bytes |
+| **cancel** | *Cancel* | `cancelCapture(id)` → the row is dropped |
 
-### The ordering defect this exposes
+So the gap was never the vocabulary. It was **who owns the download while the
+question is open**.
 
-GetWort asks *after* cancelling. So every path where the app cannot answer —
-not running, port blocked, 1.2 s timeout, dialog dismissed, user pressed Cancel —
-ends with **both** copies gone: the browser's was cancelled at `:1059`, and the
-app never created a row.
+### The ordering defect (fixed in this branch)
 
-Prism asks first and cancels second. That single ordering choice is why
-"download later / cancel" is even expressible there.
+The Firefox path cancelled the browser copy first and, if the engine did not
+answer, re-issued `chrome.downloads.download(url)`. That round trip loses
+**cookies, Referer and any POST body**, so a download behind a login failed on
+the retry; and if the app was closed there was no copy left at all.
+
+It now asks first and cancels second, inside the existing 1.2 s budget: no
+answer means the browser's copy simply keeps running, untouched.
 
 ## 5. What the extension never sends, although the engine supports it
 
@@ -152,7 +157,9 @@ machine.
 
 ---
 
-**Status of this document:** a design note, not a fix. None of §7 is implemented.
-It was written while the application could not be built or run in this
-environment (no Rust toolchain, GitHub Actions blocked by account billing), so
-nothing here has been executed.
+**Status of this document:** §7 is implemented only in the parts that live in
+the extension and in the capture response — and none of it has been executed.
+The environment has no Rust toolchain and GitHub Actions is blocked by account
+billing, so `api.rs` is syntax-checked only (tree-sitter) and the extension is
+`node --check`ed only. The native-host auto-launch (§6.1) and the discovery
+change (§6.3) are not implemented.

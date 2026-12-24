@@ -982,7 +982,13 @@ async function offerToEngine({ url, filename, referrer }) {
         signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
       },
     );
-    return Boolean(response && response.ok);
+    if (!response || !response.ok) return false;
+    // The app answers with the decision it took for this link:
+    //   "pending" — a row exists, the save dialog decides now/later/cancel
+    //   "cancel"  — it refuses outright, so the browser keeps its own copy
+    const verdict = await response.json().catch(() => null);
+    if (verdict && verdict.decision === 'cancel') return false;
+    return true;
   } catch {
     return false;
   }
@@ -1049,38 +1055,33 @@ async function onDetermining(item, suggest) {
   if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
 }
 
-/** Firefox: the download already started, so cancel it right away. */
+/**
+ * Firefox: `onDeterminingFilename` does not exist, so the download has already
+ * started by the time we see it. Ask first and cancel second — the same order
+ * the Chromium path uses.
+ *
+ * Cancelling first and re-issuing `downloads.download(url)` on failure lost the
+ * session: cookies, Referer and any POST body do not survive that round trip, so
+ * a download behind a login failed on the retry — and with the engine closed,
+ * both copies were gone. Waiting out the (bounded) capture timeout instead
+ * means the browser copy simply keeps running when nobody answers.
+ */
 chrome.downloads.onCreated.addListener((item) => {
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (alreadyDecided(item.id) || !captureRules(url, size, item.mime)) return;
 
-  // Cancel first, decide after: every awaited millisecond is a byte on disk.
-  const cancelled = chrome.downloads.cancel(item.id).catch(() => {});
   markDecided(item.id);
 
-  void cancelled
-    .then(() => offerToEngine({ url, referrer: item.referrer }))
-    .then(async (accepted) => {
-      if (accepted) {
-        if (cachedSettings.interrupt) {
-          try {
-            await chrome.downloads.erase({ id: item.id });
-          } catch {
-            /* ignore */
-          }
-        }
-        if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
-        return;
-      }
-      // Fail open: the engine said no, so give the download back to the browser.
+  void offerToEngine({ url, referrer: item.referrer }).then(async (accepted) => {
+    if (!accepted) {
+      // Nobody took it. The browser copy was never touched, so it carries on.
       void flashFailure();
-      try {
-        await chrome.downloads.download({ url, conflictAction: 'uniquify' });
-      } catch {
-        /* the browser may refuse; the user can click again */
-      }
-    });
+      return;
+    }
+    await dropBrowserCopy(item.id);
+    if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
+  });
 });
 
 // Chromium-only API (Firefox has no equivalent, hence the property lookup rather
