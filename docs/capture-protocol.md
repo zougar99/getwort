@@ -124,7 +124,11 @@ answer means the browser's copy simply keeps running, untouched.
 5. **`batch` / `video` / `probeVideo`** messages, mapped onto the routes that
    already exist.
 6. **Single-instance plugin**, so a second launch forwards to the running window
-   instead of racing for the port.
+   instead of racing for the port. Not applied here: `tauri-plugin-single-instance`
+   is a new dependency, which forces a `Cargo.lock` update that cannot be
+   generated offline, and `ci.yml` builds with `--locked` — so adding it blind
+   would break the next build. It is a three-line change once a toolchain can
+   refresh the lock.
 
 ## 7. The smallest change that gives the three decisions
 
