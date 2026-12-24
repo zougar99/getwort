@@ -18,6 +18,11 @@ path = "src/main.rs"
 name = "getwort"
 path = "src/bin/getwort.rs"
 
+[features]
+# Opt-in probes for the security audit. Never on by default: these assert that
+# an unauthenticated local caller is refused, which is false while F-20 is open.
+open-test = []
+
 [dev-dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
