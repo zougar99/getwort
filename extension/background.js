@@ -1428,6 +1428,10 @@ async function onDetermining(item, suggest) {
 
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
+  if (alreadyDecided(item.id)) {
+    release();
+    return;
+  }
   if (!captureRules(url, size, item.mime)) {
     noteCapture(url, 'skipped: rules');
     release();
@@ -1448,7 +1452,11 @@ async function onDetermining(item, suggest) {
     void flashFailure();
     return;
   }
-  release();
+  // Taking it over means the browser writes nothing: cancel the item and never
+  // call suggest(), which is precisely the signal to go ahead with its own copy.
+  // The old order released first and cancelled second, so the browser could
+  // start — and sometimes finish — before the cancel landed.
+  settled = true;
   await dropBrowserCopy(item.id);
   noteCapture(url, 'handed off');
   await askNowOrLater(verdict, name || url);
@@ -1466,7 +1474,13 @@ async function onDetermining(item, suggest) {
  * both copies were gone. Waiting out the (bounded) capture timeout instead
  * means the browser copy simply keeps running when nobody answers.
  */
-chrome.downloads.onCreated.addListener((item) => {
+/**
+ * Registered **only** where `onDeterminingFilename` does not exist. Chromium
+ * fires both events, so an unconditional listener offered every download to the
+ * engine twice and created two rows for it.
+ */
+const createdHook = chrome.downloads.onCreated;
+if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addListener((item) => {
   const url = item.finalUrl || item.url;
   const size = item.fileSize > 0 ? item.fileSize : item.totalBytes;
   if (alreadyDecided(item.id)) return;
