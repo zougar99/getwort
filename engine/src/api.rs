@@ -113,9 +113,13 @@ fn apply_cors(headers: &mut axum::http::HeaderMap, origin: &str) {
         header::ACCESS_CONTROL_ALLOW_METHODS,
         header::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
     );
+    // `authorization` has to be listed: the extension sends the paired token as
+    // `Authorization: Bearer …`, which is not a CORS-safelisted header, so the
+    // browser preflight asks for it. Omitting it made every call fail with a
+    // CORS error the moment a token was set in Settings -> Security.
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        header::HeaderValue::from_static("content-type"),
+        header::HeaderValue::from_static("content-type, authorization"),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
