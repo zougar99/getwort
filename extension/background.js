@@ -147,6 +147,11 @@ async function discoverPort({ force = false } = {}) {
 
   if (found) {
     cachedPort = found;
+    // A new port may be a new app: forget what the old one could not do.
+    if (force) {
+      engineMissingCapture = false;
+      void chrome.storage.local.set({ engineNoCapture: false });
+    }
     const patch = { port: found };
     if (hit && hit.health.version) patch.engineVersion = hit.health.version;
     // Remember whether the engine wants a token, so the options page can say so
@@ -187,6 +192,15 @@ function classifyDisconnect(message) {
   }
   return { state: 'error', reason: text, hint: 'Check the app log.' };
 }
+
+/**
+ * `null` = not read yet, `true` = the running app answers 404 on `/api/capture`.
+ *
+ * The published app (v1.0.2) has no such route: it exposes `/api/downloads` and
+ * nothing else for starting one. Without this the extension would ask for a
+ * dialog that cannot open and give every download back to the browser.
+ */
+let engineMissingCapture = null;
 
 /** The bearer token obtained by pairing, if the user paired this browser. */
 async function pairedToken() {
@@ -1190,19 +1204,30 @@ async function offerToEngine({ url, filename, referrer }) {
   // Two ways in, and the app decides which: `/api/capture` creates the row
   // Paused and opens the "where do you want it?" dialog (Prism's behaviour),
   // while `/api/downloads` queues it with the remembered folder and no questions.
+  // An app older than this extension has no `/api/capture` and no save dialog:
+  // it answers 404. Remembered on the first miss, so the fallback costs one
+  // round-trip once and never again — and cleared by `discover`.
+  if (engineMissingCapture === null) {
+    const stored = await chrome.storage.local.get({ engineNoCapture: false });
+    engineMissingCapture = Boolean(stored.engineNoCapture);
+  }
   const ask =
-    typeof engineCapture.askWhereToSave === 'boolean'
+    !engineMissingCapture &&
+    (typeof engineCapture.askWhereToSave === 'boolean'
       ? engineCapture.askWhereToSave
-      : cachedSettings.askWhereToSave !== false;
-  const payload = ask
-    ? { url, start: false }
-    : { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
+      : cachedSettings.askWhereToSave !== false);
+  const queued = () => ({
+    urls: [url],
+    start: true,
+    priority: Number(cachedSettings.priority) || 1,
+  });
+  const payload = ask ? { url, start: false } : queued();
   if (!ask && cachedSettings.dir) payload.dir = cachedSettings.dir;
   if (filename) payload.fileName = filename;
   const headers = await requestHeadersFor(url, referrer);
-  if (headers) payload.headers = headers;
+  let response;
   try {
-    const response = await engineFetch(
+    response = await engineFetch(
       { port: cachedPort || DEFAULT_PORT, notify: false },
       ask ? '/api/capture' : '/api/downloads',
       {
@@ -1212,6 +1237,26 @@ async function offerToEngine({ url, filename, referrer }) {
         signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
       },
     );
+    if (ask && response && response.status === 404) {
+      // The installed app predates the dialog. Queue it the old way rather than
+      // handing the download back to the browser.
+      engineMissingCapture = true;
+      void chrome.storage.local.set({ engineNoCapture: true });
+      const plain = queued();
+      if (cachedSettings.dir) plain.dir = cachedSettings.dir;
+      if (filename) plain.fileName = filename;
+      if (headers) plain.headers = headers;
+      response = await engineFetch(
+        { port: cachedPort || DEFAULT_PORT, notify: false },
+        '/api/downloads',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(plain),
+          signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
+        },
+      );
+    }
     if (!response || !response.ok) return false;
     // The app answers with the decision it took for this link:
     //   "pending" — a row exists, the save dialog decides now/later/cancel
@@ -1245,6 +1290,14 @@ async function videoEngine(url, mode) {
         signal: AbortSignal.timeout(180000),
       },
     );
+    if (response && response.status === 404) {
+      // v1.0.2, the published build, has no `/api/video/add` at all.
+      notify(
+        'GetWort',
+        'This GetWort is older than the extension: video resolution needs a newer app. The stream list in the popup still works.',
+      );
+      return;
+    }
     if (!response || !response.ok) {
       const detail = response ? await response.text().catch(() => '') : '';
       notify('GetWort', `The video engine refused it${detail ? `: ${detail.slice(0, 140)}` : ''}`);
@@ -1519,6 +1572,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           version: engineVersion || '',
           state,
           hint: state === 'connected' ? '' : classifyDisconnect(lastConnectError || 'did not answer').hint,
+          // The app cannot open a save dialog: say so instead of letting the
+          // user think the toggle is broken.
+          noCapture: Boolean(engineMissingCapture),
         });
         return;
       }

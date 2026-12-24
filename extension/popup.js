@@ -40,6 +40,11 @@ async function refresh() {
     return false;
   }
   status(`engine :${result.port}${result.version ? ` · v${result.version}` : ''}`, true);
+  if (result.noCapture) {
+    // One sentence, because the alternative is a user toggling a setting that
+    // this app version cannot honour.
+    say('This app is older than the extension: downloads queue straight to your folder — it has no save dialog.');
+  }
   // `/api/stats` answers `{ stats, history, uptime }` — the counters live one
   // level down, which is exactly why the popup used to show three zeros.
   const summary = (result.summary && result.summary.stats) || {};
