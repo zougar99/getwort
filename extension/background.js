@@ -825,6 +825,21 @@ chrome.runtime.onInstalled.addListener(() => {
       title: 'Send the streams this page plays to GetWort',
       contexts: ['page'],
     });
+    // The plain HTTP path cannot finish an HLS/DASH page: yt-dlp merges the
+    // formats and picks the audio. Two entries, because "video" and "mp3" are
+    // the two things anyone asks for.
+    chrome.contextMenus.create({
+      id: 'getwort-video-engine',
+      title: 'Download with the video engine (yt-dlp)',
+      contexts: ['page', 'video', 'audio', 'link'],
+    });
+    chrome.contextMenus.create({
+      id: 'getwort-audio-engine',
+      // Not MP3: the engine takes the best audio-only stream as it is. Promising
+      // a transcode it does not do would be a lie in a menu.
+      title: 'Download only the audio (yt-dlp)',
+      contexts: ['page', 'video', 'audio', 'link'],
+    });
   });
   chrome.alarms.create('getwort-badge', { periodInMinutes: 1 });
   void refreshBadge();
@@ -858,6 +873,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     const kinds = { 'getwort-grab': 'links', 'getwort-images': 'images', 'getwort-videos': 'videos', 'getwort-streams': 'streams' };
     if (kinds[info.menuItemId] && tab && tab.id) {
       await grabKind(tab.id, kinds[info.menuItemId]);
+      return;
+    }
+    const engineMode = { 'getwort-video-engine': 'video', 'getwort-audio-engine': 'audio' }[info.menuItemId];
+    if (engineMode) {
+      const target = info.linkUrl || info.srcUrl || info.pageUrl || (tab && tab.url);
+      if (!target || !/^https?:/i.test(target)) return;
+      void videoEngine(target, engineMode);
       return;
     }
     const url = info.linkUrl || info.srcUrl || info.selectionText || info.pageUrl || (tab && tab.url);
@@ -991,6 +1013,38 @@ async function offerToEngine({ url, filename, referrer }) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Hand a page to the engine's yt-dlp path.
+ *
+ * Sniffing a manifest tells you where the bytes are, not how to get a usable
+ * file: HLS/DASH need formats merged and audio picked. That is what yt-dlp does,
+ * and it is slow on purpose (probe, then resolve), so this never sits in a
+ * capture hook — it runs on its own and reports through a notification.
+ */
+async function videoEngine(url, mode) {
+  notify('GetWort', mode === 'audio' ? 'Resolving the audio…' : 'Resolving the video…');
+  try {
+    const response = await engineFetch(
+      { notify: false },
+      '/api/video/add',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, mode }),
+        signal: AbortSignal.timeout(180000),
+      },
+    );
+    if (!response || !response.ok) {
+      const detail = response ? await response.text().catch(() => '') : '';
+      notify('GetWort', `The video engine refused it${detail ? `: ${detail.slice(0, 140)}` : ''}`);
+      return;
+    }
+    notify('GetWort', 'Added by the video engine');
+  } catch (error) {
+    notify('GetWort', `The video engine failed: ${String((error && error.message) || error)}`);
   }
 }
 
