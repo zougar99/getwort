@@ -104,8 +104,8 @@ async function startEngine(mode, port) {
 }
 
 // --------------------------------------------------------------- fake chrome
-function makeChrome({ chromium = true } = {}) {
-  const calls = { cancel: [], suggest: [], notifications: [] };
+function makeChrome({ chromium = true, firefox = false } = {}) {
+  const calls = { cancel: [], suggest: [], notifications: [], windows: [] };
   const storage = () => {
     const data = new Map();
     const area = {
@@ -175,7 +175,10 @@ function makeChrome({ chromium = true } = {}) {
       id: 'getwort-test-extension',
       lastError: undefined,
       getManifest: () => ({ version: '1.9.3' }),
-      getURL: (path) => `chrome-extension://getwort-test-extension/${path}`,
+      getURL: (path) =>
+        firefox
+          ? `moz-extension://test-uuid/${path}`
+          : `chrome-extension://getwort-test-extension/${path}`,
       connectNative: () => {
         throw new Error('native messaging unavailable');
       },
@@ -232,10 +235,16 @@ function makeChrome({ chromium = true } = {}) {
       onChanged: hook('cookies.onChanged'),
     },
     scripting: { executeScript: () => Promise.resolve([]) },
+    windows: {
+      create: (options) => {
+        calls.windows.push(options);
+        return Promise.resolve({ id: 1 });
+      },
+      onFocusChanged: hook('windows.onFocusChanged'),
+    },
     alarms: { create: () => {}, clear: () => Promise.resolve(true), onAlarm: hook('alarms.onAlarm') },
     commands: { onCommand: hook('commands.onCommand') },
     idle: { onStateChanged: hook('idle.onStateChanged'), setDetectionInterval: () => {} },
-    windows: { onFocusChanged: hook('windows.onFocusChanged') },
   };
 
   return { chrome, calls, listeners };
@@ -496,6 +505,63 @@ async function offlineCase() {
   );
 }
 
+async function firefoxCase() {
+  console.log('\n— Firefox: cancelled before the first byte, and asked in a window —');
+  const { engine, mock } = await boot({ mode: 'legacy', port: 5195, firefox: true, chromium: false });
+  // `listenForMedia` registers on this event too; the capture hook is the one
+  // that talks about files.
+  const all = mock.listeners.get('webRequest.onHeadersReceived') || [];
+  const blocking = all.find((fn) => String(fn).includes('looksLikeFile'));
+  eq(Boolean(blocking), true, 'the blocking capture listener is registered');
+  if (!blocking) {
+    engine.server.close();
+    return;
+  }
+  const answer = await blocking({
+    url: 'https://example.com/file.zip',
+    tabId: 3,
+    type: 'main_frame',
+    responseHeaders: [
+      { name: 'content-disposition', value: 'attachment; filename="file.zip"' },
+      { name: 'content-type', value: 'application/zip' },
+    ],
+  });
+  await sleep(300);
+  eq(answer, { cancel: true }, 'the download is cancelled before it starts');
+  const queued = engine.log.filter(
+    (entry) => entry.method === 'POST' && entry.url === '/api/downloads',
+  );
+  eq(queued.length, 1, 'and the row exists in the app');
+  if (process.env.DEBUG_FIREFOX) {
+    console.log('       engine log:', JSON.stringify(engine.log));
+    console.log('       windows:', JSON.stringify(mock.calls.windows));
+  }
+  eq(mock.calls.notifications.length, 0, 'no notification (Firefox has no buttons)');
+  eq(mock.calls.windows.length, 1, 'a window asks instead');
+  eq(
+    mock.calls.windows[0] ? mock.calls.windows[0].url.includes('ask.html?id=') : false,
+    true,
+    'and it carries the row id',
+  );
+
+  // the window's "Download now"
+  const onMessage = mock.listeners.get('runtime.onMessage')[0];
+  const url = mock.calls.windows[0] ? mock.calls.windows[0].url : '';
+  const id = decodeURIComponent((/id=([^&]+)/.exec(url) || [])[1] || '');
+  if (onMessage && id) {
+    // The sender guard is on: a message must come from this extension.
+    onMessage(
+      { type: 'answer-download', id, choice: 'now' },
+      { id: 'getwort-test-extension' },
+      () => {},
+    );
+    await sleep(300);
+    const start = engine.log.find((entry) => entry.method === 'POST' && /\/action$/.test(entry.url));
+    eq(Boolean(start), true, '"Download now" in the window starts the row');
+  }
+  engine.server.close();
+}
+
 async function offCase() {
   console.log('\n— capture off: the browser keeps the file, and it says why —');
   const { engine, mock } = await boot({
@@ -557,6 +623,7 @@ async function offCase() {
 }
 
 await legacyCase();
+await firefoxCase();
 await modernCase();
 await twiceCase();
 await offCase();
