@@ -143,9 +143,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install tauri-cli --version "^2" --locked
+      # `tauri.conf.json` runs `npm run build` before compiling, so the UI in the
+      # installer is always the current one. That needs node and node_modules on
+      # this runner — without them the build dies 20 s in with "tsc: not found".
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
       - name: cargo tauri build
         shell: bash
         run: cargo tauri build 2>&1 | tee build.log
+      - name: Annotate the failure (a dispatch run has no pull request to comment on)
+        if: failure()
+        shell: bash
+        run: |
+          if [ -s build.log ]; then
+            grep -nE "^error|error\[|^ *--> |failed to|cannot find|not found" build.log | head -20 |
+              while IFS= read -r line; do echo "::error::$line"; done
+          else
+            echo "::error::no build.log was written"
+          fi
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: bash
