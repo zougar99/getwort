@@ -248,6 +248,7 @@ async function boot(options) {
   const engine = await startEngine(options.mode, port);
   const mock = makeChrome(options);
   await mock.chrome.storage.local.set({ port });
+  if (options.settings) await mock.chrome.storage.local.set(options.settings);
   const seen = [];
   const tracedFetch = (input, init) => {
     seen.push(String(input));
@@ -495,9 +496,70 @@ async function offlineCase() {
   );
 }
 
+async function offCase() {
+  console.log('\n— capture off: the browser keeps the file, and it says why —');
+  const { engine, mock } = await boot({
+    mode: 'legacy',
+    port: 5194,
+    settings: { takeover: false, settingsVersion: 2 },
+  });
+  const item = {
+    id: 46,
+    url: 'https://example.com/off.zip',
+    finalUrl: 'https://example.com/off.zip',
+    filename: 'off.zip',
+    fileSize: 1024,
+    totalBytes: 1024,
+    mime: 'application/zip',
+    referrer: '',
+  };
+  let suggested = 0;
+  mock.listeners.get('downloads.onDeterminingFilename')[0](item, () => {
+    suggested += 1;
+  });
+  await sleep(400);
+
+  eq(mock.calls.cancel.length, 0, 'nothing is taken over');
+  eq(suggested, 1, 'the browser proceeds');
+  const skips = mock.calls.notifications.filter((entry) =>
+    String(entry.options.title || '').startsWith('GetWort did not take'),
+  );
+  eq(skips.length, 1, 'a skip is explained out loud');
+  eq(
+    skips[0] ? skips[0].options.message.includes('take-over is off') : false,
+    true,
+    'and the message names the reason',
+  );
+  eq(
+    skips[0] ? skips[0].options.buttons.map((button) => button.title) : [],
+    ['Turn capture on'],
+    'with the one button that fixes it',
+  );
+
+  // and that button works
+  const onButton = mock.listeners.get('notifications.onButtonClicked')[0];
+  if (onButton && skips[0]) {
+    onButton(skips[0].id, 0);
+    await sleep(300);
+    const stored = await mock.chrome.storage.local.get(['takeover']);
+    eq(stored.takeover, true, 'pressing it turns capture on');
+    mock.listeners.get('downloads.onDeterminingFilename')[0](
+      { ...item, id: 47, url: 'https://example.com/retry.zip', finalUrl: 'https://example.com/retry.zip' },
+      () => {},
+    );
+    await sleep(600);
+    const queued = engine.log.filter(
+      (entry) => entry.method === 'POST' && entry.url === '/api/downloads',
+    );
+    eq(queued.length, 1, 'the next download is taken over');
+  }
+  engine.server.close();
+}
+
 await legacyCase();
 await modernCase();
 await twiceCase();
+await offCase();
 await offlineCase();
 
 console.log(`\n${passed} passed, ${failed} failed`);

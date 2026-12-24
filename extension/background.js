@@ -821,6 +821,14 @@ async function flashFailure() {
 async function refreshBadge() {
   try {
     const config = await getSettings();
+    if (!config.takeover) {
+      // A badge that says nothing while capture is off is how a working
+      // extension looks broken. This one says why, on every tab.
+      await chrome.action.setBadgeBackgroundColor({ color: '#6b7280' });
+      await chrome.action.setBadgeText({ text: 'off' });
+      await chrome.action.setTitle({ title: 'GetWort — capture is off (click the icon)' });
+      return;
+    }
     const state = await engineFetch(config, '/api/downloads').then((r) => r.json());
     const active = (state.downloads || []).filter(
       (item) => item.status === 'downloading' || item.status === 'probing',
@@ -1408,6 +1416,52 @@ let lastCaptureFailure = '';
 const ASK_KEY = 'ask:';
 
 /**
+ * Say out loud why a download was left alone.
+ *
+ * A hint at the bottom of a popup nobody opened is not an explanation. Once per
+ * ten minutes, the skip becomes a notification with the answer and, when the
+ * answer is a setting, the button that fixes it.
+ */
+let lastSkipNotice = 0;
+
+async function explainSkip(refusal, url) {
+  const now = Date.now();
+  if (now - lastSkipNotice < 10 * 60_000) return;
+  lastSkipNotice = now;
+  if (!chrome.notifications) return;
+  const fixable = ['take-over is off', 'capture is paused', 'needs the bypass key'].includes(refusal);
+  const where = (() => {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      return 'a page';
+    }
+  })();
+  try {
+    await chrome.notifications.create(`skip:${now}`, {
+      type: 'basic',
+      iconUrl: 'icons/128.png',
+      title: 'GetWort did not take that download',
+      message: `${where}: ${refusal}.`,
+      buttons: fixable ? [{ title: 'Turn capture on' }] : [],
+      requireInteraction: false,
+      priority: 1,
+    });
+  } catch {
+    /* notifications are optional */
+  }
+}
+
+/** The same button, from the notification instead of the popup. */
+async function enableCapture() {
+  await chrome.storage.local.set({ takeover: true, paused: false, holdToCapture: false });
+  cachedSettings.takeover = true;
+  cachedSettings.paused = false;
+  cachedSettings.holdToCapture = false;
+  void refreshBadge();
+}
+
+/**
  * Now, later, or not at all — asked by the extension when the app cannot ask.
  *
  * The newer app opens its own dialog (it answers `/api/capture`); the published
@@ -1438,6 +1492,15 @@ async function askNowOrLater(verdict, label) {
 
 if (chrome.notifications && chrome.notifications.onButtonClicked) {
   chrome.notifications.onButtonClicked.addListener(async (notificationId, index) => {
+    if (String(notificationId).startsWith('skip:')) {
+      if (index === 0) await enableCapture();
+      try {
+        await chrome.notifications.clear(notificationId);
+      } catch {
+        /* already gone */
+      }
+      return;
+    }
     if (!String(notificationId).startsWith(ASK_KEY)) return;
     const id = String(notificationId).slice(ASK_KEY.length);
     try {
@@ -1486,8 +1549,12 @@ async function onDetermining(item, suggest) {
   if (refusal) {
     lastCaptureFailure = refusal;
     noteCapture(url, `skipped: ${refusal}`);
-    void chrome.action.setTitle({ title: `GetWort — skipped: ${refusal}` }).catch?.(() => {});
+    // Release first: the browser must never be held up by our own bookkeeping.
     release();
+    void chrome.action
+      .setTitle({ title: `GetWort — skipped: ${refusal}` })
+      .catch(() => {});
+    void explainSkip(refusal, url);
     return;
   }
 
@@ -1541,6 +1608,7 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
   if (refusal) {
     lastCaptureFailure = refusal;
     noteCapture(url, `skipped: ${refusal}`);
+    void explainSkip(refusal, url);
     return;
   }
 
