@@ -149,7 +149,15 @@ pub async fn find_engine(client: &reqwest::Client) -> Option<(u16, Value)> {
 
 /// The port the engine published in `ipc.json`, if it published one.
 fn published_port() -> Option<u16> {
-    let path = crate::config::data_dir().join("ipc.json");
+    read_published_port(&crate::config::data_dir().join("ipc.json"))
+}
+
+/// Read the port out of an `ipc.json` at a known path.
+///
+/// Any junk is `None`, never a panic: a truncated file, a string where a number
+/// belongs, a port outside `u16`. A stale file must not take the host down —
+/// the scan behind it is still there.
+fn read_published_port(path: &std::path::Path) -> Option<u16> {
     let text = std::fs::read_to_string(path).ok()?;
     let body: Value = serde_json::from_str(&text).ok()?;
     body.get("port")
@@ -587,5 +595,53 @@ mod tests {
         let status = status();
         assert_eq!(status.host, HOST_NAME);
         assert_eq!(status.firefox_id, GECKO_ID);
+    }
+}
+
+#[cfg(test)]
+mod published_port_tests {
+    use super::read_published_port;
+    use std::io::Write;
+
+    fn write(name: &str, body: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "getwort-ipc-{name}-{}-{}.json",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_the_published_port() {
+        let path = write("ok", r#"{"app":"getwort","port":5183,"pid":7}"#);
+        assert_eq!(read_published_port(&path), Some(5183));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn junk_is_none_not_a_panic() {
+        let truncated = write("truncated", r#"{"app":"getwort","por"#);
+        assert_eq!(read_published_port(&truncated), None);
+        let _ = std::fs::remove_file(truncated);
+
+        let text_port = write("text", r#"{"port":"5183"}"#);
+        assert_eq!(read_published_port(&text_port), None);
+        let _ = std::fs::remove_file(text_port);
+
+        let too_big = write("big", r#"{"port":99999}"#);
+        assert_eq!(read_published_port(&too_big), None);
+        let _ = std::fs::remove_file(too_big);
+
+        let missing = write("none", r#"{"app":"getwort"}"#);
+        assert_eq!(read_published_port(&missing), None);
+        let _ = std::fs::remove_file(missing);
+
+        assert_eq!(
+            read_published_port(std::path::Path::new("/nonexistent/getwort/ipc.json")),
+            None
+        );
     }
 }

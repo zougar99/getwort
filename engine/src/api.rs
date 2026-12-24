@@ -2200,4 +2200,21 @@ mod tests {
         assert_eq!(parse_rate("123"), Some(123));
         assert_eq!(parse_rate("nope"), None);
     }
+
+    #[test]
+    fn versions_compare_numerically_not_lexically() {
+        assert!(version_is_newer("1.2.10", "1.2.9"));
+        assert!(!version_is_newer("1.2.9", "1.2.10"));
+        assert!(version_is_newer("v1.6.1", "1.6.0"));
+        assert!(version_is_newer("1.10", "1.9"));
+        assert!(version_is_newer("2", "1.9.9"));
+        assert!(!version_is_newer("1.6.0", "1.6.0"));
+        // The live case: the newest published tag was older than this build.
+        assert!(!version_is_newer("1.0.2", "1.6.0"));
+        assert!(version_is_newer("1.6.0", "1.0.2"));
+        // Junk is a zero, not a panic.
+        assert!(!version_is_newer("", "1.0.0"));
+        assert!(!version_is_newer("not-a-version", "1.0.0"));
+    }
+
 }

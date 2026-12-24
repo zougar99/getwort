@@ -2022,6 +2022,43 @@ pub fn shutdown_machine() {
     });
 }
 
+/// The `reg` argv for the per-user Run key.
+///
+/// Pure on purpose: the string is the part that can be wrong, and a test on
+/// another platform can still assert it without touching a registry.
+pub(crate) fn autostart_run_key_args(exe: &str, enabled: bool) -> Vec<String> {
+    let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if enabled {
+        vec![
+            "add".to_string(),
+            run_key.to_string(),
+            "/v".to_string(),
+            "GetWort".to_string(),
+            "/t".to_string(),
+            "REG_SZ".to_string(),
+            "/d".to_string(),
+            exe.to_string(),
+            "/f".to_string(),
+        ]
+    } else {
+        vec![
+            "delete".to_string(),
+            run_key.to_string(),
+            "/v".to_string(),
+            "GetWort".to_string(),
+            "/f".to_string(),
+        ]
+    }
+}
+
+/// The XDG autostart file body. Quoted, because a path with spaces is the
+/// normal case on a desktop.
+pub(crate) fn autostart_desktop_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=GetWort\nComment=Download manager\nExec=\"{exe}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
 /// Start with the system, or stop doing that.
 ///
 /// Windows: the per-user `Run` key. Linux: an XDG autostart entry. Both are
@@ -2036,31 +2073,12 @@ pub fn apply_autostart(enabled: bool) {
 
     #[cfg(target_os = "windows")]
     {
-        let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        let args: Vec<String> = if enabled {
-            vec![
-                "add".to_string(),
-                run_key.to_string(),
-                "/v".to_string(),
-                "GetWort".to_string(),
-                "/t".to_string(),
-                "REG_SZ".to_string(),
-                "/d".to_string(),
-                exe,
-                "/f".to_string(),
-            ]
-        } else {
-            vec![
-                "delete".to_string(),
-                run_key.to_string(),
-                "/v".to_string(),
-                "GetWort".to_string(),
-                "/f".to_string(),
-            ]
-        };
         // `reg` with a fixed argv, never through a shell: the only variable part
         // is our own executable path.
-        launch(vec![("reg".to_string(), args)]);
+        launch(vec![(
+            "reg".to_string(),
+            autostart_run_key_args(&exe, enabled),
+        )]);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2072,10 +2090,7 @@ pub fn apply_autostart(enabled: bool) {
         let file = dir.join("getwort.desktop");
         if enabled {
             let _ = std::fs::create_dir_all(&dir);
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=GetWort\nComment=Download manager\nExec=\"{exe}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-            );
-            let _ = std::fs::write(file, entry);
+            let _ = std::fs::write(file, autostart_desktop_entry(&exe));
         } else {
             let _ = std::fs::remove_file(file);
         }
@@ -2199,5 +2214,50 @@ mod manager_tests {
         // No duplicates, and js: links are ignored.
         let twice = r#"<a href="https://x.example/1.zip">1</a><a href="https://x.example/1.zip">1</a><a href="javascript:void(0)">j</a>"#;
         assert_eq!(extract_links(twice).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::{autostart_desktop_entry, autostart_run_key_args};
+
+    #[test]
+    fn enabling_writes_the_run_key() {
+        let args = autostart_run_key_args("C:\\Apps\\getwort.exe", true);
+        assert_eq!(args[0], "add");
+        assert_eq!(args[1], "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        assert_eq!(args[2], "/v");
+        assert_eq!(args[3], "GetWort");
+        assert_eq!(args[6], "/d");
+        assert_eq!(args[7], "C:\\Apps\\getwort.exe");
+        assert_eq!(args.last().map(String::as_str), Some("/f"));
+    }
+
+    #[test]
+    fn disabling_deletes_the_run_key() {
+        let args = autostart_run_key_args("/opt/getwort", false);
+        assert_eq!(args[0], "delete");
+        assert_eq!(args[3], "GetWort");
+        assert!(args.contains(&"/f".to_string()));
+        // Deleting must never carry a value: that would recreate the key.
+        assert!(!args.contains(&"/d".to_string()));
+    }
+
+    #[test]
+    fn the_desktop_entry_quotes_a_path_with_spaces() {
+        let entry = autostart_desktop_entry("/home/me/My Apps/getwort");
+        assert!(entry.starts_with("[Desktop Entry]\n"));
+        assert!(entry.contains("Exec=\"/home/me/My Apps/getwort\""));
+        assert!(entry.contains("Type=Application"));
+        assert!(entry.ends_with("\n"));
+    }
+
+    #[test]
+    fn the_desktop_entry_has_one_line_per_key() {
+        let entry = autostart_desktop_entry("/usr/bin/getwort");
+        let lines: Vec<&str> = entry.lines().collect();
+        assert_eq!(lines[0], "[Desktop Entry]");
+        assert!(lines.iter().all(|line| !line.trim().is_empty()));
+        assert!(lines.iter().filter(|line| line.contains('=')).count() >= 5);
     }
 }
