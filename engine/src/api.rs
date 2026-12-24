@@ -178,6 +178,12 @@ async fn health(State(shared): State<Arc<Shared>>) -> Json<Value> {
         // Whether POST /api/pair is worth trying. The code itself never leaves the
         // app: an unauthenticated caller could otherwise pair from the LAN.
         "pairing": !settings.pairing_code.trim().is_empty(),
+        // Prism's `hello`: the one setting the client cannot guess because the
+        // app owns it. Without this the "ask where to save" toggle in the app
+        // changed nothing in the extension, which kept its own copy.
+        "capture": {
+            "askWhereToSave": settings.ask_where_to_save,
+        },
     }))
 }
 

@@ -101,6 +101,9 @@ const PORT_WINDOW = 20;
 
 let cachedPort = 0;
 let warnedOffline = false;
+/** What the engine says about capture, which outranks the local copy: the app
+ *  owns "ask where to save", the extension only asks the question. */
+let engineCapture = {};
 
 /**
  * A port answering 200 is not enough: another local tool could be listening
@@ -149,6 +152,9 @@ async function discoverPort({ force = false } = {}) {
     // Remember whether the engine wants a token, so the options page can say so
     // before any call fails.
     if (hit) patch.tokenRequired = Boolean(hit.health.tokenRequired);
+    if (hit && hit.health.capture && typeof hit.health.capture === 'object') {
+      engineCapture = hit.health.capture;
+    }
     if (found !== saved || (hit && hit.health.version)) await chrome.storage.local.set(patch);
   } else {
     cachedPort = 0;
@@ -985,7 +991,10 @@ async function offerToEngine({ url, filename, referrer }) {
   // Two ways in, and the app decides which: `/api/capture` creates the row
   // Paused and opens the "where do you want it?" dialog (Prism's behaviour),
   // while `/api/downloads` queues it with the remembered folder and no questions.
-  const ask = cachedSettings.askWhereToSave !== false;
+  const ask =
+    typeof engineCapture.askWhereToSave === 'boolean'
+      ? engineCapture.askWhereToSave
+      : cachedSettings.askWhereToSave !== false;
   const payload = ask
     ? { url, start: false }
     : { urls: [url], start: true, priority: Number(cachedSettings.priority) || 1 };
