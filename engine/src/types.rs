@@ -36,11 +36,119 @@ impl Status {
 
 /// A byte range of the remote file. `end` is exclusive; `end == 0` means the
 /// server did not tell us the size and the stream defines the end.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
     pub start: u64,
     pub end: u64,
     pub pos: u64,
+}
+
+/// Queue priority, lower runs first.
+pub const PRIORITY_HIGH: u8 = 0;
+pub const PRIORITY_NORMAL: u8 = 1;
+pub const PRIORITY_LOW: u8 = 2;
+
+pub fn default_priority() -> u8 {
+    PRIORITY_NORMAL
+}
+
+pub fn default_retries() -> u32 {
+    8
+}
+
+pub fn default_low_speed_seconds() -> u64 {
+    30
+}
+
+pub fn default_low_speed_action() -> String {
+    "pause".to_string()
+}
+
+pub fn default_schedule_start() -> String {
+    "01:00".to_string()
+}
+
+pub fn default_schedule_end() -> String {
+    "07:00".to_string()
+}
+
+pub fn default_category() -> String {
+    "other".to_string()
+}
+
+pub fn default_true() -> bool {
+    true
+}
+
+/// Eight sockets to one server is enough to saturate most links without looking
+/// like an attack; 0 in the settings turns the per-host cap off.
+pub fn default_per_host() -> u32 {
+    8
+}
+
+/// Which cue set the app plays: `chime`, `soft`, `blip` or `arcade`.
+pub fn default_sound_pack() -> String {
+    "chime".to_string()
+}
+
+/// Comfortable default volume; 0-100, the UI slider writes the same numbers.
+pub fn default_sound_volume() -> u32 {
+    55
+}
+
+pub fn default_language() -> String {
+    "en".to_string()
+}
+
+/// A watched page or feed: new matching links are added automatically.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Watcher {
+    #[serde(default)]
+    pub name: String,
+    /// RSS/Atom feed or a plain HTML page.
+    #[serde(default)]
+    pub url: String,
+    /// Substring or `*`-glob the link must match (empty = everything).
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub enabled: bool,
+    /// Links already queued or skipped; capped so state.json stays small.
+    #[serde(default)]
+    pub seen: Vec<String>,
+    /// Unix ms of the last successful check.
+    #[serde(default)]
+    pub last_check: u64,
+}
+
+/// One "packagizer" rule: when the URL or the file name matches, override the
+/// folder, priority, limit or connection count for that download.
+///
+/// Kept deliberately simple — a case-insensitive substring or glob — because a
+/// rules engine you cannot read at a glance is a rules engine nobody uses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `url`, `host`, `name` or `ext`.
+    #[serde(default)]
+    pub field: String,
+    /// Substring to look for; `*` works as a wildcard at both ends.
+    #[serde(default)]
+    pub pattern: String,
+    /// Empty = keep the folder the download would have used anyway.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub connections: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +156,18 @@ pub struct Segment {
 pub struct Download {
     pub id: String,
     pub url: String,
+    /// All sources for this file; `urls[0]` is what the user pasted.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    /// Per-download ceiling in bytes/second; 0 means "use the global limit".
+    #[serde(default)]
+    pub limit: u64,
+    #[serde(default = "default_retries")]
+    pub max_retries: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
     pub file_name: String,
@@ -88,6 +208,13 @@ pub struct Download {
     pub manual_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_named: Option<bool>,
+    /// Free-form note the user typed in the save dialog ("shown in the list").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A captured link waiting for the user to say where it should go. It sits
+    /// Paused; `POST /api/downloads/:id/target` clears this and starts it.
+    #[serde(default)]
+    pub needs_target: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -104,6 +231,141 @@ pub struct Settings {
     pub notify_on_complete: bool,
     pub clipboard_watch: bool,
     pub launch_at_login: bool,
+    /// Custom `User-Agent`; empty means the built-in one.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Proxy URL (`http://host:port`, `socks5://…`); empty means direct.
+    #[serde(default)]
+    pub proxy: String,
+    /// Retry budget applied to new downloads.
+    #[serde(default = "default_retries")]
+    pub max_retries: u32,
+    /// Put finished files into a per-category subfolder.
+    #[serde(default)]
+    pub auto_sort: bool,
+    /// Refuse a URL that is already queued or downloading.
+    #[serde(default)]
+    pub duplicate_check: bool,
+    /// Time window (local minutes) where a different speed limit applies.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default = "default_schedule_start")]
+    pub schedule_start: String,
+    #[serde(default = "default_schedule_end")]
+    pub schedule_end: String,
+    #[serde(default)]
+    pub schedule_limit: u64,
+    /// Minutes east of UTC, sent by the UI so the schedule follows the clock.
+    #[serde(default)]
+    pub utc_offset_minutes: i64,
+    /// Power the machine off once the queue is empty.
+    #[serde(default)]
+    pub shutdown_when_done: bool,
+    /// Shell command run after a download completes.
+    #[serde(default)]
+    pub on_complete_command: String,
+    /// Low-speed watchdog: below this rate (B/s) a download is considered stuck.
+    #[serde(default)]
+    pub low_speed_limit: u64,
+    /// How long the download may stay below `low_speed_limit` before acting.
+    #[serde(default = "default_low_speed_seconds")]
+    pub low_speed_seconds: u64,
+    /// `pause` or `retry` when the watchdog fires.
+    #[serde(default = "default_low_speed_action")]
+    pub low_speed_action: String,
+    /// Packagizer rules, applied in order; the first match wins per field.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    /// Refuse to start a download when the disk has less than this many bytes
+    /// free (0 = no guard). Protects big queues on small disks.
+    #[serde(default)]
+    pub min_free_disk: u64,
+    /// UI language: `en`, `ar` (right-to-left) or `fr`.
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// Trim connections when the throughput collapses (per download).
+    #[serde(default = "default_true")]
+    pub adaptive_connections: bool,
+    /// Sockets allowed to one host, shared by every download (0 = unlimited).
+    #[serde(default = "default_per_host")]
+    pub max_per_host: u32,
+    /// Audio cues for downloads that finish, fail or drain the queue.
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    /// Desktop shell/UI: reveal the file in its folder the moment it finishes.
+    #[serde(default)]
+    pub open_folder_on_complete: bool,
+    /// Queue every link list dropped into the inbox folder.
+    #[serde(default)]
+    pub inbox_enabled: bool,
+    /// Inbox folder; empty means `<downloadDir>/inbox`.
+    #[serde(default)]
+    pub inbox_dir: String,
+    /// POST a JSON body here when a download ends (empty = off).
+    #[serde(default)]
+    pub webhook_url: String,
+    /// HMAC key for `X-GetWort-Signature` (empty = unsigned).
+    #[serde(default)]
+    pub webhook_secret: String,
+    #[serde(default = "default_sound_pack")]
+    pub sound_pack: String,
+    /// 0-100; the UI slider writes it directly.
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: u32,
+    #[serde(default = "default_true")]
+    pub sound_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub sound_on_error: bool,
+    #[serde(default = "default_true")]
+    pub sound_on_all_done: bool,
+    /// A short blip when a link is accepted (off by default: it gets old fast).
+    #[serde(default)]
+    pub sound_on_add: bool,
+    /// Watched feeds/pages, polled by the engine.
+    #[serde(default)]
+    pub watchers: Vec<Watcher>,
+    /// When set, every /api call needs `Authorization: Bearer <token>`.
+    #[serde(default)]
+    pub api_token: String,
+    /// Short code the browser extension trades for the API token (`/api/pair`).
+    /// Generated on first run; read it in Settings → Browser integration.
+    #[serde(default)]
+    pub pairing_code: String,
+    /// Category → folder, learned by the "remember this folder" checkbox in the
+    /// save dialog. Consulted before the auto-sort subfolder.
+    #[serde(default)]
+    pub category_dirs: HashMap<String, String>,
+    /// Ask "where should this go?" when the browser extension captures a link.
+    #[serde(default = "default_true")]
+    pub ask_where_to_save: bool,
+    /// Show the "Download complete" dialog when a file finishes.
+    #[serde(default = "default_true")]
+    pub done_dialog: bool,
+    /// Hugging Face token, for gated repositories. Sent only to the Hub.
+    #[serde(default)]
+    pub hf_token: String,
+    /// Hub base URL, e.g. `https://hf-mirror.com`. Empty = huggingface.co.
+    #[serde(default)]
+    pub hf_mirror: String,
+    /// Where `yt-dlp` lives, for video/audio pages. Empty = "yt-dlp" on PATH.
+    #[serde(default)]
+    pub yt_dlp_bin: String,
+    /// AutoPilot pipelines: what happens to a file after it finishes.
+    #[serde(default)]
+    pub pipelines: Vec<crate::pilot::Pipeline>,
+    /// Bind on every interface instead of loopback (pair it with a token).
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Desktop shell: closing the window hides it to the tray instead of quitting.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// WebDAV collection to upload finished files to (empty = off).
+    #[serde(default)]
+    pub upload_url: String,
+    #[serde(default)]
+    pub upload_user: String,
+    #[serde(default)]
+    pub upload_password: String,
 }
 
 impl Default for Settings {
@@ -119,6 +381,53 @@ impl Default for Settings {
             notify_on_complete: true,
             clipboard_watch: false,
             launch_at_login: false,
+            user_agent: String::new(),
+            proxy: String::new(),
+            max_retries: default_retries(),
+            auto_sort: false,
+            duplicate_check: false,
+            schedule_enabled: false,
+            schedule_start: default_schedule_start(),
+            schedule_end: default_schedule_end(),
+            schedule_limit: 0,
+            utc_offset_minutes: 0,
+            shutdown_when_done: false,
+            on_complete_command: String::new(),
+            low_speed_limit: 0,
+            low_speed_seconds: default_low_speed_seconds(),
+            low_speed_action: default_low_speed_action(),
+            rules: Vec::new(),
+            min_free_disk: 0,
+            language: default_language(),
+            adaptive_connections: true,
+            max_per_host: default_per_host(),
+            sound_enabled: true,
+            open_folder_on_complete: false,
+            inbox_enabled: false,
+            inbox_dir: String::new(),
+            webhook_url: String::new(),
+            webhook_secret: String::new(),
+            sound_pack: default_sound_pack(),
+            sound_volume: default_sound_volume(),
+            sound_on_complete: true,
+            sound_on_error: true,
+            sound_on_all_done: true,
+            sound_on_add: false,
+            watchers: Vec::new(),
+            api_token: String::new(),
+            pairing_code: String::new(),
+            yt_dlp_bin: String::new(),
+            category_dirs: HashMap::new(),
+            ask_where_to_save: true,
+            done_dialog: true,
+            hf_token: String::new(),
+            hf_mirror: String::new(),
+            pipelines: Vec::new(),
+            allow_lan: false,
+            close_to_tray: true,
+            upload_url: String::new(),
+            upload_user: String::new(),
+            upload_password: String::new(),
         }
     }
 }
@@ -140,11 +449,23 @@ pub struct SystemInfo {
     pub version: String,
     pub desktop: bool,
     pub uptime: u64,
+    /// Size of `state.json`, shown in Settings → About.
+    #[serde(default)]
+    pub state_bytes: u64,
+    /// Unix ms until the speed limit is bypassed, or 0.
+    #[serde(default)]
+    pub turbo_until: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
+    /// Bytes finished since the engine started.
+    #[serde(default)]
+    pub session_downloaded: u64,
+    /// Bytes finished across every run, persisted in state.json.
+    #[serde(default)]
+    pub all_time_downloaded: u64,
     pub total: u64,
     pub active: u64,
     pub queued: u64,

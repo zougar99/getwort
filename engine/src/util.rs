@@ -1,5 +1,6 @@
 //! Small helpers: filenames, HTTP header parsing, time.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,6 +59,15 @@ pub fn sanitize_file_name(name: &str, fallback: &str) -> String {
 
 /// Pick a free path, appending " (1)", " (2)"… like a browser would.
 pub fn unique_path(dir: &str, file_name: &str) -> (String, String) {
+    unique_path_avoiding(dir, file_name, &HashSet::new())
+}
+
+/// Same, but also skips paths that other queued downloads already reserved.
+pub fn unique_path_avoiding(
+    dir: &str,
+    file_name: &str,
+    reserved: &HashSet<String>,
+) -> (String, String) {
     let ext = Path::new(file_name)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
@@ -71,8 +81,9 @@ pub fn unique_path(dir: &str, file_name: &str) -> (String, String) {
     let mut candidate = Path::new(dir).join(file_name);
     let mut index = 1;
     loop {
-        let part = PathBuf::from(format!("{}.getwort.part", candidate.to_string_lossy()));
-        if !candidate.exists() && !part.exists() {
+        let path = candidate.to_string_lossy().to_string();
+        let part = PathBuf::from(format!("{path}.getwort.part"));
+        if !candidate.exists() && !part.exists() && !reserved.contains(&path) {
             break;
         }
         candidate = Path::new(dir).join(format!("{stem} ({index}){ext}"));
@@ -224,6 +235,38 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Coarse bucket used by the UI to group downloads.
+pub fn category_of(file_name: &str, content_type: Option<&str>) -> &'static str {
+    let extension = std::path::Path::new(file_name)
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    match extension.as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "flv" | "wmv" | "mpg" | "mpeg" | "ts"
+        | "m3u8" => "video",
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" => "audio",
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "heic" | "tiff" => "image",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "cab"
+        | "whl" => "archive",
+        "pdf" | "epub" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md"
+        | "csv" | "rtf" => "document",
+        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "dmg" | "pkg" | "jar" => "program",
+        _ => match content_type {
+            Some(value) if value.starts_with("video/") => "video",
+            Some(value) if value.starts_with("audio/") => "audio",
+            Some(value) if value.starts_with("image/") => "image",
+            Some(value) if value.starts_with("text/") => "document",
+            Some(value) if value.contains("zip") || value.contains("tar") => "archive",
+            Some(value) if value.contains("compressed") => "archive",
+            Some(value) if value.contains("pdf") || value.contains("word") || value.contains("sheet") => {
+                "document"
+            }
+            _ => "other",
+        },
+    }
+}
+
 pub fn shorten(text: &str) -> String {
     text.chars().take(12).collect()
 }
@@ -259,9 +302,67 @@ mod tests {
     }
 
     #[test]
+    fn buckets_into_categories() {
+        assert_eq!(category_of("movie.mkv", None), "video");
+        assert_eq!(category_of("podcast.MP3", None), "audio");
+        assert_eq!(category_of("photo.png", None), "image");
+        assert_eq!(category_of("archive.tar.gz", None), "archive");
+        assert_eq!(category_of("paper.pdf", None), "document");
+        assert_eq!(category_of("setup.exe", None), "program");
+        assert_eq!(category_of("file.bin", Some("video/mp4")), "video");
+        assert_eq!(category_of("file.bin", None), "other");
+    }
+
+    #[test]
     fn formats_bytes() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1536), "1.50 KB");
         assert_eq!(format_bytes(17_122_494), "16.3 MB");
+    }
+}
+
+/// `"HH:MM"` → minutes since midnight. Returns `None` for anything else.
+pub fn minutes_of_day(text: &str) -> Option<i64> {
+    let (hours, minutes) = text.trim().split_once(':')?;
+    let hours: i64 = hours.trim().parse().ok()?;
+    let minutes: i64 = minutes.trim().parse().ok()?;
+    if !(0..24).contains(&hours) || !(0..60).contains(&minutes) {
+        return None;
+    }
+    Some(hours * 60 + minutes)
+}
+
+/// Folder name used by the auto-sort feature.
+pub fn category_folder(category: &str) -> &'static str {
+    match category {
+        "video" => "Video",
+        "audio" => "Audio",
+        "image" => "Images",
+        "archive" => "Archives",
+        "document" => "Documents",
+        "program" => "Programs",
+        _ => "Other",
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn parses_hh_mm() {
+        assert_eq!(minutes_of_day("00:00"), Some(0));
+        assert_eq!(minutes_of_day("7:5"), Some(425));
+        assert_eq!(minutes_of_day("23:59"), Some(1439));
+        assert_eq!(minutes_of_day("24:00"), None);
+        assert_eq!(minutes_of_day("12"), None);
+        assert_eq!(minutes_of_day("noon"), None);
+    }
+
+    #[test]
+    fn maps_categories_to_folders() {
+        assert_eq!(category_folder("video"), "Video");
+        assert_eq!(category_folder("archive"), "Archives");
+        assert_eq!(category_folder("nope"), "Other");
     }
 }

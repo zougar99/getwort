@@ -1,6 +1,6 @@
 {
   "name": "getwort",
-  "version": "1.0.0",
+  "version": "1.6.0",
   "private": true,
   "description": "GetWort — a fast, beautiful, open-source download manager for Windows and Linux (Rust engine + Tauri shell)",
   "license": "MIT",

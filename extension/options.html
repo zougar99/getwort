@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>GetWort — options</title>
+    <style>
+      :root { color-scheme: dark; --bg: #0b0b12; --surface: #14141d; --stroke: rgba(255,255,255,.1); --text: #f2f2f7; --muted: #9a9ab0; --accent: #8b5cf6; }
+      body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; display: grid; place-items: center; padding: 32px; }
+      main { width: min(520px, 100%); background: var(--surface); border: 1px solid var(--stroke); border-radius: 16px; padding: 24px; }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      p.sub { margin: 0 0 20px; color: var(--muted); font-size: 12.5px; }
+      label { display: block; margin-bottom: 14px; }
+      label span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+      select { width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--stroke); background: #1b1b26; color: var(--text); font: inherit; }
+      input[type="number"], input[type="text"] { width: 100%; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--stroke); background: #1b1b26; color: var(--text); font: inherit; }
+      .check { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 14px; }
+      .check input { margin-top: 3px; }
+      .check b { font-weight: 600; display: block; }
+      .check small { color: var(--muted); }
+      button { padding: 9px 14px; border-radius: 10px; border: none; background: linear-gradient(180deg, #9a6bff, var(--accent)); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+      .status { margin-left: 10px; font-size: 12px; color: var(--muted); }
+      button.ghost { background: transparent; border: 1px solid var(--stroke); color: var(--text); padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+      button.ghost:hover { border-color: rgba(139,92,246,.6); color: #fff; }
+      #find-status { margin-left: 8px; font-size: 12px; color: var(--muted); }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .card { border: 1px solid var(--stroke); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+      .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+      .card p { margin: 0; font-size: 12px; color: var(--muted); }
+      .pair-line { display: flex; align-items: center; gap: 8px; margin-bottom: 10px !important; color: var(--text); }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: #b45309; display: inline-block; }
+      .dot.on { background: #16a34a; }
+      .pair-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+      .pair-row input { flex: 1; text-transform: uppercase; letter-spacing: .12em; font-family: ui-monospace, monospace; }
+      kbd { padding: 2px 6px; border-radius: 5px; border: 1px solid var(--stroke); background: #1b1b26; font: 11px/1.4 ui-monospace, monospace; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>GetWort bridge</h1>
+      <p class="sub">The extension finds the engine on loopback (5178 and up) and only adopts a port whose <code>/api/health</code> introduces itself as GetWort. When the app is protected by an API token, paste the <b>pairing code</b> from <i>Settings → Browser integration</i> below instead of copying the token by hand.</p>
+
+      <div class="card">
+        <h2>Capture</h2>
+        <div class="check">
+          <input id="paused" type="checkbox" />
+          <span>
+            <b>Pause capture</b>
+            <small>Leave every download to the browser until you switch this off again.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="holdToCapture" type="checkbox" />
+          <span>
+            <b>Capture only with the key</b>
+            <small>The browser keeps every download unless you hold the bypass key on the click.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="sendSession" type="checkbox" />
+          <span>
+            <b>Send cookies and Referer</b>
+            <small>The session's cookies and the referer the page really sent — what a logged-in file needs. Sent only to your own engine on loopback.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="askWhereToSave" type="checkbox" />
+          <span>
+            <b>Ask where to save, in GetWort</b>
+            <small>Every captured link opens the app's save dialog — folder, name, category, real size, MIME type and free space — and nothing starts until you press Start download. The app's own switch in Settings → Downloads wins over this one.</small>
+          </span>
+        </div>
+        <div class="check">
+          <input id="sniffMedia" type="checkbox" />
+          <span>
+            <b>Watch the page for media</b>
+            <small>Remembers HLS/DASH manifests and large video files per tab so the popup can offer them. Watching only: no page is slowed down.</small>
+          </span>
+        </div>
+        <label>
+          <span>Bypass key (hand this click back to the browser)</span>
+          <select id="bypassKey">
+            <option value="alt">Hold Alt</option>
+            <option value="shift">Hold Shift</option>
+            <option value="ctrl">Hold Ctrl</option>
+            <option value="none">No bypass</option>
+          </select>
+        </label>
+        <label>
+          <span>Sites to leave alone (one per line or comma separated)</span>
+          <input id="excludedSites" type="text" placeholder="bank.com, webmail.example" />
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>Pairing</h2>
+        <p class="pair-line">
+          <span class="dot" id="pair-dot"></span>
+          <span id="pair-status">not paired</span>
+        </p>
+        <div class="pair-row">
+          <input id="pairCode" type="text" placeholder="A1B2-C3D4" autocomplete="off" spellcheck="false" maxlength="12" />
+          <button id="pair" type="button">Pair</button>
+          <button id="unpair" type="button" class="ghost">Forget</button>
+        </div>
+        <p class="sub">Pairing trades the code for the engine's API token; the token stays in this browser's storage and is sent with every request.</p>
+        <p class="sub" id="transport">transport: checking…</p>
+      </div>
+
+      <label>
+        <span>Engine port</span>
+        <input id="port" type="number" min="1" max="65535" />
+      </label>
+      <p class="sub">
+        <button id="find" type="button" class="ghost">Find my engine</button>
+        <span id="find-status"></span>
+      </p>
+      <label>
+        <span>Default download folder (empty = engine default)</span>
+        <input id="dir" type="text" placeholder="/home/me/Downloads/GetWort" />
+      </label>
+
+      <div class="card">
+        <h2>Take-over rules</h2>
+        <div class="check">
+          <input id="takeover" type="checkbox" />
+          <div>
+            <b>Take over browser downloads</b>
+            <small>Cancel a download the browser just started and send it to GetWort instead. You are asked first — now, later, or not at all — unless the app opens its own save dialog. Only runs while the engine is reachable.</small>
+          </div>
+        </div>
+        <div class="check">
+          <input id="interrupt" type="checkbox" />
+          <div>
+            <b>Remove the browser's copy</b>
+            <small>Erase the cancelled entry from the downloads shelf. Leave it off to keep the file in the browser's history.</small>
+          </div>
+        </div>
+        <div class="grid">
+          <label>
+            <span>Only files larger than (MB, 0 = any)</span>
+            <input id="minSizeMb" type="number" min="0" step="1" />
+          </label>
+          <label>
+            <span>Only these extensions (comma separated)</span>
+            <input id="extensions" type="text" placeholder="iso,zip,mkv,pdf" />
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Behaviour</h2>
+        <div class="grid">
+          <label>
+            <span>Priority for new downloads</span>
+            <select id="priority">
+              <option value="0">High</option>
+              <option value="1">Normal</option>
+              <option value="2">Low</option>
+            </select>
+          </label>
+          <label>
+            <span>Links per grab</span>
+            <input id="batchLimit" type="number" min="1" max="200" />
+          </label>
+        </div>
+        <div class="check">
+          <input id="mediaButton" type="checkbox" />
+          <div>
+            <b>Floating “Download with GetWort” button</b>
+            <small>Shows a small button on pages that contain a video, an audio player or a link to a media file.</small>
+          </div>
+        </div>
+        <label>
+          <span>Sites without the floating button (comma separated)</span>
+          <input id="blockedSites" type="text" placeholder="bank.example, intranet.local" />
+        </label>
+        <div class="check">
+          <input id="notify" type="checkbox" />
+          <div>
+            <b>Desktop notification when a grab starts</b>
+            <small>Uses the browser's own notification system, no extra permission prompt.</small>
+          </div>
+        </div>
+        <p>Shortcuts: <kbd>Alt+Shift+D</kbd> current page · <kbd>Alt+Shift+L</kbd> every link on the page.</p>
+        <label>
+          <span>MIME types it should take over (empty = any type)</span>
+          <input id="mimeTypes" type="text" placeholder="application/zip, application/x-iso9660-image" />
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>From the app</h2>
+        <p style="margin-bottom: 10px">Take the download folder the app actually uses, instead of typing it twice.</p>
+        <button class="ghost" id="sync">Sync from GetWort</button>
+        <span class="status" id="sync-status"></span>
+      </div>
+
+      <button id="save">Save</button>
+      <span class="status" id="status"></span>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

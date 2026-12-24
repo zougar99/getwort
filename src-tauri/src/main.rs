@@ -1,50 +1,236 @@
-// GetWort desktop shell: start the Rust engine on a free loopback port and
-// point a native webview window at it. No Node, no bundled Chromium.
+// GetWort desktop shell: start the Rust engine on a free loopback port, point a
+// native webview window at it, and keep a tray icon with a mini speed widget.
+// No Node, no bundled Chromium.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
+
 use getwort_engine::{start_server, StartOptions};
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+/// Milliseconds since the epoch, for log lines only.
+fn stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+/// A release build has no console (`windows_subsystem = "windows"`), so a
+/// failure before the window exists gave the user nothing at all: no window, no
+/// message, no trace. Every launch now appends a line to
+/// `<temp>/getwort-startup.log`, which is the file to ask for when someone says
+/// "it does not open".
+fn startup_log(message: &str) {
+    let line = format!("{} {message}\n", stamp());
+    eprintln!("[getwort] {message}");
+    let path = std::env::temp_dir().join("getwort-startup.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
+}
+
+/// One file per crash, at a predictable path, so a silent death is recoverable.
+fn install_crash_log() {
+    std::panic::set_hook(Box::new(|info| {
+        let text = format!("{} panic: {info}\n", stamp());
+        eprintln!("[getwort] {text}");
+        let path = std::env::temp_dir().join("getwort-crash.log");
+        let _ = std::fs::write(path, text);
+    }));
+}
+
+/// Portable mode: a `getwort.portable` marker next to the executable (or
+/// `GETWORT_PORTABLE=1`) keeps everything — state, logs, settings — in a `data`
+/// folder beside the binary instead of the OS config directory.
+fn portable_data_dir() -> Option<PathBuf> {
+    let forced = std::env::var("GETWORT_PORTABLE")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+
+    if forced || dir.join("getwort.portable").exists() {
+        let data = dir.join("data");
+        let _ = std::fs::create_dir_all(&data);
+        println!("[getwort] portable mode, data in {}", data.display());
+        startup_log(&format!("portable mode, data in {}", data.display()));
+        return Some(data);
+    }
+
+    None
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
 
 fn main() {
+    install_crash_log();
+    startup_log(&format!("starting, version {}", env!("CARGO_PKG_VERSION")));
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("could not start the async runtime");
 
-    let server = runtime
-        .block_on(async {
+    // The browser extension has to find the engine, and it can only guess a
+    // port: bind the documented 5178 first and only walk upwards when something
+    // else owns it. A random (port 0) bind stays as the last resort.
+    let data_dir = portable_data_dir();
+
+    // One engine per data folder. A second launch used to bind the next free
+    // port and run a second scheduler over the same files; now it steps aside.
+    // Prism does this with a plugin, which needs a Cargo.lock refresh; an
+    // exclusive file lock needs nothing.
+    let instance_dir = data_dir
+        .clone()
+        .unwrap_or_else(getwort_engine::config::data_dir);
+    let _instance = match getwort_engine::InstanceLock::acquire(&instance_dir) {
+        Some(lock) => lock,
+        None => {
+            startup_log("another GetWort already owns this data folder; leaving it alone");
+            eprintln!("[getwort] a second copy would fight the first one for the same files");
+            return;
+        }
+    };
+
+    let mut started = None;
+    for port in (5178u16..=5197).chain(std::iter::once(0)) {
+        match runtime.block_on(async {
             start_server(StartOptions {
-                port: 0,
+                port,
                 host: "127.0.0.1".to_string(),
-                data_dir: None,
+                data_dir: data_dir.clone(),
                 desktop: true,
             })
             .await
-        })
-        .expect("could not start the GetWort engine");
+        }) {
+            Ok(server) => {
+                started = Some(server);
+                break;
+            }
+            Err(error) => println!("[getwort] port {port} is unavailable ({error}), trying the next one"),
+        }
+    }
+    let server = started.expect("could not start the GetWort engine");
 
     let url = server.url.clone();
     let shared = server.shared.clone();
     println!("[getwort] engine listening on {url}");
+    startup_log(&format!("engine listening on {url}"));
+
+    let engine = shared.clone();
+    let settings_handle = shared.clone();
+    let window_url = url.clone();
 
     let app = tauri::Builder::default()
         .setup(move |app| {
-            let parsed: tauri::Url = url.parse()?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
+            let parsed: tauri::Url = window_url.parse()?;
+            let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
                 .title("GetWort")
                 .inner_size(1320.0, 860.0)
                 .min_inner_size(980.0, 620.0)
                 .center()
                 .build()?;
+
+            // ------------------------------------------------- close to tray
+            // Closing the window hides it; the engine keeps downloading and the
+            // tray (or the mini widget) brings it back. Quit lives in the tray.
+            let close_to_tray = settings_handle.clone();
+            let window_for_event = main_window.clone();
+            main_window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if close_to_tray.settings().close_to_tray {
+                        api.prevent_close();
+                        let _ = window_for_event.hide();
+                    }
+                }
+            });
+
+            // ---------------------------------------------------------- tray
+            let show = MenuItem::with_id(app, "show", "Show GetWort", true, Some("CmdOrCtrl+Shift+G"))?;
+            let mini = MenuItem::with_id(app, "mini", "Mini speed widget", true, Some("CmdOrCtrl+Shift+M"))?;
+            let pause = MenuItem::with_id(app, "pause", "Pause all", true, Some("CmdOrCtrl+Shift+P"))?;
+            let resume = MenuItem::with_id(app, "resume", "Resume all", true, Some("CmdOrCtrl+Shift+R"))?;
+            let quit = MenuItem::with_id(app, "quit", "Quit GetWort", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &mini, &pause, &resume, &quit])?;
+
+            let actions = engine.clone();
+            let widget_url = window_url.clone();
+
+            // The tray must have an icon: without one Windows registers the
+            // entry but draws nothing. `bundle.icon` is embedded in the binary,
+            // so `default_window_icon()` is the RGBA asset the installers ship.
+            let Some(tray_icon) = app.default_window_icon().cloned() else {
+                return Err("GetWort has no window icon: add one to bundle.icon in tauri.conf.json".into());
+            };
+
+            let tray = TrayIconBuilder::with_id("getwort-tray")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("GetWort — download manager")
+                .icon(tray_icon)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "show" => show_main(app),
+                    "mini" => {
+                        if let Some(window) = app.get_webview_window("mini") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        } else if let Ok(target) = format!("{widget_url}/?mini=1").parse() {
+                            let _ = WebviewWindowBuilder::new(
+                                app,
+                                "mini",
+                                WebviewUrl::External(target),
+                            )
+                            .title("GetWort")
+                            .inner_size(336.0, 148.0)
+                            .resizable(false)
+                            .decorations(false)
+                            .always_on_top(true)
+                            .skip_taskbar(true)
+                            .build();
+                        }
+                    }
+                    "pause" => actions.pause_all(),
+                    "resume" => actions.resume_all(),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                });
+
+            tray.build(app)?;
+
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building the GetWort window");
 
-    app.run(move |_handle, event| {
+    app.run(move |handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
             shared.save();
+        }
+        // Second launch of the same portable folder: bring the window forward
+        // instead of leaving the user with nothing.
+        if let tauri::RunEvent::Ready = event {
+            show_main(handle);
         }
     });
 }

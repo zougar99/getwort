@@ -4,20 +4,30 @@ use crate::config;
 use crate::job;
 use crate::ratelimit::SpeedLimiter;
 use crate::store;
-use crate::types::{Download, Settings, Stats, Status, SystemInfo};
-use crate::util::{file_name_from_url, now_ms, sanitize_file_name, unique_path};
+use crate::types::{
+    Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
+};
+use crate::util::{
+    category_folder, category_of, file_name_from_url, now_ms, sanitize_file_name,
+    unique_path_avoiding,
+};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 pub struct AddInput {
     pub url: String,
+    /// Extra sources tried when the primary one fails.
+    pub mirrors: Vec<String>,
+    pub priority: Option<u8>,
+    pub limit: Option<u64>,
+    pub max_retries: Option<u32>,
     pub dir: Option<String>,
     pub file_name: Option<String>,
     pub connections: Option<u32>,
@@ -32,15 +42,53 @@ pub struct Shared {
     pub settings: Mutex<Settings>,
     pub events: broadcast::Sender<String>,
     pub limiter: Arc<SpeedLimiter>,
-    pub client: Client,
+    /// Rebuilt when the proxy or user agent changes.
+    pub client: RwLock<Client>,
+    /// Lifetime bytes, mirrored into state.json.
+    pub all_time: AtomicU64,
+    /// Bytes finished since this process started.
+    pub session: AtomicU64,
+    /// (timestamp ms, total speed B/s) samples for the statistics chart.
+    pub history: Mutex<Vec<(u64, f64)>>,
+    /// Recent human-readable lines, shown in Settings → Tools.
+    pub logs: Mutex<VecDeque<(u64, String, String)>>,
+    /// Unix ms until the global limit is bypassed (turbo mode), or 0.
+    pub turbo_until: AtomicU64,
+    /// Downloads currently sitting below the low-speed threshold.
+    pub slow_since: Mutex<HashMap<String, Instant>>,
+    /// 1/0 cache of the disk guard, refreshed every few seconds.
+    pub disk_ok: AtomicU64,
+    pub disk_checked_at: AtomicU64,
+    pub disk_warned_at: AtomicU64,
+    /// Best speed ever seen per download, for the adaptive connection trimmer.
+    pub peaks: Mutex<HashMap<String, f64>>,
+    /// Last time the watchers were polled (unix ms).
+    pub watchers_checked_at: AtomicU64,
+    /// Last time the inbox folder was scanned (unix ms).
+    pub inbox_checked_at: AtomicU64,
+    /// Per-host connection accounting shared by every download.
+    pub hosts: Arc<crate::hosts::HostLimits>,
+    /// Finished downloads, the calendar and the per-host totals (history.json).
+    pub finished: Mutex<crate::history::History>,
+    /// File DNA: the identity of every finished file (dna.json).
+    pub dna: Mutex<crate::dna::Dna>,
+    /// The last AutoPilot runs, newest first (in memory: it is a feed, not a log).
+    pub pilot_runs: Mutex<std::collections::VecDeque<crate::pilot::Run>>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
     pub stops: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub jobs: Mutex<HashSet<String>>,
     pub samples: Mutex<HashMap<String, (u64, Instant)>>,
+    /// Which worker is streaming which segment (`id` → segment indexes).
+    pub claims: Mutex<HashMap<String, HashSet<usize>>>,
+    /// Per-download limiters, keyed by download id, with their rate.
+    pub limiters: Mutex<HashMap<String, (u64, Arc<SpeedLimiter>)>>,
     pub started: Instant,
     pub last_save: Mutex<Instant>,
+    /// Fingerprint of the per-host lessons already on disk, so `hosts.json` is
+    /// only rewritten when a server actually taught us something new.
+    pub remembered: Mutex<String>,
 }
 
 impl Shared {
@@ -50,6 +98,112 @@ impl Shared {
         self.settings.lock().unwrap().clone()
     }
 
+    /// Cheap clone of the HTTP client (reqwest clients are `Arc` inside).
+    pub fn client(&self) -> Client {
+        self.client.read().unwrap().clone()
+    }
+
+    pub fn rebuild_client(&self) {
+        let settings = self.settings();
+        let client = crate::net::build_client(&settings.user_agent, &settings.proxy);
+        *self.client.write().unwrap() = client;
+    }
+
+    /// Byte total that survives restarts.
+    pub fn all_time(&self) -> u64 {
+        self.all_time.load(Ordering::Relaxed)
+    }
+
+    pub fn session_total(&self) -> u64 {
+        self.session.load(Ordering::Relaxed)
+    }
+
+    /// Record finished bytes: bumps both counters and persists lazily.
+    pub fn add_finished_bytes(&self, bytes: u64) {
+        self.all_time.fetch_add(bytes, Ordering::Relaxed);
+        self.session.fetch_add(bytes, Ordering::Relaxed);
+        self.mark_dirty();
+    }
+
+    /// One finished download → history entry, day bucket, host totals.
+    pub fn record_finished(&self, record: &Download) {
+        let completed_at = record.completed_at.unwrap_or_else(now_ms);
+        let average = match record.started_at {
+            Some(started) if completed_at > started => {
+                record.size as f64 / ((completed_at - started) as f64 / 1000.0)
+            }
+            _ => 0.0,
+        };
+        let entry = crate::history::HistoryEntry {
+            id: record.id.clone(),
+            file_name: record.file_name.clone(),
+            dir: record.dir.clone(),
+            url: record.url.clone(),
+            host: host_of(&record.url),
+            size: record.size,
+            started_at: record.started_at,
+            completed_at,
+            average,
+            checksum: record.checksum.clone(),
+            verified: record.verified,
+        };
+        let mut finished = self.finished.lock().unwrap();
+        finished.record(entry);
+        finished.save(&self.data_dir);
+    }
+
+    /// POST the configured webhook for `event`, if one is set. Detached: a slow
+    /// receiver must never hold up a finished download.
+    pub fn deliver_webhook(self: &Arc<Self>, event: &str, record: &Download) {
+        let settings = self.settings();
+        let url = settings.webhook_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let secret = settings.webhook_secret.clone();
+        let payload = json!({
+            "event": event,
+            "file": {
+                "name": record.file_name,
+                "path": record.file_path,
+                "dir": record.dir,
+                "size": record.size,
+                "url": record.url,
+            },
+            "download": {
+                "id": record.id,
+                "checksum": record.checksum,
+                "verified": record.verified,
+                "error": record.error,
+            },
+            "at": now_ms(),
+        });
+        let shared = self.clone();
+        let event = event.to_string();
+        tokio::spawn(async move {
+            let delivery = crate::webhook::deliver(&shared.client(), &url, &secret, payload).await;
+            let message = if delivery.ok {
+                format!("webhook {event} → {url} ok ({} attempt(s))", delivery.attempts)
+            } else {
+                format!(
+                    "webhook {event} → {url} failed (status {}, {} attempt(s))",
+                    delivery.status, delivery.attempts
+                )
+            };
+            shared.log(if delivery.ok { "info" } else { "warn" }, message);
+        });
+    }
+
+    /// Speed history, newest last.
+    pub fn history(&self) -> Vec<Value> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, speed)| json!({ "t": at, "speed": speed }))
+            .collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<Download> {
         self.downloads
             .lock()
@@ -57,6 +211,18 @@ impl Shared {
             .iter()
             .find(|download| download.id == id)
             .cloned()
+    }
+
+    /// Paths already owned by queued/downloading entries, so two downloads of
+    /// the same filename never write into the same file.
+    pub fn reserved_paths(&self, except: Option<&str>) -> HashSet<String> {
+        self.downloads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|download| Some(download.id.as_str()) != except)
+            .map(|download| download.file_path.clone())
+            .collect()
     }
 
     pub fn list(&self) -> Vec<Download> {
@@ -79,6 +245,8 @@ impl Shared {
         let items = self.downloads.lock().unwrap();
         let mut stats = Stats {
             total: items.len() as u64,
+            session_downloaded: self.session_total(),
+            all_time_downloaded: self.all_time(),
             ..Stats::default()
         };
         for download in items.iter() {
@@ -103,7 +271,9 @@ impl Shared {
     }
 
     pub fn system(&self) -> SystemInfo {
-        config::system_info(&self.settings(), &self.data_dir, self.desktop, self.started)
+        let mut info = config::system_info(&self.settings(), &self.data_dir, self.desktop, self.started);
+        info.turbo_until = self.turbo_until();
+        info
     }
 
     // ---------------------------------------------------------------- events
@@ -116,6 +286,82 @@ impl Shared {
         if let Some(download) = self.get(id) {
             self.emit(json!({ "type": "download", "download": download, "reason": reason }));
         }
+    }
+
+    /// Append a line to the in-memory log (newest last, capped at 300).
+    pub fn log(&self, level: &str, message: impl Into<String>) {
+        let mut logs = self.logs.lock().unwrap();
+        logs.push_back((now_ms(), level.to_string(), message.into()));
+        while logs.len() > 300 {
+            logs.pop_front();
+        }
+    }
+
+    pub fn logs(&self) -> Vec<Value> {
+        self.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(at, level, message)| json!({ "at": at, "level": level, "message": message }))
+            .collect()
+    }
+
+    /// Unix ms until the global limit is bypassed (0 = not in turbo).
+    pub fn turbo_until(&self) -> u64 {
+        self.turbo_until.load(Ordering::Relaxed)
+    }
+
+    /// Bypass the global limit for `minutes`, or stop it with 0.
+    pub fn set_turbo(&self, minutes: u64) {
+        let until = if minutes == 0 {
+            0
+        } else {
+            now_ms() + minutes * 60_000
+        };
+        self.turbo_until.store(until, Ordering::Relaxed);
+        if minutes == 0 {
+            self.log("info", "Turbo mode stopped");
+            self.toast("Speed limit back on", "info");
+        } else {
+            self.log("info", format!("Turbo mode: no global limit for {minutes} min"));
+            self.toast(&format!("Turbo for {minutes} min — limit off"), "success");
+        }
+        self.emit(json!({ "type": "turbo", "until": until }));
+    }
+
+    /// Record one AutoPilot run in the in-memory feed.
+    pub fn push_pilot_run(&self, run: crate::pilot::Run) {
+        {
+            let mut runs = self.pilot_runs.lock().unwrap();
+            runs.push_front(run.clone());
+            while runs.len() > crate::pilot::RUN_CAP {
+                runs.pop_back();
+            }
+        }
+        self.emit(json!({ "type": "pilot", "run": run }));
+    }
+
+    /// A pipeline moved or renamed a finished file: keep the record (and its
+    /// DNA entry) pointing at the real path.
+    pub fn relocate_download(&self, id: &str, dir: &std::path::Path, file_name: &str) {
+        let dir_string = dir.to_string_lossy().to_string();
+        let path = dir.join(file_name).to_string_lossy().to_string();
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            if let Some(record) = downloads.iter_mut().find(|record| record.id == id) {
+                record.dir = dir_string.clone();
+                record.file_name = file_name.to_string();
+                record.file_path = path.clone();
+                record.part_path = format!("{path}.getwort.part");
+            }
+        }
+        {
+            let mut dna = self.dna.lock().unwrap();
+            dna.relocate(id, &dir_string, file_name, &path);
+            dna.save(&self.data_dir);
+        }
+        self.mark_dirty();
+        self.emit_download(id, "relocated");
     }
 
     pub fn toast(&self, message: &str, level: &str) {
@@ -131,9 +377,28 @@ impl Shared {
     pub fn save(&self) {
         let settings = self.settings();
         let downloads = self.downloads.lock().unwrap().clone();
-        store::save(&self.data_dir, &settings, &downloads);
+        let all_time = self.all_time();
+        store::save(&self.data_dir, &settings, &downloads, all_time);
+        self.save_remembered();
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();
+    }
+
+    /// `hosts.json`: what each server taught us about how many sockets it
+    /// tolerates, so a restart does not start the lesson over.
+    pub fn save_remembered(&self) {
+        let learned = self.hosts.learned();
+        let fingerprint = learned
+            .iter()
+            .map(|(host, limit)| format!("{host}={limit}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut written = self.remembered.lock().unwrap();
+        if *written == fingerprint {
+            return;
+        }
+        crate::hosts::save_remembered(&self.data_dir, &learned);
+        *written = fingerprint;
     }
 
     pub fn maybe_save(&self) {
@@ -148,6 +413,33 @@ impl Shared {
 
     // ------------------------------------------------------------------ add
 
+    /// First enabled rule whose pattern matches this download, if any.
+    fn match_rule<'a>(&self, rules: &'a [crate::types::Rule], url: &str, name: &str) -> Option<&'a crate::types::Rule> {
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(|value| value.to_string()))
+            .unwrap_or_default();
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, tail)| tail.to_lowercase())
+            .unwrap_or_default();
+
+        rules.iter().find(|rule| {
+            if !rule.enabled || rule.pattern.trim().is_empty() {
+                return false;
+            }
+            let needle = rule.pattern.trim().to_lowercase();
+            let haystack = match rule.field.as_str() {
+                "host" => host.to_lowercase(),
+                "name" => name.to_lowercase(),
+                "ext" => extension.clone(),
+                _ => url.to_lowercase(),
+            };
+            // `*` is allowed at both ends; everything else is a plain substring.
+            haystack.contains(needle.trim_matches('*'))
+        })
+    }
+
     pub fn add(self: &Arc<Self>, input: AddInput) -> Result<Download, String> {
         let parsed = reqwest::Url::parse(input.url.trim())
             .map_err(|_| format!("Invalid link: {}", input.url))?;
@@ -156,30 +448,122 @@ impl Shared {
         }
         let url = parsed.to_string();
         let settings = self.settings();
-        let dir = input
+
+        if settings.duplicate_check {
+            let existing = self.downloads.lock().unwrap().iter().any(|download| {
+                download.url == url
+                    && !matches!(
+                        download.status,
+                        Status::Completed | Status::Failed | Status::Canceled
+                    )
+            });
+            if existing {
+                return Err("Already in the list".to_string());
+            }
+        }
+
+        let explicit_dir = input
             .dir
             .clone()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| !value.trim().is_empty());
+        let dir = explicit_dir
+            .clone()
             .unwrap_or_else(|| settings.download_dir.clone());
 
         let requested = match input.file_name.as_deref() {
             Some(name) if !name.trim().is_empty() => sanitize_file_name(name.trim(), "download"),
             _ => file_name_from_url(&url).unwrap_or_else(|| "download".to_string()),
         };
+
+        // Packagizer: the first matching rule can redirect the folder, the
+        // priority, the per-download limit or the connection count.
+        let rule = self.match_rule(&settings.rules, &url, &requested);
+        let mut dir = dir;
+        if let Some(rule) = rule {
+            if !rule.dir.trim().is_empty() {
+                let target = std::path::Path::new(rule.dir.trim());
+                if std::fs::create_dir_all(target).is_ok() {
+                    dir = target.to_string_lossy().to_string();
+                }
+            }
+        }
         let auto_named = input
             .file_name
             .as_deref()
             .map(|name| name.trim().is_empty())
             .unwrap_or(true);
-        let (file_name, file_path) = unique_path(&dir, &requested);
+        // Auto-sort puts each file in a per-category folder, but only when the
+        // user did not pick a folder themselves.
+        let rule_dir = rule.is_some_and(|rule| !rule.dir.trim().is_empty());
+        // "Remember this folder for <Category>": a folder the user chose once in
+        // the save dialog outranks the auto-sort subfolder, but never a folder
+        // the caller passed explicitly.
+        let remembered = if explicit_dir.is_none() && !rule_dir {
+            settings
+                .category_dirs
+                .get(category_of(&requested, None))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let dir = match remembered {
+            Some(folder) if std::fs::create_dir_all(&folder).is_ok() => folder,
+            _ if settings.auto_sort && !rule_dir && explicit_dir.is_none() => {
+                let folder = category_folder(category_of(&requested, None));
+                let target = std::path::Path::new(&dir).join(folder);
+                let _ = std::fs::create_dir_all(&target);
+                target.to_string_lossy().to_string()
+            }
+            _ => dir,
+        };
+
+        let reserved = self.reserved_paths(None);
+        let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
         let connections = input
             .connections
+            .or_else(|| rule.and_then(|rule| rule.connections))
             .unwrap_or(settings.connections)
             .clamp(1, 32);
+
+        let created_at = {
+            let items = self.downloads.lock().unwrap();
+            let latest = items.iter().map(|item| item.created_at).max().unwrap_or(0);
+            now_ms().max(latest + 1)
+        };
+
+        let mut sources = vec![url.clone()];
+        for mirror in &input.mirrors {
+            let mirror = mirror.trim();
+            if mirror.is_empty() || sources.iter().any(|known| known == mirror) {
+                continue;
+            }
+            if matches!(
+                reqwest::Url::parse(mirror).map(|parsed| parsed.scheme().to_string()),
+                Ok(scheme) if scheme == "http" || scheme == "https"
+            ) {
+                sources.push(mirror.to_string());
+            }
+        }
 
         let record = Download {
             id: uuid::Uuid::new_v4().to_string(),
             url,
+            urls: sources,
+            category: category_of(&file_name, None).to_string(),
+            priority: input
+                .priority
+                .or_else(|| rule.and_then(|rule| rule.priority))
+                .unwrap_or(PRIORITY_NORMAL)
+                .min(PRIORITY_LOW),
+            limit: input
+                .limit
+                .or_else(|| rule.and_then(|rule| rule.limit))
+                .unwrap_or(0),
+            max_retries: input
+                .max_retries
+                .unwrap_or(settings.max_retries)
+                .max(1),
             final_url: None,
             file_name,
             dir,
@@ -192,7 +576,7 @@ impl Shared {
             } else {
                 Status::Paused
             },
-            created_at: now_ms(),
+            created_at,
             started_at: None,
             completed_at: None,
             speed: 0.0,
@@ -217,14 +601,187 @@ impl Shared {
             headers: input.headers.clone(),
             manual_start: Some(!input.start),
             auto_named: Some(auto_named),
+            note: None,
+            needs_target: false,
             segments: Vec::new(),
         };
 
         self.downloads.lock().unwrap().push(record.clone());
+        self.log(
+            "info",
+            format!("Added {} ({})", record.file_name, record.id.chars().take(8).collect::<String>()),
+        );
         self.emit_download(&record.id, "added");
         self.save();
         self.tick();
         Ok(record)
+    }
+
+    /// A captured link that is waiting for "where do I put this?".
+    ///
+    /// The download already exists (so the UI has an id and the queue has a row),
+    /// but it is Paused and marked, and `tick()` will not start it.
+    pub fn mark_needs_target(&self, id: &str) -> Result<(), String> {
+        let mut found = false;
+        {
+            let mut items = self.downloads.lock().unwrap();
+            if let Some(download) = items.iter_mut().find(|item| item.id == id) {
+                download.needs_target = true;
+                download.status = Status::Paused;
+                download.speed = 0.0;
+                download.eta = None;
+                download.active_connections = 0;
+                found = true;
+            }
+        }
+        if !found {
+            return Err("Download not found".to_string());
+        }
+        self.emit_download(id, "target");
+        self.save();
+        Ok(())
+    }
+
+    /// Store what the one-byte probe learned, so the save dialog can show the
+    /// size, the MIME type and range support before anything starts.
+    ///
+    /// Runs *behind* the dialog (the extension only waits 1.2 s for the capture
+    /// call), so it also renames the file when the server's `Content-Disposition`
+    /// knows better than the URL did — but only while the question is still open
+    /// and only when the name came from the URL in the first place.
+    pub fn probe_capture(&self, id: &str, result: &crate::probe::ProbeResult, auto_named: bool) {
+        self.update(id, |download| {
+            if result.size > 0 {
+                download.size = result.size;
+            }
+            download.resumable = result.resumable;
+            if result.content_type.is_some() {
+                download.content_type = result.content_type.clone();
+            }
+            if result.etag.is_some() {
+                download.etag = result.etag.clone();
+            }
+            if result.last_modified.is_some() {
+                download.last_modified = result.last_modified.clone();
+            }
+            if !result.final_url.is_empty() {
+                download.final_url = Some(result.final_url.clone());
+            }
+            download.category =
+                category_of(&download.file_name, download.content_type.as_deref()).to_string();
+        });
+
+        if auto_named {
+            let rename = self.get(id).filter(|download| download.needs_target).and_then(|record| {
+                let suggested = result
+                    .disposition
+                    .clone()
+                    .or_else(|| result.url_name.clone())
+                    .map(|name| sanitize_file_name(&name, "download"))?;
+                (suggested != record.file_name).then_some((record.dir.clone(), suggested))
+            });
+            if let Some((dir, requested)) = rename {
+                let reserved = self.reserved_paths(Some(id));
+                let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
+                self.update(id, |download| {
+                    download.category = category_of(&file_name, download.content_type.as_deref())
+                        .to_string();
+                    download.file_name = file_name.clone();
+                    download.file_path = file_path.clone();
+                    download.part_path = format!("{file_path}.getwort.part");
+                });
+            }
+        }
+        self.emit_download(id, "probe");
+    }
+
+    /// "Remember this folder for Compressed" — one map entry, applied by `add`.
+    pub fn remember_folder(&self, category: &str, dir: &str) -> Settings {
+        let mut settings = self.settings();
+        let category = category.trim();
+        if category.is_empty() || dir.trim().is_empty() {
+            return settings;
+        }
+        settings
+            .category_dirs
+            .insert(category.to_string(), dir.trim().to_string());
+        *self.settings.lock().unwrap() = settings.clone();
+        self.save();
+        self.log("info", format!("Remembered {} for {}", dir.trim(), category));
+        self.emit(json!({ "type": "settings", "settings": settings }));
+        settings
+    }
+
+    /// Answer the question above: folder, name, and whether to start.
+    ///
+    /// The path is computed by the same helper `add()` uses, so two files with
+    /// the same name never land on each other — the dialog cannot break that.
+    pub fn set_target(
+        self: &Arc<Self>,
+        id: &str,
+        dir: Option<String>,
+        file_name: Option<String>,
+        start: bool,
+        category: Option<String>,
+        note: Option<String>,
+    ) -> Result<Download, String> {
+        let record = self.get(id).ok_or_else(|| "Download not found".to_string())?;
+        if !record.needs_target {
+            return Err("That download is already on its way".to_string());
+        }
+        let dir = dir
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| record.dir.clone());
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Err(format!("Could not create the folder {dir}"));
+        }
+        let requested = file_name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| sanitize_file_name(&value, "download"))
+            .unwrap_or_else(|| record.file_name.clone());
+        let reserved = self.reserved_paths(Some(id));
+        let (file_name, file_path) = unique_path_avoiding(&dir, &requested, &reserved);
+        // The dialog's Category select wins when it names a real bucket.
+        let requested_category = category
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| {
+                matches!(
+                    value.as_str(),
+                    "video" | "audio" | "image" | "archive" | "document" | "program" | "other"
+                )
+            });
+        let category = requested_category.unwrap_or_else(|| {
+            crate::util::category_of(&file_name, record.content_type.as_deref()).to_string()
+        });
+
+        self.update(id, |download| {
+            download.dir = dir.clone();
+            download.file_name = file_name.clone();
+            download.file_path = file_path.clone();
+            download.part_path = format!("{file_path}.getwort.part");
+            download.category = category.clone();
+            download.needs_target = false;
+            download.note = note
+                .as_deref()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(|value| value.chars().take(500).collect());
+            download.manual_start = Some(!start);
+            download.status = if start { Status::Queued } else { Status::Paused };
+            download.error = None;
+        });
+        self.log(
+            "info",
+            format!("Saving {file_name} to {dir}{}", if start { "" } else { " (paused)" }),
+        );
+        self.emit_download(id, "target");
+        self.save();
+        if start {
+            self.tick();
+        }
+        self.get(id).ok_or_else(|| "Download not found".to_string())
     }
 
     // ------------------------------------------------------------- controls
@@ -247,6 +804,7 @@ impl Shared {
         if let Some(sender) = self.stops.lock().unwrap().get(id) {
             let _ = sender.send(true);
         }
+        self.log("info", format!("Paused {id}"));
         self.update(id, |download| {
             if download.status.is_active() {
                 download.status = Status::Paused;
@@ -269,10 +827,16 @@ impl Shared {
             if download.status == Status::Completed {
                 return Ok(download.clone());
             }
+            // A capture with no folder yet must be answered by the dialog, not
+            // quietly started in the default folder.
+            if download.needs_target {
+                return Err("Choose a folder for this file first".to_string());
+            }
             download.status = Status::Queued;
             download.error = None;
             download.manual_start = Some(false);
         }
+        self.log("info", format!("Resumed {id}"));
         self.emit_download(id, "resumed");
         self.tick();
         self.get(id).ok_or_else(|| "Download not found".to_string())
@@ -311,6 +875,9 @@ impl Shared {
         if let Some(sender) = self.stops.lock().unwrap().remove(id) {
             let _ = sender.send(true);
         }
+        self.claims.lock().unwrap().remove(id);
+        self.limiters.lock().unwrap().remove(id);
+        self.samples.lock().unwrap().remove(id);
         self.emit(json!({ "type": "removed", "id": id }));
         self.save();
 
@@ -349,6 +916,10 @@ impl Shared {
             let mut items = self.downloads.lock().unwrap();
             let mut ids = Vec::new();
             for download in items.iter_mut() {
+                // Pending captures keep waiting: they have no answer yet.
+                if download.needs_target {
+                    continue;
+                }
                 if download.status == Status::Paused || download.status == Status::Failed {
                     download.status = Status::Queued;
                     download.error = None;
@@ -400,10 +971,65 @@ impl Shared {
         Ok(())
     }
 
+    // ------------------------------------------------------------ work pool
+
+    /// Which worker is streaming which range (used by the queue of workers).
+    pub fn claim_work(&self, id: &str) -> Option<usize> {
+        let mut downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter_mut().find(|download| download.id == id)?;
+        let mut claims = self.claims.lock().unwrap();
+        let taken = claims.entry(id.to_string()).or_default();
+        job::claim_from(record, taken)
+    }
+
+    pub fn release_claim(&self, id: &str, index: usize) {
+        if let Some(taken) = self.claims.lock().unwrap().get_mut(id) {
+            taken.remove(&index);
+        }
+    }
+
+    pub fn clear_claims(&self, id: &str) {
+        self.claims.lock().unwrap().remove(id);
+    }
+
+    pub fn segment_pos(&self, id: &str, index: usize) -> Option<u64> {
+        let downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter().find(|download| download.id == id)?;
+        record.segments.get(index).map(|segment| segment.pos)
+    }
+
+    pub fn segment_end(&self, id: &str, index: usize) -> Option<u64> {
+        let downloads = self.downloads.lock().unwrap();
+        let record = downloads.iter().find(|download| download.id == id)?;
+        record.segments.get(index).map(|segment| segment.end)
+    }
+
+    /// The token bucket a worker must pass through: the per-download limit when
+    /// one is set, otherwise the global one.
+    pub fn limiter_for(&self, id: &str, limit: u64) -> Arc<SpeedLimiter> {
+        if limit == 0 {
+            return self.limiter.clone();
+        }
+        let mut limiters = self.limiters.lock().unwrap();
+        if let Some((rate, limiter)) = limiters.get(id).cloned() {
+            if rate == limit {
+                return limiter;
+            }
+            limiter.set_rate(limit);
+            limiters.insert(id.to_string(), (limit, limiter.clone()));
+            return limiter;
+        }
+        let limiter = Arc::new(SpeedLimiter::new(limit));
+        limiters.insert(id.to_string(), (limit, limiter.clone()));
+        limiter
+    }
+
     // ------------------------------------------------------------- settings
 
     pub fn update_settings(&self, patch: &Value) -> Settings {
         let mut settings = self.settings();
+        let previous_agent = settings.user_agent.clone();
+        let previous_proxy = settings.proxy.clone();
         if let Some(dir) = patch.get("downloadDir").and_then(|value| value.as_str()) {
             if !dir.trim().is_empty() {
                 settings.download_dir = dir.trim().to_string();
@@ -438,18 +1064,600 @@ impl Shared {
                 settings.accent = value.to_string();
             }
         }
+        if let Some(value) = patch.get("clipboardWatch").and_then(|value| value.as_bool()) {
+            settings.clipboard_watch = value;
+        }
+        if let Some(value) = patch.get("launchAtLogin").and_then(|value| value.as_bool()) {
+            settings.launch_at_login = value;
+            apply_autostart(value);
+        }
+        if let Some(value) = patch.get("userAgent").and_then(|value| value.as_str()) {
+            settings.user_agent = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("proxy").and_then(|value| value.as_str()) {
+            settings.proxy = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("maxRetries").and_then(|value| value.as_u64()) {
+            settings.max_retries = (value as u32).clamp(1, 50);
+        }
+        if let Some(value) = patch.get("autoSort").and_then(|value| value.as_bool()) {
+            settings.auto_sort = value;
+        }
+        if let Some(value) = patch.get("duplicateCheck").and_then(|value| value.as_bool()) {
+            settings.duplicate_check = value;
+        }
+        if let Some(value) = patch.get("scheduleEnabled").and_then(|value| value.as_bool()) {
+            settings.schedule_enabled = value;
+        }
+        if let Some(value) = patch.get("scheduleStart").and_then(|value| value.as_str()) {
+            if crate::util::minutes_of_day(value).is_some() || value.is_empty() {
+                settings.schedule_start = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("scheduleEnd").and_then(|value| value.as_str()) {
+            if crate::util::minutes_of_day(value).is_some() || value.is_empty() {
+                settings.schedule_end = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("scheduleLimit") {
+            let limit = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.schedule_limit);
+            settings.schedule_limit = limit;
+        }
+        if let Some(value) = patch.get("utcOffsetMinutes").and_then(|value| value.as_i64()) {
+            settings.utc_offset_minutes = value.clamp(-14 * 60, 14 * 60);
+        }
+        if let Some(value) = patch.get("shutdownWhenDone").and_then(|value| value.as_bool()) {
+            settings.shutdown_when_done = value;
+        }
+        if let Some(value) = patch.get("onCompleteCommand").and_then(|value| value.as_str()) {
+            settings.on_complete_command = value.to_string();
+        }
+        if let Some(value) = patch.get("lowSpeedLimit") {
+            let limit = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.low_speed_limit);
+            settings.low_speed_limit = limit;
+        }
+        if let Some(value) = patch.get("lowSpeedSeconds").and_then(|value| value.as_u64()) {
+            settings.low_speed_seconds = value.clamp(5, 3600);
+        }
+        if let Some(value) = patch.get("lowSpeedAction").and_then(|value| value.as_str()) {
+            if matches!(value, "pause" | "retry") {
+                settings.low_speed_action = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("turboMinutes").and_then(|value| value.as_u64()) {
+            self.set_turbo(value);
+        }
+        if let Some(value) = patch.get("adaptiveConnections").and_then(|value| value.as_bool()) {
+            settings.adaptive_connections = value;
+        }
+        if let Some(value) = patch.get("allowLan").and_then(|value| value.as_bool()) {
+            settings.allow_lan = value;
+        }
+        if let Some(value) = patch.get("closeToTray").and_then(|value| value.as_bool()) {
+            settings.close_to_tray = value;
+        }
+        if let Some(value) = patch.get("maxPerHost").and_then(|value| value.as_u64()) {
+            settings.max_per_host = value.min(64) as u32;
+            self.hosts.set_cap(settings.max_per_host);
+        }
+        if let Some(value) = patch.get("soundEnabled").and_then(|value| value.as_bool()) {
+            settings.sound_enabled = value;
+        }
+        if let Some(value) = patch.get("openFolderOnComplete").and_then(|value| value.as_bool()) {
+            settings.open_folder_on_complete = value;
+        }
+        if let Some(value) = patch.get("inboxEnabled").and_then(|value| value.as_bool()) {
+            settings.inbox_enabled = value;
+        }
+        if let Some(value) = patch.get("inboxDir").and_then(|value| value.as_str()) {
+            settings.inbox_dir = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("webhookUrl").and_then(|value| value.as_str()) {
+            settings.webhook_url = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("webhookSecret").and_then(|value| value.as_str()) {
+            settings.webhook_secret = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("soundPack").and_then(|value| value.as_str()) {
+            if matches!(value, "chime" | "soft" | "blip" | "arcade") {
+                settings.sound_pack = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("soundVolume").and_then(|value| value.as_u64()) {
+            settings.sound_volume = value.min(100) as u32;
+        }
+        if let Some(value) = patch.get("soundOnComplete").and_then(|value| value.as_bool()) {
+            settings.sound_on_complete = value;
+        }
+        if let Some(value) = patch.get("soundOnError").and_then(|value| value.as_bool()) {
+            settings.sound_on_error = value;
+        }
+        if let Some(value) = patch.get("soundOnAllDone").and_then(|value| value.as_bool()) {
+            settings.sound_on_all_done = value;
+        }
+        if let Some(value) = patch.get("soundOnAdd").and_then(|value| value.as_bool()) {
+            settings.sound_on_add = value;
+        }
+        if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
+            settings.api_token = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("pairingCode").and_then(|value| value.as_str()) {
+            let code = normalise_pairing_code(value);
+            if code.len() == 8 {
+                settings.pairing_code = code;
+            }
+        }
+        if let Some(value) = patch.get("askWhereToSave").and_then(|value| value.as_bool()) {
+            settings.ask_where_to_save = value;
+        }
+        if let Some(value) = patch.get("doneDialog").and_then(|value| value.as_bool()) {
+            settings.done_dialog = value;
+        }
+        if let Some(value) = patch.get("hfToken").and_then(|value| value.as_str()) {
+            settings.hf_token = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("hfMirror").and_then(|value| value.as_str()) {
+            settings.hf_mirror = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("ytDlpBin").and_then(|value| value.as_str()) {
+            settings.yt_dlp_bin = value.trim().to_string();
+        }
+        // AutoPilot pipelines: the UI sends the whole list, so replacing it is
+        // the only operation. Invalid entries are dropped instead of failing the
+        // whole save.
+        if let Some(value) = patch.get("pipelines") {
+            if let Some(list) = value.as_array() {
+                let mut pipelines: Vec<crate::pilot::Pipeline> = Vec::new();
+                for item in list {
+                    if let Ok(pipeline) = serde_json::from_value::<crate::pilot::Pipeline>(item.clone()) {
+                        if !pipeline.name.trim().is_empty() {
+                            pipelines.push(pipeline);
+                        }
+                    }
+                }
+                pipelines.truncate(40);
+                settings.pipelines = pipelines;
+            }
+        }
+        if let Some(value) = patch.get("uploadUrl").and_then(|value| value.as_str()) {
+            settings.upload_url = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("uploadUser").and_then(|value| value.as_str()) {
+            settings.upload_user = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("uploadPassword").and_then(|value| value.as_str()) {
+            settings.upload_password = value.to_string();
+        }
+        if let Some(value) = patch.get("watchers") {
+            if let Ok(watchers) = serde_json::from_value::<Vec<crate::types::Watcher>>(value.clone()) {
+                settings.watchers = watchers.into_iter().take(30).collect();
+            }
+        }
+        if let Some(value) = patch.get("language").and_then(|value| value.as_str()) {
+            if matches!(value, "en" | "ar" | "fr") {
+                settings.language = value.to_string();
+            }
+        }
+        if let Some(value) = patch.get("rules") {
+            if let Ok(rules) = serde_json::from_value::<Vec<crate::types::Rule>>(value.clone()) {
+                settings.rules = rules.into_iter().take(50).collect();
+            }
+        }
+        // The save dialog's "remember this folder" map, edited from Settings.
+        if let Some(value) = patch.get("categoryDirs").and_then(|value| value.as_object()) {
+            settings.category_dirs = value
+                .iter()
+                .filter_map(|(key, value)| {
+                    let key = key.trim().to_ascii_lowercase();
+                    let dir = value.as_str().unwrap_or_default().trim().to_string();
+                    (!key.is_empty() && !dir.is_empty()).then_some((key, dir))
+                })
+                .collect();
+        }
+        if let Some(value) = patch.get("minFreeDisk") {
+            let bytes = value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
+                .unwrap_or(settings.min_free_disk);
+            settings.min_free_disk = bytes;
+        }
 
-        self.limiter.set_rate(settings.speed_limit);
+        let network_changed = settings.user_agent != previous_agent
+            || settings.proxy != previous_proxy;
         *self.settings.lock().unwrap() = settings.clone();
+        self.limiter.set_rate(self.effective_speed_limit());
+        if network_changed {
+            self.rebuild_client();
+        }
         self.save();
+        self.log("info", "Settings updated");
         self.emit(json!({ "type": "settings", "settings": settings }));
         settings
     }
 
+    /// Speed limit that should be in force right now: the schedule window can
+    /// override the plain global limit ("slow at night").
+    pub fn effective_speed_limit(&self) -> u64 {
+        if self.turbo_until() > now_ms() {
+            return 0;
+        }
+        let settings = self.settings();
+        if !settings.schedule_enabled || settings.schedule_limit == 0 {
+            return settings.speed_limit;
+        }
+        let start = crate::util::minutes_of_day(&settings.schedule_start).unwrap_or(60);
+        let end = crate::util::minutes_of_day(&settings.schedule_end).unwrap_or(420);
+        let local = (now_ms() as i64 / 60_000 + settings.utc_offset_minutes).rem_euclid(1440);
+        let inside = if start <= end {
+            local >= start && local < end
+        } else {
+            local >= start || local < end
+        };
+        if inside {
+            settings.schedule_limit
+        } else {
+            settings.speed_limit
+        }
+    }
+
+    pub fn set_priority(self: &Arc<Self>, id: &str, priority: u8) -> Result<Download, String> {
+        if self.get(id).is_none() {
+            return Err("Download not found".to_string());
+        }
+        let priority = priority.min(PRIORITY_LOW);
+        self.update(id, |download| download.priority = priority);
+        self.emit_download(id, "status");
+        self.save();
+        self.tick();
+        self.get(id).ok_or_else(|| "Download not found".to_string())
+    }
+
+    pub fn set_limit(&self, id: &str, limit: u64) -> Result<Download, String> {
+        if self.get(id).is_none() {
+            return Err("Download not found".to_string());
+        }
+        self.update(id, |download| download.limit = limit);
+        {
+            let mut limiters = self.limiters.lock().unwrap();
+            if limit == 0 {
+                limiters.remove(id);
+            } else {
+                limiters.insert(id.to_string(), (limit, Arc::new(SpeedLimiter::new(limit))));
+            }
+        }
+        self.emit_download(id, "status");
+        self.save();
+        self.get(id).ok_or_else(|| "Download not found".to_string())
+    }
+
+
+    // ------------------------------------------------------------- watchers
+
+    /// Poll watched feeds/pages at most once a minute; each watcher has its own
+    /// 10-minute interval. Called from `tick`, so the UI never has to.
+    /// Drop a link list (`links.txt`, a `.url`, an `.m3u8`) into the inbox folder
+    /// and the ticker queues it, then archives the file to `inbox/.done/`.
+    /// Only plain text lists are read here; JSON/metalink go through
+    /// `POST /api/downloads/import` so one parser stays authoritative.
+    fn check_inbox(self: &Arc<Self>) {
+        let now = now_ms();
+        {
+            let last = self.inbox_checked_at.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < 60_000 {
+                return;
+            }
+            self.inbox_checked_at.store(now, Ordering::Relaxed);
+        }
+        let settings = self.settings();
+        if !settings.inbox_enabled {
+            return;
+        }
+        let dir = if settings.inbox_dir.trim().is_empty() {
+            std::path::PathBuf::from(&settings.download_dir).join("inbox")
+        } else {
+            std::path::PathBuf::from(settings.inbox_dir.trim())
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !matches!(extension.as_str(), "txt" | "url" | "list" | "m3u" | "m3u8") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut added = 0;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if !(line.starts_with("http://") || line.starts_with("https://")) {
+                    continue;
+                }
+                let input = AddInput {
+                    url: line.to_string(),
+                    mirrors: Vec::new(),
+                    priority: None,
+                    limit: None,
+                    max_retries: None,
+                    dir: None,
+                    file_name: None,
+                    connections: None,
+                    checksum: None,
+                    checksum_type: None,
+                    headers: None,
+                    start: true,
+                };
+                if self.add(input).is_ok() {
+                    added += 1;
+                }
+            }
+            let done = dir.join(".done");
+            let _ = std::fs::create_dir_all(&done);
+            if let Some(name) = path.file_name() {
+                let _ = std::fs::rename(&path, done.join(name));
+            }
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("?")
+                .to_string();
+            self.log(
+                "info",
+                format!("inbox: {added} link(s) queued from {name}"),
+            );
+        }
+    }
+
+    pub fn check_watchers(self: &Arc<Self>) {
+        let settings = self.settings();
+        if settings.watchers.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.watchers_checked_at.load(Ordering::Relaxed)) < 60_000 {
+            return;
+        }
+        self.watchers_checked_at.store(now, Ordering::Relaxed);
+
+        let due: Vec<usize> = settings
+            .watchers
+            .iter()
+            .enumerate()
+            .filter(|(_, watcher)| {
+                watcher.enabled
+                    && !watcher.url.trim().is_empty()
+                    && now.saturating_sub(watcher.last_check) > 10 * 60_000
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        for index in due {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared.poll_watcher(index).await;
+            });
+        }
+    }
+
+    /// Force every watcher to run now (Settings → “Check now”).
+    pub fn check_watchers_now(self: &Arc<Self>) {
+        let count = self.settings().watchers.len();
+        for index in 0..count {
+            let shared = self.clone();
+            tokio::spawn(async move {
+                shared.poll_watcher(index).await;
+            });
+        }
+    }
+
+    async fn poll_watcher(self: Arc<Self>, index: usize) {
+        let settings = self.settings();
+        let Some(watcher) = settings.watchers.get(index).cloned() else {
+            return;
+        };
+        let label = if watcher.name.trim().is_empty() {
+            watcher.url.clone()
+        } else {
+            watcher.name.clone()
+        };
+
+        let client = self.client();
+        let text = match client.get(&watcher.url).send().await {
+            Ok(response) => match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    self.log("warn", format!("Watcher {label}: {error}"));
+                    return;
+                }
+            },
+            Err(error) => {
+                self.log("warn", format!("Watcher {label}: cannot fetch ({error})"));
+                return;
+            }
+        };
+
+        let needle = watcher.pattern.trim().trim_matches('*').to_lowercase();
+        let mut seen = watcher.seen.clone();
+        let mut added = 0usize;
+
+        for url in extract_links(&text) {
+            if !needle.is_empty() && !url.to_lowercase().contains(&needle) {
+                continue;
+            }
+            if seen.iter().any(|known| known == &url) {
+                continue;
+            }
+            let input = AddInput {
+                url: url.clone(),
+                mirrors: Vec::new(),
+                priority: None,
+                limit: None,
+                max_retries: None,
+                dir: if watcher.dir.trim().is_empty() {
+                    None
+                } else {
+                    Some(watcher.dir.clone())
+                },
+                file_name: None,
+                connections: None,
+                checksum: None,
+                checksum_type: None,
+                headers: None,
+                start: true,
+            };
+            match self.add(input) {
+                Ok(download) => {
+                    added += 1;
+                    seen.push(url);
+                    self.log("success", format!("Watcher {label} → {}", download.file_name));
+                }
+                Err(_) => {
+                    // Duplicate or invalid: remember it so we stop trying.
+                    seen.push(url);
+                }
+            }
+            if added >= 20 {
+                break;
+            }
+        }
+
+        let mut current = self.settings();
+        if let Some(entry) = current.watchers.get_mut(index) {
+            entry.last_check = now_ms();
+            if seen.len() > 200 {
+                let excess = seen.len() - 200;
+                seen.drain(0..excess);
+            }
+            entry.seen = seen;
+        }
+        *self.settings.lock().unwrap() = current.clone();
+        self.save();
+        self.emit(json!({ "type": "settings", "settings": current }));
+        if added == 0 {
+            self.log("info", format!("Watcher {label}: nothing new"));
+        }
+    }
+
+    // --------------------------------------------------------------- upload
+
+    /// Optional WebDAV upload once a file is complete (Nextcloud, ownCloud, a
+    /// NAS…). Failures are logged, never fatal for the download.
+    pub fn upload_after_finish(self: &Arc<Self>, record: &Download) {
+        let settings = self.settings();
+        if settings.upload_url.trim().is_empty() {
+            return;
+        }
+        let shared = self.clone();
+        let record = record.clone();
+        let base = settings.upload_url.trim().trim_end_matches('/').to_string();
+        let file_name = record.file_name.clone();
+        let file_path = record.file_path.clone();
+        let user = settings.upload_user.clone();
+        let password = settings.upload_password.clone();
+
+        tokio::spawn(async move {
+            let target = format!(
+                "{}/{}",
+                base,
+                file_name.replace(' ', "%20").replace('#', "%23")
+            );
+            let bytes = match tokio::fs::read(&file_path).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    shared.log("warn", format!("Upload {file_name}: cannot read file ({error})"));
+                    return;
+                }
+            };
+            let size = bytes.len() as u64;
+            let mut request = shared.client().put(&target).body(bytes);
+            if !user.is_empty() {
+                request = request.basic_auth(&user, Some(&password));
+            }
+            match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    shared.log(
+                        "success",
+                        format!(
+                            "Uploaded {} ({}) to {}",
+                            file_name,
+                            crate::util::format_bytes(size),
+                            base
+                        ),
+                    );
+                }
+                Ok(response) => shared.log(
+                    "warn",
+                    format!("Upload {file_name}: server said {}", response.status()),
+                ),
+                Err(error) => shared.log("warn", format!("Upload {file_name}: {error}")),
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- queue
 
+    /// `false` when the configured free-space floor is not met. Cheap: the
+    /// filesystem is asked at most once every three seconds.
+    fn disk_guard_ok(&self, settings: &crate::types::Settings) -> bool {
+        if settings.min_free_disk == 0 {
+            return true;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.disk_checked_at.load(Ordering::Relaxed)) < 3_000 {
+            return self.disk_ok.load(Ordering::Relaxed) == 1;
+        }
+        let ok = fs2::available_space(&settings.download_dir)
+            .map(|free| free >= settings.min_free_disk)
+            .unwrap_or(true);
+        self.disk_ok.store(u64::from(ok), Ordering::Relaxed);
+        self.disk_checked_at.store(now, Ordering::Relaxed);
+        ok
+    }
+
     pub fn tick(self: &Arc<Self>) {
+        let desired = self.effective_speed_limit();
+        if self.limiter.rate() != desired {
+            self.limiter.set_rate(desired);
+        }
+        let guard_settings = self.settings();
+        let disk_ok = self.disk_guard_ok(&guard_settings);
+        if !disk_ok {
+            let now = now_ms();
+            if now.saturating_sub(self.disk_warned_at.load(Ordering::Relaxed)) > 60_000 {
+                self.disk_warned_at.store(now, Ordering::Relaxed);
+                let free = fs2::available_space(&guard_settings.download_dir).unwrap_or(0);
+                self.log(
+                    "warn",
+                    format!(
+                        "Disk guard: {} free, below the {} floor — holding new downloads",
+                        crate::util::format_bytes(free),
+                        crate::util::format_bytes(guard_settings.min_free_disk)
+                    ),
+                );
+            }
+        }
         loop {
+            if !disk_ok {
+                break;
+            }
             let max_concurrent = self.settings().max_concurrent.max(1) as usize;
             let (active, next) = {
                 let items = self.downloads.lock().unwrap();
@@ -462,7 +1670,7 @@ impl Shared {
                     .filter(|download| {
                         download.status == Status::Queued && download.manual_start != Some(true)
                     })
-                    .min_by_key(|download| download.created_at)
+                    .min_by_key(|download| (download.priority, download.created_at))
                     .map(|download| download.id.clone());
                 (active, next)
             };
@@ -475,10 +1683,39 @@ impl Shared {
             self.start_job(id);
         }
         self.measure_speeds();
+        self.record_history();
+        self.check_watchers();
+        self.check_inbox();
         self.maybe_save();
     }
 
+    /// One sample every ~2 seconds, capped at five minutes of history.
+    fn record_history(&self) {
+        let speed = {
+            let items = self.downloads.lock().unwrap();
+            items
+                .iter()
+                .filter(|download| download.status.is_active())
+                .map(|download| download.speed)
+                .sum::<f64>()
+        };
+        let mut history = self.history.lock().unwrap();
+        if let Some((at, _)) = history.last() {
+            if now_ms().saturating_sub(*at) < 1_900 {
+                return;
+            }
+        }
+        history.push((now_ms(), speed));
+        let len = history.len();
+        if len > 150 {
+            history.drain(0..len - 150);
+        }
+    }
+
     fn start_job(self: &Arc<Self>, id: String) {
+        if self.jobs.lock().unwrap().contains(&id) {
+            return;
+        }
         {
             let mut items = self.downloads.lock().unwrap();
             let Some(record) = items.iter_mut().find(|download| download.id == id) else {
@@ -512,7 +1749,7 @@ impl Shared {
         });
     }
 
-    fn measure_speeds(&self) {
+    fn measure_speeds(self: &Arc<Self>) {
         let now = Instant::now();
         let active: Vec<(String, u64, u64)> = {
             let items = self.downloads.lock().unwrap();
@@ -567,6 +1804,132 @@ impl Shared {
             });
             self.emit_download(&id, "progress");
         }
+
+        self.guard_low_speed();
+        self.adapt_connections(&self.settings());
+    }
+
+    /// Trim connections when a download's throughput collapses against its own
+    /// peak — a busy origin often rewards fewer, fatter streams.
+    fn adapt_connections(&self, settings: &crate::types::Settings) {
+        if !settings.adaptive_connections {
+            return;
+        }
+        let mut trims: Vec<(String, u32, f64, f64)> = Vec::new();
+        {
+            let mut peaks = self.peaks.lock().unwrap();
+            let mut items = self.downloads.lock().unwrap();
+            for download in items.iter_mut() {
+                if !download.status.is_active() {
+                    continue;
+                }
+                let peak = peaks
+                    .entry(download.id.clone())
+                    .or_insert_with(|| download.speed);
+                if download.speed > *peak {
+                    *peak = download.speed;
+                }
+                if download.connections > 2
+                    && *peak > 1_500_000.0
+                    && download.speed > 0.0
+                    && download.speed < *peak * 0.45
+                {
+                    download.connections -= 2;
+                    trims.push((
+                        download.id.clone(),
+                        download.connections,
+                        download.speed,
+                        *peak,
+                    ));
+                }
+            }
+            let live: Vec<String> = items.iter().map(|download| download.id.clone()).collect();
+            peaks.retain(|id, _| live.contains(id));
+        }
+        for (id, connections, speed, peak) in trims {
+            let name = self
+                .get(&id)
+                .map(|download| download.file_name)
+                .unwrap_or_else(|| id.clone());
+            self.log(
+                "info",
+                format!(
+                    "Adaptive: {} dropped to {} connections ({:.1} MB/s vs {:.1} MB/s peak)",
+                    name,
+                    connections,
+                    speed / 1_048_576.0,
+                    peak / 1_048_576.0
+                ),
+            );
+            self.emit_download(&id, "status");
+            self.save();
+        }
+    }
+
+    /// Watchdog: a download that stays under the configured
+    /// rate for long enough is either paused or restarted from scratch.
+    fn guard_low_speed(self: &Arc<Self>) {
+        let settings = self.settings();
+        if settings.low_speed_limit == 0 {
+            self.slow_since.lock().unwrap().clear();
+            return;
+        }
+
+        let now = Instant::now();
+        let active: Vec<(String, f64)> = {
+            let items = self.downloads.lock().unwrap();
+            items
+                .iter()
+                .filter(|download| download.status == Status::Downloading)
+                .map(|download| (download.id.clone(), download.speed))
+                .collect()
+        };
+
+        let mut fired: Vec<String> = Vec::new();
+        {
+            let mut slow = self.slow_since.lock().unwrap();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (id, speed) in &active {
+                seen.insert(id.clone());
+                if *speed < settings.low_speed_limit as f64 {
+                    let since = *slow.entry(id.clone()).or_insert(now);
+                    if now.duration_since(since).as_secs() >= settings.low_speed_seconds {
+                        fired.push(id.clone());
+                    }
+                } else {
+                    slow.remove(id);
+                }
+            }
+            slow.retain(|key, _| seen.contains(key));
+        }
+
+        for id in fired {
+            self.slow_since.lock().unwrap().remove(&id);
+            let name = self
+                .get(&id)
+                .map(|download| download.file_name)
+                .unwrap_or_else(|| id.clone());
+            if settings.low_speed_action == "retry" {
+                self.log("warn", format!("{name}: too slow, restarting from scratch"));
+                self.toast(&format!("{name} is too slow — restarting"), "info");
+                if let Some(sender) = self.stops.lock().unwrap().get(&id) {
+                    let _ = sender.send(true);
+                }
+                self.update(&id, |download| {
+                    download.segments.clear();
+                    download.downloaded = 0;
+                    download.status = Status::Queued;
+                    download.speed = 0.0;
+                    download.eta = None;
+                    download.active_connections = 0;
+                });
+                self.emit_download(&id, "status");
+            } else {
+                self.log("warn", format!("{name}: too slow, pausing"));
+                self.toast(&format!("{name} is too slow — paused"), "info");
+                let _ = self.pause(&id);
+            }
+        }
     }
 }
 
@@ -583,6 +1946,162 @@ fn launch(candidates: Vec<(String, Vec<String>)>) {
             }
         }
     });
+}
+
+/// Eight characters from an unambiguous alphabet (`A1B2C3D4`); the extension
+/// compares the normalised form, so `a1b2-c3d4` works too.
+pub fn new_pairing_code() -> String {
+    // No 0/O/1/I: the code is meant to be read out loud or typed on a phone.
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    bytes
+        .iter()
+        .take(8)
+        .map(|byte| ALPHABET[(*byte as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// Strip the dashes and spaces a human types along with the code.
+pub fn normalise_pairing_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// A 32-character bearer token for the extension (only generated while pairing).
+pub fn new_api_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Host part of a URL, or an empty string when the URL is unusable.
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+pub fn run_completion_command(command: &str, download: &Download) {
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return;
+    }
+    let download = download.clone();
+    std::thread::spawn(move || {
+        let mut process = if cfg!(target_os = "windows") {
+            let mut process = Command::new("cmd");
+            process.arg("/C").arg(&command);
+            process
+        } else {
+            let mut process = Command::new("sh");
+            process.arg("-c").arg(&command);
+            process
+        };
+        let _ = process
+            .env("GETWORT_FILE", &download.file_path)
+            .env("GETWORT_NAME", &download.file_name)
+            .env("GETWORT_DIR", &download.dir)
+            .env("GETWORT_URL", &download.url)
+            .env("GETWORT_SIZE", download.size.to_string())
+            .status();
+    });
+}
+
+/// Ask the OS to power off. The caller decides *when* (empty queue only).
+pub fn shutdown_machine() {
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("shutdown").args(["/s", "/t", "60"]).status();
+        #[cfg(not(target_os = "windows"))]
+        {
+            if Command::new("systemctl").arg("poweroff").status().is_err() {
+                let _ = Command::new("shutdown").arg("-h").arg("now").status();
+            }
+        }
+    });
+}
+
+/// The `reg` argv for the per-user Run key.
+///
+/// Pure on purpose: the string is the part that can be wrong, and a test on
+/// another platform can still assert it without touching a registry.
+pub(crate) fn autostart_run_key_args(exe: &str, enabled: bool) -> Vec<String> {
+    let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if enabled {
+        vec![
+            "add".to_string(),
+            run_key.to_string(),
+            "/v".to_string(),
+            "GetWort".to_string(),
+            "/t".to_string(),
+            "REG_SZ".to_string(),
+            "/d".to_string(),
+            exe.to_string(),
+            "/f".to_string(),
+        ]
+    } else {
+        vec![
+            "delete".to_string(),
+            run_key.to_string(),
+            "/v".to_string(),
+            "GetWort".to_string(),
+            "/f".to_string(),
+        ]
+    }
+}
+
+/// The XDG autostart file body. Quoted, because a path with spaces is the
+/// normal case on a desktop.
+pub(crate) fn autostart_desktop_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=GetWort\nComment=Download manager\nExec=\"{exe}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// Start with the system, or stop doing that.
+///
+/// Windows: the per-user `Run` key. Linux: an XDG autostart entry. Both are
+/// best-effort — a locked-down machine may refuse, and that must never stop the
+/// engine from running. The path is the executable that is running now, so a
+/// portable folder keeps pointing at itself.
+pub fn apply_autostart(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        // `reg` with a fixed argv, never through a shell: the only variable part
+        // is our own executable path.
+        launch(vec![(
+            "reg".to_string(),
+            autostart_run_key_args(&exe, enabled),
+        )]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(home).join(".config/autostart");
+        let file = dir.join("getwort.desktop");
+        if enabled {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(file, autostart_desktop_entry(&exe));
+        } else {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // A LaunchAgent plist would go in ~/Library/LaunchAgents. Not written
+        // here: it needs launchd to load it, and nothing tests that.
+        let _ = (enabled, exe);
+    }
 }
 
 pub fn open_external(path: &str) {
@@ -621,4 +2140,124 @@ pub fn reveal_in_folder(path: &str) {
         ]
     };
     launch(candidates);
+}
+
+
+/// Pull http(s) links out of an RSS/Atom feed or an HTML page. Deliberately
+/// tiny: `<link>`, `<enclosure url>`, `href=` and `url=` attributes.
+pub fn extract_links(text: &str) -> Vec<String> {
+    fn push(list: &mut Vec<String>, value: &str) {
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if (value.starts_with("http://") || value.starts_with("https://"))
+            && !list.iter().any(|known| known == value)
+        {
+            list.push(value.to_string());
+        }
+    }
+
+    let mut links: Vec<String> = Vec::new();
+
+    // <link href="…"> (Atom) and <link>…</link> (RSS)
+    let mut rest = text;
+    while let Some(open) = rest.find("<link") {
+        let after = &rest[open..];
+        let Some(tag_end) = after.find('>') else { break };
+        let tag = &after[..tag_end];
+        if let Some(start) = tag.find("href=\"") {
+            let value = &tag[start + 6..];
+            if let Some(end) = value.find('"') {
+                push(&mut links, &value[..end]);
+            }
+        } else {
+            let body = &after[tag_end + 1..];
+            if let Some(close) = body.find("</link>") {
+                push(&mut links, &body[..close]);
+            }
+        }
+        rest = &after[tag_end + 1..];
+    }
+
+    // <enclosure url="…"> and every href= on the page.
+    for marker in ["url=\"", "href=\""] {
+        let mut cursor = 0;
+        while let Some(found) = text[cursor..].find(marker) {
+            let start = cursor + found + marker.len();
+            let tail = &text[start..];
+            let Some(end) = tail.find('"') else { break };
+            push(&mut links, &tail[..end]);
+            cursor = start + end + 1;
+        }
+    }
+
+    links
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_links_from_feeds_and_pages() {
+        let rss = r#"
+            <rss><channel>
+              <item><title>Ep 12</title><link>https://cdn.example/ep12.mp3</link></item>
+              <item><enclosure url="https://cdn.example/ep13.mp3" type="audio/mpeg"/></item>
+            </channel></rss>"#;
+        let links = extract_links(rss);
+        assert!(links.iter().any(|link| link == "https://cdn.example/ep12.mp3"));
+        assert!(links.iter().any(|link| link == "https://cdn.example/ep13.mp3"));
+
+        let page = r#"<a href="https://files.example/a.iso">a</a><a href="/relative">b</a>"#;
+        let links = extract_links(page);
+        assert_eq!(links, vec!["https://files.example/a.iso".to_string()]);
+
+        // No duplicates, and js: links are ignored.
+        let twice = r#"<a href="https://x.example/1.zip">1</a><a href="https://x.example/1.zip">1</a><a href="javascript:void(0)">j</a>"#;
+        assert_eq!(extract_links(twice).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::{autostart_desktop_entry, autostart_run_key_args};
+
+    #[test]
+    fn enabling_writes_the_run_key() {
+        let args = autostart_run_key_args("C:\\Apps\\getwort.exe", true);
+        assert_eq!(args[0], "add");
+        assert_eq!(args[1], "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        assert_eq!(args[2], "/v");
+        assert_eq!(args[3], "GetWort");
+        assert_eq!(args[6], "/d");
+        assert_eq!(args[7], "C:\\Apps\\getwort.exe");
+        assert_eq!(args.last().map(String::as_str), Some("/f"));
+    }
+
+    #[test]
+    fn disabling_deletes_the_run_key() {
+        let args = autostart_run_key_args("/opt/getwort", false);
+        assert_eq!(args[0], "delete");
+        assert_eq!(args[3], "GetWort");
+        assert!(args.contains(&"/f".to_string()));
+        // Deleting must never carry a value: that would recreate the key.
+        assert!(!args.contains(&"/d".to_string()));
+    }
+
+    #[test]
+    fn the_desktop_entry_quotes_a_path_with_spaces() {
+        let entry = autostart_desktop_entry("/home/me/My Apps/getwort");
+        assert!(entry.starts_with("[Desktop Entry]\n"));
+        assert!(entry.contains("Exec=\"/home/me/My Apps/getwort\""));
+        assert!(entry.contains("Type=Application"));
+        assert!(entry.ends_with("\n"));
+    }
+
+    #[test]
+    fn the_desktop_entry_has_one_line_per_key() {
+        let entry = autostart_desktop_entry("/usr/bin/getwort");
+        let lines: Vec<&str> = entry.lines().collect();
+        assert_eq!(lines[0], "[Desktop Entry]");
+        assert!(lines.iter().all(|line| !line.trim().is_empty()));
+        assert!(lines.iter().filter(|line| line.contains('=')).count() >= 5);
+    }
 }

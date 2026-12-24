@@ -73,10 +73,6 @@ async fn serve_file(State(file): State<Arc<TestFile>>, headers: HeaderMap) -> Re
         .unwrap()
 }
 
-async fn missing() -> StatusCode {
-    StatusCode::NOT_FOUND
-}
-
 async fn spawn_source(data: Vec<u8>, honor_ranges: bool) -> String {
     let file = Arc::new(TestFile { data, honor_ranges });
     let router = Router::new()
@@ -129,6 +125,10 @@ fn add_download(
     shared
         .add(AddInput {
             url,
+            mirrors: Vec::new(),
+            priority: None,
+            limit: None,
+            max_retries: None,
             dir: Some(dir.to_string_lossy().to_string()),
             file_name: None,
             connections: Some(connections),
@@ -136,6 +136,35 @@ fn add_download(
             checksum_type: Some("sha256".to_string()),
             headers: None,
             start: true,
+        })
+        .expect("download should be accepted")
+}
+
+
+fn add_with(
+    shared: &Arc<Shared>,
+    url: String,
+    mirrors: Vec<String>,
+    dir: &PathBuf,
+    connections: u32,
+    priority: Option<u8>,
+    limit: Option<u64>,
+    start: bool,
+) -> getwort_engine::types::Download {
+    shared
+        .add(AddInput {
+            url,
+            mirrors,
+            priority,
+            limit,
+            max_retries: None,
+            dir: Some(dir.to_string_lossy().to_string()),
+            file_name: None,
+            connections: Some(connections),
+            checksum: None,
+            checksum_type: None,
+            headers: None,
+            start,
         })
         .expect("download should be accepted")
 }
@@ -441,4 +470,281 @@ async fn broadcasts_events_to_subscribers() {
     assert!(saw_completed, "expected a completed event");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_a_mirror_when_the_primary_source_is_dead() {
+    let data = payload(700_000);
+    let dead = spawn_source(payload(10), true).await;
+    let good = spawn_source(data.clone(), true).await;
+    let root = work_dir("mirror");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_with(
+        &server.shared,
+        format!("{dead}/gone"),
+        vec![format!("{good}/file.bin")],
+        &target,
+        4,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(download.urls.len(), 2);
+
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "the mirror should have rescued the download: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+    let finished = server.shared.get(&download.id).unwrap();
+    assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn priority_decides_which_queued_download_starts_first() {
+    let data = payload(4_000_000);
+    let base = spawn_source(data, true).await;
+    let root = work_dir("priority");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    server
+        .shared
+        .update_settings(&json!({ "maxConcurrent": 1, "speedLimit": 262_144 }));
+
+    let low = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(2), None, false);
+    let high = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(0), None, false);
+    let normal = add_with(&server.shared, format!("{base}/file.bin"), vec![], &target, 4, Some(1), None, false);
+
+    // Duplicate file names are fine: unique_path appends " (1)" and so on.
+    server.shared.resume_all();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let high_started = server
+        .shared
+        .get(&high.id)
+        .map(|item| item.status.is_active())
+        .unwrap_or(false);
+    assert!(high_started, "the high-priority download must run first");
+    for other in [&low.id, &normal.id] {
+        let status = server.shared.get(other).map(|item| item.status).unwrap();
+        assert_eq!(status, Status::Queued, "the queue must hold the rest");
+    }
+
+    server.shared.pause_all();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_per_download_limit_throttles_only_that_download() {
+    let data = payload(600_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("limit");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let started = std::time::Instant::now();
+    let download = add_with(
+        &server.shared,
+        format!("{base}/file.bin"),
+        vec![],
+        &target,
+        4,
+        None,
+        Some(200_000),
+        true,
+    );
+
+    assert!(wait_for(&server.shared, &download.id, Status::Completed).await);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1200),
+        "600 KB at 200 KB/s should take seconds, took {elapsed:?}"
+    );
+    assert_eq!(std::fs::read(&server.shared.get(&download.id).unwrap().file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_pool_covers_the_file_exactly_once() {
+    let data = payload(6_000_000);
+    let base = spawn_source(data.clone(), true).await;
+    let root = work_dir("pool");
+    let server = engine(&root).await;
+    let target = root.join("out");
+    std::fs::create_dir_all(&target).unwrap();
+
+    let download = add_download(&server.shared, format!("{base}/file.bin"), &target, 8, None);
+    assert!(
+        wait_for(&server.shared, &download.id, Status::Completed).await,
+        "pool download failed: {:?}",
+        server.shared.get(&download.id).map(|item| (item.status, item.error))
+    );
+
+    let finished = server.shared.get(&download.id).unwrap();
+    assert!(finished.segments.len() > 1);
+    let mut bounds: Vec<(u64, u64)> = finished
+        .segments
+        .iter()
+        .map(|segment| (segment.start, segment.end))
+        .collect();
+    bounds.sort();
+    assert_eq!(bounds.first().unwrap().0, 0);
+    assert_eq!(bounds.last().unwrap().1, data.len() as u64);
+    for pair in bounds.windows(2) {
+        assert!(pair[0].1 <= pair[1].0, "segments must not overlap");
+    }
+    assert_eq!(std::fs::read(&finished.file_path).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mission_control_dna_and_autopilot_follow_a_finished_file() {
+    let data = payload(300_000);
+    let base = spawn_source(data, true).await;
+    let root = work_dir("mission");
+    let server = engine(&root).await;
+    let shared = server.shared.clone();
+    let target = work_dir("mission-out");
+    let client = reqwest::Client::new();
+
+    let record = add_download(
+        &shared,
+        format!("{base}/file.bin"),
+        &target,
+        4,
+        None,
+    );
+    assert!(wait_for(&shared, &record.id, Status::Completed).await);
+    assert!(wait_until(|| !shared.dna.lock().unwrap().entries.is_empty()).await);
+
+    // One call is enough for the whole Mission Control screen.
+    let mission = client
+        .get(format!("{}/api/mission", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(mission["queue"]["completed"], 1);
+    assert_eq!(mission["bytes"]["session"], 300_000);
+    assert_eq!(mission["dna"]["entries"], 1);
+    assert_eq!(mission["automation"]["pipelines"], 0);
+    assert!(mission["disk"]["free"].as_u64().unwrap() > 0);
+    assert!(mission["alerts"].is_array());
+
+    // File DNA: recorded on finish, hashed on demand, then verified.
+    let dna = client
+        .get(format!("{}/api/dna", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let entry = &dna["entries"][0];
+    assert_eq!(entry["fileName"], "file.bin");
+    // The host keeps its port here: it is the key the servers panel uses.
+    assert_eq!(entry["host"], base.trim_start_matches("http://"));
+    assert_eq!(entry["state"], "unknown");
+    assert!(entry["sha256"].is_null());
+
+    let verified = client
+        .post(format!("{}/api/dna/verify", server.url))
+        .json(&json!({ "id": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(verified["checked"], 1);
+    assert_eq!(verified["entries"][0]["state"], "ok");
+    assert_eq!(verified["entries"][0]["sha256"].as_str().unwrap().len(), 64);
+
+    // AutoPilot: save a pipeline, run it by hand, watch the file move.
+    let pipeline = json!({
+        "id": "p1",
+        "name": "File the bins",
+        "enabled": true,
+        "extensions": ["bin"],
+        "hosts": [],
+        "minSize": 0,
+        "steps": [
+            { "kind": "verify", "value": "" },
+            { "kind": "rename", "value": "kept-" }
+        ]
+    });
+    let saved = client
+        .patch(format!("{}/api/settings", server.url))
+        .json(&json!({ "pipelines": [pipeline] }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["settings"]["pipelines"][0]["name"], "File the bins");
+
+    let listed = client
+        .get(format!("{}/api/pipelines", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(listed["pipelines"].as_array().unwrap().len(), 1);
+    assert!(listed["templates"].as_array().unwrap().len() >= 3);
+
+    let ran = client
+        .post(format!("{}/api/pipelines/run", server.url))
+        .json(&json!({ "pipelineId": "p1", "downloadId": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(ran["outcome"], "ok");
+    assert!(target.join("kept-file.bin").exists(), "rename should have run");
+    assert!(!target.join("file.bin").exists());
+
+    // The record followed the file, so a second verify still says `ok`.
+    let moved = shared.get(&record.id).expect("the download is still there");
+    assert_eq!(moved.file_name, "kept-file.bin");
+    let again = client
+        .post(format!("{}/api/dna/verify", server.url))
+        .json(&json!({ "id": record.id }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(again["entries"][0]["state"], "ok");
+
+    let runs = client
+        .get(format!("{}/api/pipelines/runs", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(runs["runs"][0]["pipelineName"], "File the bins");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&target);
 }

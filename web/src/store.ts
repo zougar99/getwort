@@ -1,5 +1,8 @@
 import { useSyncExternalStore } from 'react';
-import { api, type AddPayload } from './api';
+import { api, eventsUrl, type AddPayload } from './api';
+import { configureSounds, playCue } from './sound';
+import { formatBytes, formatDuration, formatSpeed } from './format';
+import { appIsInBackground, notifyDesktop } from './notify';
 import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
 
 export interface AppState {
@@ -9,6 +12,10 @@ export interface AppState {
   connected: boolean;
   ready: boolean;
   toasts: Toast[];
+  /** A captured link waiting for "where do you want it?": drives the save dialog. */
+  capture: Download | null;
+  /** The file that just landed: drives the "Download complete" dialog. */
+  done: Download | null;
 }
 
 let state: AppState = {
@@ -18,14 +25,24 @@ let state: AppState = {
   connected: false,
   ready: false,
   toasts: [],
+  capture: null,
+  done: null,
 };
 
 const listeners = new Set<() => void>();
+/** Captures the user closed by hand: reopening the window must not re-ask. */
+const ignoredCaptures = new Set<string>();
+
+/** The first download still waiting for "where?" — for a fresh page load. */
+function pendingCapture(downloads: Download[]): Download | null {
+  return downloads.find((download) => download.needsTarget && !ignoredCaptures.has(download.id)) ?? null;
+}
 let source: EventSource | null = null;
 let toastCounter = 0;
 
 function set(patch: Partial<AppState>): void {
   state = { ...state, ...patch };
+  if ('settings' in patch) configureSounds(patch.settings ?? null);
   listeners.forEach((listener) => listener());
 }
 
@@ -44,11 +61,17 @@ export function getState(): AppState {
 
 // --------------------------------------------------------------------- toasts
 
-export function pushToast(message: string, level: Toast['level'] = 'info'): void {
+export function pushToast(
+  message: string,
+  level: Toast['level'] = 'info',
+  action?: Toast['action'],
+  actions?: Toast['actions'],
+): void {
   const id = `toast-${(toastCounter += 1)}`;
-  const toast: Toast = { id, level, message };
+  const toast: Toast = { id, level, message, action, actions };
   set({ toasts: [...state.toasts, toast].slice(-4) });
-  window.setTimeout(() => dismissToast(id), level === 'error' ? 7000 : 4200);
+  const sticky = Boolean(action || (actions && actions.length > 0));
+  window.setTimeout(() => dismissToast(id), sticky ? 10000 : level === 'error' ? 7000 : 4200);
 }
 
 export function dismissToast(id: string): void {
@@ -66,20 +89,135 @@ function upsert(download: Download): void {
   set({ downloads: next });
 }
 
+/** A download that is actually moving bytes (a queued file makes no sound). */
+function isRunning(download: Download): boolean {
+  return download.status === 'downloading' || download.status === 'probing';
+}
+
+function runningCount(downloads: Download[]): number {
+  return downloads.filter(isRunning).length;
+}
+
+// ----------------------------------------------------------------- run summary
+//
+// A "run" here is one stretch of work: it starts when the first download begins
+// moving bytes and ends when nothing is running anymore. The summary is built
+// from it, so a toast can say how much moved and how fast.
+
+let runFiles = 0;
+let runBytes = 0;
+let runSeconds = 0;
+
+function resetRun(): void {
+  runFiles = 0;
+  runBytes = 0;
+  runSeconds = 0;
+}
+
+function secondsBetween(from: number, to: number): number {
+  return Math.max(1, Math.round((to - from) / 1000));
+}
+
+/** Everything that happens when one file lands: toast, sound, OS, folder. */
+function announceFinish(download: Download): void {
+  const took = download.startedAt
+    ? secondsBetween(download.startedAt, download.completedAt ?? Date.now())
+    : null;
+  const size = download.size || download.downloaded;
+  const average = took ? size / took : 0;
+  const detail = [
+    formatBytes(size),
+    took ? `in ${formatDuration(took * 1000)}` : null,
+    average > 0 ? `avg ${formatSpeed(average)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  pushToast(`${download.fileName} — ${detail}`, 'success', undefined, [
+    { label: 'Open', run: () => void actions.open(download.id) },
+    { label: 'Folder', run: () => void actions.reveal(download.id) },
+  ]);
+
+  if (state.settings?.openFolderOnComplete) void actions.reveal(download.id);
+
+  if (state.settings?.notifyOnComplete && appIsInBackground()) {
+    notifyDesktop('Download finished', `${download.fileName}\n${detail}`);
+  }
+}
+
+/** The last file of a run is done: say what the queue achieved. */
+function announceRun(): void {
+  const elapsed = Math.max(1, Math.round(runSeconds));
+  const average = runBytes / elapsed;
+  const label = `${runFiles} file${runFiles === 1 ? '' : 's'} · ${formatBytes(runBytes)} · ${formatDuration(
+    elapsed * 1000,
+  )} · avg ${formatSpeed(average)}`;
+  pushToast(`Queue finished — ${label}`, 'success', undefined, [
+    { label: 'Open folder', run: () => void actions.openTarget('downloads') },
+  ]);
+  resetRun();
+}
+
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
+      const helloDownloads = [...event.downloads].sort((a, b) => b.createdAt - a.createdAt);
       set({
-        downloads: [...event.downloads].sort((a, b) => b.createdAt - a.createdAt),
+        downloads: helloDownloads,
         settings: event.settings,
         system: event.system,
         connected: true,
         ready: true,
+        // A capture that arrived while the window was closed is still pending.
+        capture: state.capture ?? pendingCapture(helloDownloads),
       });
       break;
-    case 'download':
+    case 'download': {
+      const previous = state.downloads.find((d) => d.id === event.download.id);
+      const before = runningCount(state.downloads);
       upsert(event.download);
+      const wasRunning = previous ? isRunning(previous) : false;
+      const finished = wasRunning && event.download.status === 'completed';
+      const failed = wasRunning && event.download.status === 'failed';
+      // The queue drained: one cue (and one summary) for the whole batch.
+      const drained = finished && before > 0 && runningCount(state.downloads) === 0;
+
+      // A capture that still needs a folder opens the save dialog. The row is
+      // already in the queue (Paused) so closing the app loses nothing.
+      if (event.download.needsTarget) {
+        // The probe keeps re-announcing the capture; a dialog the user closed
+        // stays closed until they ask for it again.
+        if (!ignoredCaptures.has(event.download.id)) set({ capture: event.download });
+      } else if (state.capture?.id === event.download.id) {
+        set({ capture: null });
+      }
+
+      if (finished) {
+        runFiles += 1;
+        runBytes += event.download.size || event.download.downloaded;
+        if (event.download.startedAt) {
+          runSeconds += secondsBetween(event.download.startedAt, event.download.completedAt ?? Date.now());
+        }
+        announceFinish(event.download);
+        // Prism's "Download complete" sheet, on top of the toast.
+        if (state.settings?.doneDialog !== false) set({ done: event.download });
+      } else if (failed) {
+        pushToast(
+          `${event.download.fileName} failed${event.download.error ? ` — ${event.download.error}` : ''}`,
+          'error',
+        );
+      }
+
+      if (drained) {
+        playCue('allDone');
+        if (runFiles > 0) announceRun();
+      } else if (finished) {
+        playCue('complete');
+      } else if (failed) {
+        playCue('error');
+      }
       break;
+    }
     case 'removed':
       set({ downloads: state.downloads.filter((d) => d.id !== event.id) });
       break;
@@ -97,11 +235,13 @@ function applyEvent(event: ServerEvent): void {
 export async function refresh(): Promise<void> {
   try {
     const snapshot = await api.state();
+    const loaded = [...snapshot.downloads].sort((a, b) => b.createdAt - a.createdAt);
     set({
-      downloads: [...snapshot.downloads].sort((a, b) => b.createdAt - a.createdAt),
+      downloads: loaded,
       settings: snapshot.settings,
       system: snapshot.system,
       ready: true,
+      capture: state.capture ?? pendingCapture(loaded),
     });
   } catch (err) {
     pushToast((err as Error).message, 'error');
@@ -111,15 +251,17 @@ export async function refresh(): Promise<void> {
 /** Live updates over Server-Sent Events; EventSource reconnects on its own. */
 export function connect(): () => void {
   if (source) return () => undefined;
-  source = new EventSource('/api/events');
+  source = new EventSource(eventsUrl());
 
   source.onopen = () => set({ connected: true });
 
   source.onmessage = (message) => {
     try {
       applyEvent(JSON.parse(message.data) as ServerEvent);
-    } catch {
-      /* ignore malformed frame */
+    } catch (err) {
+      // A malformed frame must not kill the stream, but a swallowed bug is
+      // worse than a noisy console.
+      console.warn('getwort: could not apply an event', err);
     }
   };
 
@@ -162,6 +304,105 @@ export const actions = {
       for (const error of result.errors) pushToast(`${error.url}: ${error.error}`, 'error');
       if (result.added.length === 1) pushToast(`Added ${result.added[0]!.fileName}`, 'success');
       else if (result.added.length > 1) pushToast(`Added ${result.added.length} downloads`, 'success');
+      if (result.added.length > 0) playCue('add');
+      return result;
+    }),
+
+  /** A link copied while the window was in front: ask where it should land. */
+  addFromClipboard: (url: string) =>
+    guard(async () => {
+      const result = await api.capture({ url });
+      set({ capture: result.download });
+      return result;
+    }),
+
+  hfFiles: (input: string) => guard(() => api.hfFiles(input)),
+
+  hfAdd: (payload: { input: string; path?: string; dir?: string }) =>
+    guard(async () => {
+      const result = await api.hfAdd(payload);
+      pushToast(
+        result.resolved.sha256
+          ? `Added ${result.resolved.path} — SHA-256 published`
+          : `Added ${result.resolved.path}`,
+        'success',
+      );
+      playCue('add');
+      await refresh();
+      return result;
+    }),
+
+  videoProbe: (url: string) => guard(() => api.videoProbe(url)),
+
+  videoAdd: (payload: { url: string; formatId?: string; mode?: 'video' | 'audio'; dir?: string }) =>
+    guard(async () => {
+      const result = await api.videoAdd(payload);
+      pushToast(
+        result.resolved.stream
+          ? `Added ${result.resolved.fileName} — segmented stream`
+          : `Added ${result.resolved.fileName}`,
+        'success',
+      );
+      playCue('add');
+      await refresh();
+      return result;
+    }),
+
+  /**
+   * Answer the save dialog. `start` false = "Download later" (queued, paused).
+   */
+  target: (
+    id: string,
+    payload: {
+      dir?: string;
+      fileName?: string;
+      category?: string;
+      start?: boolean;
+      remember?: boolean;
+      note?: string;
+    },
+  ) =>
+    guard(async () => {
+      const result = await api.target(id, payload);
+      ignoredCaptures.delete(id);
+      set({ capture: null });
+      upsert(result.download);
+      pushToast(
+        payload.start === false
+          ? `Queued ${result.download.fileName} — paused`
+          : `Downloading ${result.download.fileName}`,
+        'success',
+      );
+      return result;
+    }),
+
+  /** "Cancel" in the save dialog: the row was only a question, drop it. */
+  cancelCapture: (id: string) =>
+    guard(async () => {
+      set({ capture: null });
+      await api.remove(id);
+      set({ downloads: state.downloads.filter((download) => download.id !== id) });
+    }),
+
+  /** Reopen the save dialog for a capture whose window was already closed. */
+  askTarget: (download: Download) => {
+    ignoredCaptures.delete(download.id);
+    set({ capture: download });
+  },
+
+  dismissCapture: (id?: string) => {
+    if (id) ignoredCaptures.add(id);
+    set({ capture: null });
+  },
+
+  dismissDone: () => set({ done: null }),
+
+  /** The "Don't show again" checkbox in the complete dialog. */
+  hideDoneDialog: () =>
+    guard(async () => {
+      set({ done: null });
+      const result = await api.updateSettings({ doneDialog: false });
+      set({ settings: result.settings });
       return result;
     }),
 
@@ -171,9 +412,94 @@ export const actions = {
   start: (id: string) => guard(() => api.action(id, 'start')),
   open: (id: string) => guard(() => api.action(id, 'open')),
   reveal: (id: string) => guard(() => api.action(id, 'reveal')),
+  importList: (data: string, format: 'getwort' | 'aria2', start = true) =>
+    guard(async () => {
+      const result = await api.importList(data, format, start);
+      if (result.errors.length > 0) {
+        pushToast(`${result.added.length} imported, ${result.errors.length} skipped`, 'error');
+      } else {
+        pushToast(`${result.added.length} download${result.added.length === 1 ? '' : 's'} imported`, 'success');
+      }
+      await refresh();
+      return result;
+    }),
+
+  turbo: (minutes: number) =>
+    guard(async () => {
+      const result = await api.turbo(minutes);
+      await refresh();
+      pushToast(
+        minutes === 0 ? 'Turbo off — the limit is back' : `Turbo on for ${minutes} min`,
+        'success',
+      );
+      return result;
+    }),
+
+  openTarget: (target: 'downloads' | 'data' | 'url' | 'folder', path?: string) =>
+    guard(() => api.openTarget(target, path)),
+
+  cleanup: () =>
+    guard(async () => {
+      const result = await api.cleanup();
+      pushToast(
+        result.removed.length === 0
+          ? 'No stray part files'
+          : `Removed ${result.removed.length} stray part file(s)`,
+        'success',
+      );
+      return result;
+    }),
+
+  exportList: () =>
+    guard(async () => {
+      const data = await api.exportList();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `getwort-downloads-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      pushToast('Download list exported', 'success');
+    }),
+
+  setPriority: (id: string, value: number) => guard(() => api.action(id, 'priority', { value })),
+  setLimit: (id: string, value: number) => guard(() => api.action(id, 'limit', { value })),
+
   cancel: (id: string) => guard(() => api.remove(id)),
   remove: (id: string) => guard(() => api.remove(id)),
   removeWithFile: (id: string) => guard(() => api.remove(id, true)),
+
+  /** Remove, but keep the URL around for a few seconds so the toast can undo it. */
+  removeWithUndo: (download: Download, deleteFile = false) =>
+    guard(async () => {
+      await api.remove(download.id, deleteFile);
+      pushToast(`Removed ${download.fileName}`, 'info', {
+        label: 'Undo',
+        run: () => {
+          void actions.add({
+            url: download.url,
+            dir: download.dir,
+            fileName: download.fileName,
+            priority: download.priority,
+            limit: download.limit,
+            connections: download.connections,
+            mirrors: download.urls && download.urls.length > 1 ? download.urls.slice(1) : undefined,
+            start: false,
+          });
+        },
+      });
+    }),
+
+  /** Apply the same action to a batch, one request each (the API is per-id). */
+  bulkEach: (downloads: Download[], action: 'pause' | 'resume' | 'retry' | 'cancel') =>
+    guard(async () => {
+      if (action === 'cancel') {
+        await Promise.all(downloads.map((download) => api.remove(download.id).catch(() => undefined)));
+        return;
+      }
+      await Promise.all(downloads.map((download) => api.action(download.id, action).catch(() => undefined)));
+    }),
 
   toggle: (download: Download) => {
     if (download.status === 'downloading' || download.status === 'probing') return actions.pause(download.id);
@@ -188,8 +514,10 @@ export const actions = {
 
   updateSettings: (patch: Partial<Settings>) =>
     guard(async () => {
-      const settings = await api.updateSettings(patch);
-      set({ settings });
-      return settings;
+      // The engine answers with `{ settings, system }` — keep both in sync so
+      // the theme, accent and free-disk numbers react immediately.
+      const result = await api.updateSettings(patch);
+      set({ settings: result.settings, system: result.system ?? state.system });
+      return result.settings;
     }),
 };

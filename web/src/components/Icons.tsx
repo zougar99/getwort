@@ -164,6 +164,19 @@ export const Link = (p: Props) => (
   </Svg>
 );
 
+export const CornerDownLeft = (p: Props) => (
+  <Svg {...p}>
+    <path d="M20 5v6a3 3 0 0 1-3 3H5" />
+    <path d="m9 10-4 4 4 4" />
+  </Svg>
+);
+
+export const Command = (p: Props) => (
+  <Svg {...p}>
+    <path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3Z" />
+  </Svg>
+);
+
 export const Zap = (p: Props) => (
   <Svg {...p}>
     <path d="M13 3 5 13.5h5.5L11 21l8-10.5h-5.5Z" />
@@ -280,6 +293,23 @@ export const File = (p: Props) => (
   </Svg>
 );
 
+export const Radar = (p: Props) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <circle cx="12" cy="12" r="5" />
+    <circle cx="12" cy="12" r="1.4" />
+    <path d="M12 12 19 6.5" />
+  </Svg>
+);
+
+export const Dna = (p: Props) => (
+  <Svg {...p}>
+    <path d="M8 3c0 6 8 6 8 12M16 3c0 6-8 6-8 12" />
+    <path d="M8 21c0-2 8-2 8-4M16 21c0-2-8-2-8-4" />
+    <path d="M9.4 7h5.2M9.4 17h5.2" />
+  </Svg>
+);
+
 export const Sparkle = (p: Props) => (
   <Svg {...p}>
     <path d="M12 3.5 13.7 9l5.5 1.7-5.5 1.7L12 18l-1.7-5.6L4.8 10.7 10.3 9Z" />
@@ -309,8 +339,12 @@ export const Logo = ({ size = 28, ...rest }: Props) => (
     </defs>
     <rect x="2" y="2" width="28" height="28" rx="9" fill="url(#gw-logo)" opacity="0.16" />
     <rect x="2" y="2" width="28" height="28" rx="9" stroke="url(#gw-logo)" strokeWidth="1.2" opacity="0.7" />
-    <path d="M16 8v9" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" />
-    <path d="m11.5 13.5 4.5 4.5 4.5-4.5" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M10.5 22.5h11" stroke="url(#gw-logo)" strokeWidth="2.4" strokeLinecap="round" opacity="0.55" />
+    <g stroke="url(#gw-logo)" strokeWidth="1.8" strokeLinecap="round" opacity="0.45">
+      <path d="M7 9.5h3.5M21.5 9.5H25" />
+      <path d="M7 13.2h2.6M22.4 13.2H25" />
+    </g>
+    <path d="M16 8v8.6" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" />
+    <path d="m12 13 4 4 4-4" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M10.5 22.6h11" stroke="url(#gw-logo)" strokeWidth="2.3" strokeLinecap="round" opacity="0.55" />
   </svg>
 );

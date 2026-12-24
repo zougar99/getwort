@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -91,9 +92,46 @@ jobs:
           { echo '### UI build failed'; echo; echo '```'; npm run typecheck 2>&1 | tail -c 20000; git diff --stat -- web/dist; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
+  extension:
+    name: Extension · syntax + lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every script must parse
+        run: |
+          set -e
+          for file in extension/*.js; do
+            node --check "$file"
+            echo "ok  $file"
+          done
+      - name: The sniffer must behave, not merely parse
+        # `node --check` proves the file parses. This runs the real functions,
+        # extracted from background.js at run time, against 26 cases.
+        run: node extension/test/sniffer.test.mjs 2>&1 | tee -a build.log
+      - name: The capture path must behave
+        # background.js in a VM with a `chrome` stand-in, against a local server
+        # that speaks both the v1.0.2 API and this branch's. 21 cases.
+        run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
+      - name: Build both archives
+        run: ./extension/build.sh 2>&1 | tee build.log
+      - name: Lint the Firefox build (manifest + API use)
+        run: npx --yes web-ext@8 lint --source-dir extension/dist/firefox 2>&1 | tee -a build.log
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          { echo '### Extension build or lint failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+
   release:
     name: Installers (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -109,9 +147,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install tauri-cli --version "^2" --locked
+      # `tauri.conf.json` runs `npm run build` before compiling, so the UI in the
+      # installer is always the current one. That needs node and node_modules on
+      # this runner — without them the build dies 20 s in with "tsc: not found".
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
       - name: cargo tauri build
         shell: bash
         run: cargo tauri build 2>&1 | tee build.log
+      - name: Annotate the failure (a dispatch run has no pull request to comment on)
+        if: failure()
+        shell: bash
+        run: |
+          if [ -s build.log ]; then
+            grep -nE "^error|error\[|^ *--> |failed to|cannot find|not found" build.log | head -20 |
+              while IFS= read -r line; do echo "::error::$line"; done
+          else
+            echo "::error::no build.log was written"
+          fi
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: bash
@@ -120,6 +176,75 @@ jobs:
         run: |
           { echo "### Installer build failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      # Windows SmartScreen warns on every unsigned installer. This step is inert
+      # until the two secrets exist, so the job stays green without them; the day
+      # a certificate is added, the same build comes out signed.
+      - name: Sign the Windows installers (only when a certificate exists)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if (-not $env:CERT_PFX_BASE64) {
+            Write-Host "No WINDOWS_CERT_PFX secret: the installers stay unsigned."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -like "*x64*" } | Select-Object -Last 1).FullName
+          if (-not $signtool) { throw "signtool.exe not found" }
+          # The bundle, plus the bare executable — the portable builds copy that
+          # one later, so signing it here covers them too.
+          $targets = @(Get-ChildItem "target/release/bundle" -Recurse -Include *.exe,*.msi)
+          if (Test-Path "target/release/getwort.exe") { $targets += Get-Item "target/release/getwort.exe" }
+          foreach ($file in $targets) {
+            & $signtool sign /f $pfx /p $env:CERT_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signing failed for $($file.Name)" }
+          }
+          & $signtool verify /pa /all $targets.FullName
+          Remove-Item $pfx -Force
+          Write-Host "Signed $($targets.Count) file(s)."
+      - name: Portable build (Linux)
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Linux'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf portable && mkdir -p portable
+          cp target/release/getwort portable/GetWort
+          chmod +x portable/GetWort
+          : > portable/getwort.portable
+          tar -czf "GetWort_${VERSION}_amd64_portable.tar.gz" -C portable .
+          ls -l GetWort_*_portable.tar.gz
+      - name: Portable build (Windows)
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Windows'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          rm -rf portable && mkdir -p portable
+          cp target/release/getwort.exe portable/GetWort.exe
+          : > portable/getwort.portable
+          powershell -NoProfile -Command "Compress-Archive -Path 'portable/*' -DestinationPath 'GetWort_${VERSION}_x64_portable.zip' -Force"
+          ls -l GetWort_*_portable.zip
+      - name: Attach the installers to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          find target/release/bundle -type f \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.msi' \) \
+            ! -name 'linuxdeploy*' > installers.txt || true
+          ls GetWort_*_portable.* >> installers.txt 2>/dev/null || true
+          if [ ! -s installers.txt ]; then
+            echo "no installer was produced on this runner"
+            exit 0
+          fi
+          cat installers.txt
+          while IFS= read -r file; do
+            gh release upload "${GITHUB_REF_NAME}" "$file" --clobber
+          done < installers.txt
       - uses: actions/upload-artifact@v4
         with:
           name: getwort-${{ runner.os }}

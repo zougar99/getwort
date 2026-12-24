@@ -1,15 +1,17 @@
 import type { Download } from '../types';
-import { formatBytes, formatEta, formatSpeed, fileKind, hostOf, progressOf, statusLabel, timeAgo } from '../format';
+import { formatBytes, formatEta, formatLimit, formatSpeed, fileKind, hostOf, priorityLabel, progressOf, statusLabel, timeAgo } from '../format';
 import { actions } from '../store';
 import {
   App as AppIcon,
   Archive,
   Audio,
+  Check,
   ChevronRight,
   Document,
   Download as DownloadIcon,
   External,
   File,
+  Folder,
   FolderOpen,
   Image as ImageIcon,
   Pause,
@@ -33,10 +35,12 @@ const KIND_ICON = {
 interface Props {
   download: Download;
   selected: boolean;
-  onSelect: (id: string) => void;
+  checked?: boolean;
+  selecting?: boolean;
+  onSelect: (id: string, modifiers?: { toggle?: boolean; range?: boolean }) => void;
 }
 
-export function DownloadRow({ download, selected, onSelect }: Props) {
+export function DownloadRow({ download, selected, checked = false, selecting = false, onSelect }: Props) {
   const kind = fileKind(download.fileName, download.contentType);
   const KindIcon = KIND_ICON[kind] ?? File;
   const progress = progressOf(download);
@@ -101,6 +105,7 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
   const numbers = (() => {
     if (isDone) return { primary: formatBytes(download.size), secondary: 'Done' };
     if (download.status === 'queued') return { primary: 'Queued', secondary: '—' };
+    if (download.needsTarget) return { primary: 'Choose folder', secondary: 'Captured' };
     if (download.status === 'paused') return { primary: `${percent}%`, secondary: 'Paused' };
     if (download.status === 'failed') return { primary: `${percent}%`, secondary: 'Stopped' };
     return { primary: formatSpeed(download.speed), secondary: isActive ? `${formatEta(download.eta)} left` : '—' };
@@ -108,11 +113,16 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
 
   return (
     <article
-      className={`row${selected ? ' selected' : ''}`}
+      className={`row${selected ? ' selected' : ''}${checked ? ' checked' : ''}`}
       data-status={download.status}
       tabIndex={0}
       aria-selected={selected}
-      onMouseDown={() => onSelect(download.id)}
+      onMouseDown={(event) => {
+        onSelect(download.id, {
+          toggle: event.metaKey || event.ctrlKey,
+          range: event.shiftKey,
+        });
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -125,6 +135,21 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
         else void actions.reveal(download.id);
       }}
     >
+      <button
+        className={`row-check${checked || selecting ? ' visible' : ''}`}
+        role="checkbox"
+        aria-checked={checked}
+        aria-label={`Select ${download.fileName}`}
+        type="button"
+        onMouseDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onSelect(download.id, { toggle: true });
+        }}
+      >
+        {checked ? <Check size={12} /> : null}
+      </button>
+
       <div className="row-kind" data-kind={kind} aria-hidden="true">
         <KindIcon size={19} />
       </div>
@@ -140,6 +165,39 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
           </span>
           <i className="sep" />
           {meta}
+          {download.priority === 0 ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip hi" title="High priority">{priorityLabel(0)}</span>
+            </>
+          ) : null}
+          {download.limit ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip" title="This download has its own speed limit">
+                {formatLimit(download.limit)}
+              </span>
+            </>
+          ) : null}
+          {/\.m3u8?($|\?)/i.test(download.url) ? (
+            <>
+              <i className="sep" />
+              <span
+                className="row-chip hls"
+                title="Streamed playlist: segments are fetched one by one and joined into one file"
+              >
+                HLS
+              </span>
+            </>
+          ) : null}
+          {download.urls && download.urls.length > 1 ? (
+            <>
+              <i className="sep" />
+              <span className="row-chip" title="Extra sources are tried when the first one fails">
+                {download.urls.length}×
+              </span>
+            </>
+          ) : null}
         </div>
         <div className="row-progress" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
           <div className="row-progress-fill" style={{ width: `${Math.max(percent, download.size ? 0 : 0)}%` }} />
@@ -158,7 +216,20 @@ export function DownloadRow({ download, selected, onSelect }: Props) {
       </div>
 
       <div className="row-actions">
-        {isActive ? (
+        {download.needsTarget ? (
+          <button
+            className="icon-btn accent"
+            title="Choose where to save it"
+            aria-label="Choose where to save it"
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              actions.askTarget(download);
+            }}
+          >
+            <Folder size={15} />
+          </button>
+        ) : isActive ? (
           <button
             className="icon-btn"
             title="Pause"

@@ -1,0 +1,42 @@
+AUDIT LOG — CI verification attempt
+date      : 2026-12-20
+branch    : arena/8bc443ee-getwort
+commit    : 3889f15251e9e98716cbb66a2bd4411b545e9fc3
+workflow  : .github/workflows/ci.yml  (ci)
+run       : 51501434628   event=pull_request   conclusion=failure
+
+CLASSIFICATION: BLOCKED — not a code result, not evidence about the source.
+
+Reason, verbatim from the run annotations:
+
+  "The job was not started because recent account payments have failed or
+   your spending limit needs to be increased. Please check the 'Billing &
+   Plans' section in your settings."
+
+Jobs affected (all skipped, none executed):
+  UI · typecheck + build (ubuntu-latest)
+  Extension · syntax + lint
+  Engine · tests            <- the only job that would compile engine/src/api.rs
+  App · compile (ubuntu-latest)
+  App · compile (windows-latest)
+  Installers
+
+Consequence for the audit:
+  - `cargo test -p getwort-engine --all-targets` did NOT run. The Rust change in
+    engine/src/api.rs remains COMPILE-UNVERIFIED. Nothing may be recorded as
+    PASS, FAIL or a fix on the strength of this run.
+  - Prior successful runs on this branch (e.g. 50784263234, head fcec54d) are
+    evidence about the base commit only, not about 3889f15.
+
+What was obtained instead (partial, weaker, and labelled as such):
+  - tree-sitter-rust parse of the whole engine/src/api.rs: 0 ERROR nodes,
+    `check_update` is a single well-formed `function_item`.
+    This is SYNTAX ONLY. It says nothing about types, borrowck or semantics.
+  - web: `tsc --noEmit` exit 0 and `vite build` succeeded (55 modules).
+
+To unblock:
+  1. Fix GitHub billing, then re-run:  gh run rerun 51501434628
+     or push any commit to this branch.
+  2. Or run locally, on a machine with a Rust toolchain:
+       cargo test -p getwort-engine --all-targets
+       cargo test -p getwort-engine --features open-test --test f20_tripwire -- --ignored --nocapture

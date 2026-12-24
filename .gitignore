@@ -12,3 +12,11 @@ data/
 src-tauri/gen/
 comment.md
 build.log
+extension/dist/chrome/
+extension/dist/firefox/
+extension/dist/signed/
+# AMO credentials live in the environment / Actions secrets, never here
+extension/.env
+
+# Handy copies for download; the archives of record live in extension/dist.
+/releases/

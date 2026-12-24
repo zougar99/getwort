@@ -18,6 +18,15 @@ export interface Segment {
 export interface Download {
   id: string;
   url: string;
+  /** Every source for this file; `urls[0]` is the one that was pasted. */
+  urls?: string[];
+  /** Server-side bucket: video, audio, image, archive, document, program, other. */
+  category?: string;
+  /** 0 = high, 1 = normal, 2 = low. */
+  priority?: number;
+  /** Per-download ceiling in bytes/second; 0 means "use the global limit". */
+  limit?: number;
+  maxRetries?: number;
   finalUrl?: string;
   fileName: string;
   dir: string;
@@ -45,6 +54,10 @@ export interface Download {
   headers?: Record<string, string>;
   manualStart?: boolean;
   autoNamed?: boolean;
+  /** Note typed in the save dialog. */
+  note?: string;
+  /** Waiting for the save dialog: a link the extension captured, going nowhere yet. */
+  needsTarget?: boolean;
   segments: Segment[];
 }
 
@@ -57,6 +70,238 @@ export interface Settings {
   theme: 'dark' | 'light' | 'system';
   accent: 'violet' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'blue';
   notifyOnComplete: boolean;
+  clipboardWatch: boolean;
+  launchAtLogin: boolean;
+  userAgent: string;
+  proxy: string;
+  maxRetries: number;
+  autoSort: boolean;
+  duplicateCheck: boolean;
+  scheduleEnabled: boolean;
+  scheduleStart: string;
+  scheduleEnd: string;
+  scheduleLimit: number;
+  utcOffsetMinutes: number;
+  shutdownWhenDone: boolean;
+  onCompleteCommand: string;
+  lowSpeedLimit: number;
+  lowSpeedSeconds: number;
+  lowSpeedAction: 'pause' | 'retry';
+  rules: Rule[];
+  minFreeDisk: number;
+  language: 'en' | 'ar' | 'fr';
+  adaptiveConnections: boolean;
+  maxPerHost: number;
+  soundEnabled: boolean;
+  soundPack: 'chime' | 'soft' | 'blip' | 'arcade';
+  /** 0-100. */
+  soundVolume: number;
+  soundOnComplete: boolean;
+  soundOnError: boolean;
+  soundOnAllDone: boolean;
+  soundOnAdd: boolean;
+  openFolderOnComplete: boolean;
+  inboxEnabled: boolean;
+  inboxDir: string;
+  webhookUrl: string;
+  webhookSecret: string;
+  closeToTray: boolean;
+  watchers: Watcher[];
+  apiToken: string;
+  /** Category → folder remembered by the save dialog. */
+  categoryDirs?: Record<string, string>;
+  /** Ask "where should this go?" when the browser captures a link. */
+  askWhereToSave?: boolean;
+  /** Show the "Download complete" dialog when a file finishes. */
+  doneDialog?: boolean;
+  /** Short code the browser extension trades for the API token. */
+  pairingCode: string;
+  /** Where yt-dlp lives; empty means "on PATH". */
+  ytDlpBin: string;
+  /** Hugging Face token, for gated repositories. */
+  hfToken: string;
+  /** Hub base URL (`https://hf-mirror.com`…); empty means huggingface.co. */
+  hfMirror: string;
+  pipelines?: Pipeline[];
+  allowLan: boolean;
+  uploadUrl: string;
+  uploadUser: string;
+  uploadPassword: string;
+}
+
+export interface HostBudget {
+  host: string;
+  /** Sockets held (or waiting) right now. */
+  active: number;
+  /** Limit in force, `null` when unlimited. */
+  limit: number | null;
+  /** Limit the server taught us, `null` when nothing was learned. */
+  learned: number | null;
+  learnedSeconds: number | null;
+  /** Seconds left before a `Retry-After` parking expires. */
+  parkedSeconds: number | null;
+  /** Clean answers towards the next upward probe (AIMD). */
+  clean?: number;
+  /** Seconds since the learned limit was last raised. */
+  raisedSeconds?: number | null;
+  /** Clean answers needed for the next probe. */
+  probeAfter?: number;
+}
+
+export interface DnaEntry {
+  id: string;
+  fileName: string;
+  dir: string;
+  path: string;
+  url: string;
+  host: string;
+  size: number;
+  sha256: string | null;
+  state: 'unknown' | 'ok' | 'changed' | 'missing';
+  checkedAt: number | null;
+  recordedAt: number;
+  versions: number;
+  expected: string | null;
+}
+
+export interface DnaReport {
+  entries: DnaEntry[];
+  total: number;
+  missing: number;
+  changed: number;
+}
+
+export interface PipelineStep {
+  kind: 'verify' | 'rename' | 'move' | 'extract' | 'notify' | 'command';
+  value: string;
+}
+
+export interface Pipeline {
+  id: string;
+  name: string;
+  enabled: boolean;
+  extensions: string[];
+  hosts: string[];
+  minSize: number;
+  steps: PipelineStep[];
+}
+
+export interface PipelineTemplate {
+  id: string;
+  name: string;
+  description: string;
+  extensions?: string[];
+  steps: PipelineStep[];
+}
+
+export interface PilotRun {
+  pipeline: string;
+  pipelineName: string;
+  fileName: string;
+  at: number;
+  outcome: 'ok' | 'partial' | 'error';
+  lines: string[];
+}
+
+export interface MissionReport {
+  queue: { active: number; queued: number; paused: number; failed: number; completed: number; total: number };
+  speed: { now: number; limit: number };
+  bytes: { session: number; allTime: number; today: number };
+  hosts: HostBudget[];
+  hostsTotal: number;
+  disk: { free: number; total: number; floor: number };
+  dna: { entries: number; missing: number; changed: number };
+  automation: { pipelines: number; enabled: number; lastRun: PilotRun | null };
+  alerts: { level: 'warn' | 'error'; text: string; downloadId?: string; dnaId?: string }[];
+  uptime: number;
+}
+
+export interface NativeStatus {
+  host: string;
+  binary: string;
+  firefoxId: string;
+  manifests: string[];
+  installed: string[];
+}
+
+export interface NativeInstallReport {
+  host: string;
+  binary: string;
+  written: string[];
+  failed: string[];
+  extensionId: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  fileName: string;
+  dir: string;
+  url: string;
+  host: string;
+  size: number;
+  startedAt: number | null;
+  completedAt: number;
+  average: number;
+  checksum: string | null;
+  verified: boolean | null;
+}
+
+export interface HistoryReport {
+  entries: HistoryEntry[];
+  /** `YYYY-MM-DD` → bytes finished that day (UTC). */
+  days: Record<string, number>;
+  hosts: Record<string, { bytes: number; files: number }>;
+  today: number;
+}
+
+export interface DailyReport {
+  days: { day: string; bytes: number }[];
+  hosts: { host: string; bytes: number; files: number }[];
+}
+
+export interface WebhookResult {
+  ok: boolean;
+  status: number;
+  attempts: number;
+}
+
+export interface HostsReport {
+  hosts: HostBudget[];
+  sockets: number;
+  granted: number;
+  waits: number;
+  maxPerHost: number;
+}
+
+export interface Watcher {
+  name: string;
+  url: string;
+  pattern: string;
+  dir: string;
+  enabled: boolean;
+  seen: string[];
+  lastCheck: number;
+}
+
+export interface Rule {
+  enabled: boolean;
+  field: 'url' | 'host' | 'name' | 'ext';
+  pattern: string;
+  dir: string;
+  priority?: number | null;
+  limit?: number | null;
+  connections?: number | null;
+}
+
+export interface SpeedSample {
+  t: number;
+  speed: number;
+}
+
+export interface StatsReport {
+  stats: Stats;
+  history: SpeedSample[];
+  uptime: number;
 }
 
 export interface SystemInfo {
@@ -74,9 +319,44 @@ export interface SystemInfo {
   version: string;
   desktop: boolean;
   uptime: number;
+  stateBytes: number;
+  turboUntil: number;
+}
+
+export interface LogLine {
+  at: number;
+  level: 'info' | 'warn' | 'error' | 'success';
+  message: string;
+}
+
+export interface UpdateReport {
+  ok: boolean;
+  current: string;
+  latest?: string;
+  url?: string;
+  newer?: boolean;
+  /** The build in front of you is *ahead* of the newest published release. */
+  ahead?: boolean;
+  /** The newest published release is flagged pre-release on GitHub. */
+  prerelease?: boolean;
+  error?: string;
+  checkedAt?: number;
+}
+
+export interface LinkCheck {
+  ok: boolean;
+  url: string;
+  status?: number;
+  size?: number;
+  resumable?: boolean;
+  contentType?: string | null;
+  ms: number;
+  error?: string;
 }
 
 export interface Stats {
+  sessionDownloaded: number;
+  allTimeDownloaded: number;
   total: number;
   active: number;
   queued: number;
@@ -93,6 +373,15 @@ export interface Toast {
   id: string;
   level: 'info' | 'success' | 'error';
   message: string;
+  /** Optional inline button, e.g. "Undo" after a removal. */
+  action?: ToastAction;
+  /** Several buttons, e.g. "Open" and "Show in folder" after a finish. */
+  actions?: ToastAction[];
+}
+
+export interface ToastAction {
+  label: string;
+  run: () => void;
 }
 
 export type ServerEvent =

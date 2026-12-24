@@ -1,0 +1,174 @@
+const $ = (id) => document.getElementById(id);
+
+async function load() {
+  const stored = await chrome.storage.local.get({
+    port: 5178,
+    dir: '',
+    takeover: true,
+    interrupt: true,
+    minSizeMb: 0,
+    extensions: '',
+    priority: 1,
+    notify: true,
+    batchLimit: 50,
+    mediaButton: true,
+    blockedSites: '',
+    paused: false,
+    excludedSites: '',
+    bypassKey: 'alt',
+    mimeTypes: '',
+    holdToCapture: false,
+    sendSession: true,
+    sniffMedia: true,
+    askWhereToSave: true,
+  });
+  $('port').value = stored.port;
+  $('dir').value = stored.dir;
+  $('takeover').checked = stored.takeover;
+  $('interrupt').checked = stored.interrupt;
+  $('minSizeMb').value = stored.minSizeMb;
+  $('extensions').value = stored.extensions;
+  $('priority').value = String(stored.priority);
+  $('notify').checked = stored.notify;
+  $('mediaButton').checked = stored.mediaButton;
+  $('blockedSites').value = stored.blockedSites;
+  $('batchLimit').value = stored.batchLimit;
+  $('paused').checked = stored.paused;
+  $('excludedSites').value = stored.excludedSites || '';
+  $('bypassKey').value = stored.bypassKey || 'alt';
+  $('mimeTypes').value = stored.mimeTypes || '';
+  $('holdToCapture').checked = Boolean(stored.holdToCapture);
+  $('sendSession').checked = Boolean(stored.sendSession);
+  $('sniffMedia').checked = Boolean(stored.sniffMedia);
+  $('askWhereToSave').checked = stored.askWhereToSave !== false;
+}
+
+async function check() {
+  const port = Number($('port').value) || 5178;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/health`, { cache: 'no-store' });
+    const body = await response.json();
+    if (response.ok) {
+      $('status').textContent = `connected · ${body.name || 'GetWort'} ${body.version || ''} on port ${port}`;
+      return;
+    }
+    throw new Error(`engine said ${response.status}`);
+  } catch {
+    // The remembered port may be stale (the app picked another one): ask the
+    // background worker to scan the window before telling the user it is down.
+    const result = await new Promise((resolve) => chrome.runtime.sendMessage({ type: 'discover' }, resolve));
+    if (result && result.ok) {
+      $('port').value = result.port;
+      await chrome.storage.local.set({ port: result.port });
+      $('status').textContent = `connected on port ${result.port}`;
+    } else {
+      $('status').textContent = 'engine not found — is the GetWort app running?';
+    }
+  }
+}
+
+$('find').addEventListener('click', async () => {
+  $('find-status').textContent = 'looking on 127.0.0.1:5178-5197…';
+  const result = await new Promise((resolve) => chrome.runtime.sendMessage({ type: 'discover' }, resolve));
+  if (result && result.ok) {
+    $('port').value = result.port;
+    await chrome.storage.local.set({ port: result.port });
+    $('find-status').textContent = `connected on port ${result.port}`;
+    $('status').textContent = `connected · port ${result.port}`;
+  } else {
+    $('find-status').textContent =
+      'not found — start the GetWort app (it shows its address in Settings → About), then try again';
+  }
+});
+
+function send(message) {
+  return new Promise((resolve) => chrome.runtime.sendMessage(message, resolve));
+}
+
+async function refreshPairing() {
+  const state = await send({ type: 'pairing-state' });
+  const paired = Boolean(state && state.paired);
+  $('pair-dot').classList.toggle('on', paired);
+  $('pair-status').textContent = paired
+    ? `paired${state.engineVersion ? ` · engine ${state.engineVersion}` : ''}`
+    : 'not paired — only needed when the engine has an API token';
+  $('unpair').disabled = !paired;
+  const transport = $('transport');
+  if (transport) {
+    transport.textContent =
+      state && state.nativeHost === true
+        ? 'transport: native messaging host — no port needed'
+        : state && state.nativeHost === false
+          ? 'transport: HTTP on loopback (install the native host in the app to drop the port)'
+          : 'transport: HTTP on loopback (native host not checked yet)';
+  }
+}
+
+$('pair').addEventListener('click', async () => {
+  const code = $('pairCode').value.trim();
+  if (!code) {
+    $('pair-status').textContent = 'type the code shown in the app first';
+    return;
+  }
+  $('pair-status').textContent = 'pairing…';
+  const result = await send({ type: 'pair', code });
+  if (result && result.ok) {
+    $('pairCode').value = '';
+    await refreshPairing();
+    $('status').textContent = 'paired — the engine will accept this browser now';
+  } else {
+    $('pair-status').textContent = (result && result.error) || 'pairing failed';
+  }
+});
+
+$('unpair').addEventListener('click', async () => {
+  await send({ type: 'unpair' });
+  await refreshPairing();
+  $('status').textContent = 'this browser is no longer paired';
+});
+
+$('sync').addEventListener('click', async () => {
+  $('sync-status').textContent = 'asking the engine…';
+  const result = await send({ type: 'sync-from-app' });
+  if (result && result.ok) {
+    if (result.dir) {
+      $('dir').value = result.dir;
+      await chrome.storage.local.set({ dir: result.dir });
+    }
+    if (Number.isFinite(Number(result.priority))) {
+      $('priority').value = String(result.priority);
+      await chrome.storage.local.set({ priority: Number(result.priority) });
+    }
+    $('sync-status').textContent = result.dir ? `folder: ${result.dir}` : 'synced';
+  } else {
+    $('sync-status').textContent = (result && result.error) || 'the app is not reachable';
+  }
+});
+
+$('save').addEventListener('click', async () => {
+  await chrome.storage.local.set({
+    port: Number($('port').value) || 5178,
+    dir: $('dir').value.trim(),
+    takeover: $('takeover').checked,
+    interrupt: $('interrupt').checked,
+    minSizeMb: Number($('minSizeMb').value) || 0,
+    extensions: $('extensions').value.trim(),
+    priority: Number($('priority').value),
+    notify: $('notify').checked,
+    mediaButton: $('mediaButton').checked,
+    blockedSites: $('blockedSites').value.trim(),
+    batchLimit: Math.max(1, Number($('batchLimit').value) || 50),
+    paused: $('paused').checked,
+    excludedSites: $('excludedSites').value.trim(),
+    bypassKey: $('bypassKey').value,
+    mimeTypes: $('mimeTypes').value.trim(),
+    holdToCapture: $('holdToCapture').checked,
+    sendSession: $('sendSession').checked,
+    sniffMedia: $('sniffMedia').checked,
+    askWhereToSave: $('askWhereToSave').checked,
+  });
+  $('status').textContent = 'saved';
+  void check();
+});
+
+void load().then(check).then(refreshPairing);

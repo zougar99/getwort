@@ -33,6 +33,10 @@ impl SpeedLimiter {
         }
     }
 
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
     pub fn set_rate(&self, rate: u64) {
         self.rate.store(rate, Ordering::Relaxed);
         let mut bucket = self.bucket.lock().unwrap();
@@ -41,12 +45,20 @@ impl SpeedLimiter {
     }
 
     /// Wait until `bytes` may be transferred.
+    ///
+    /// The bucket never holds more than `capacity(rate)`, so a single network
+    /// chunk bigger than that (localhost servers, HTTP/2 bursts, small limits)
+    /// would wait forever. Feed such chunks in bucket-sized pieces instead, and
+    /// re-read the rate every round so `set_rate` can never deadlock a waiter.
     pub async fn consume(&self, bytes: u64) {
-        let rate = self.rate.load(Ordering::Relaxed);
-        if rate == 0 || bytes == 0 {
-            return;
-        }
-        loop {
+        let mut left = bytes;
+        while left > 0 {
+            let rate = self.rate.load(Ordering::Relaxed);
+            if rate == 0 {
+                return;
+            }
+            let piece = left.min(capacity(rate).max(1.0) as u64);
+
             let wait_ms = {
                 let mut bucket = self.bucket.lock().unwrap();
                 let now = Instant::now();
@@ -55,16 +67,18 @@ impl SpeedLimiter {
                     bucket.tokens = (bucket.tokens + elapsed * rate as f64).min(capacity(rate));
                     bucket.last = now;
                 }
-                if bucket.tokens >= bytes as f64 {
-                    bucket.tokens -= bytes as f64;
+                if bucket.tokens >= piece as f64 {
+                    bucket.tokens -= piece as f64;
                     0u64
                 } else {
-                    let missing = bytes as f64 - bucket.tokens;
-                    ((missing / rate as f64) * 1000.0) as u64
+                    let missing = piece as f64 - bucket.tokens;
+                    ((missing / rate as f64) * 1000.0).ceil() as u64
                 }
             };
+
             if wait_ms == 0 {
-                return;
+                left -= piece;
+                continue;
             }
             tokio::time::sleep(Duration::from_millis(wait_ms.clamp(5, 1000))).await;
         }

@@ -1,7 +1,45 @@
 use getwort_engine::{start_server, StartOptions};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Two modes that never start a server: the browser's native messaging pipe,
+    // and the installer that tells the browser the pipe exists.
+    let mut args = std::env::args().skip(1);
+    let mode = args.next();
+    match mode.as_deref() {
+        Some("--native-messaging") => {
+            // Chrome appends the calling origin as an argument; nothing to parse.
+            return getwort_engine::native::run_stdio();
+        }
+        Some("--install-native-host") => {
+            let extension_id = args.next().unwrap_or_default();
+            let report = getwort_engine::native::install(&extension_id)?;
+            println!("  {} manifest(s) written for {}", report.written.len(), report.host);
+            for path in &report.written {
+                println!("  · {path}");
+            }
+            for failure in &report.failed {
+                eprintln!("  ! {failure}");
+            }
+            println!("  restart the browser to pick the host up");
+            return Ok(());
+        }
+        Some("--native-status") => {
+            let status = getwort_engine::native::status();
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Only the server mode needs a reactor: the native-messaging loop owns its
+    // own (and starting one inside another would panic).
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     let port = std::env::var("GETWORT_PORT")
         .or_else(|_| std::env::var("PORT"))
         .ok()

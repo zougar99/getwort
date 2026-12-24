@@ -1,0 +1,89 @@
+{
+  "manifest_version": 3,
+  "name": "GetWort Download Manager",
+  "version": "1.9.6",
+  "description": "Hand every download to the local GetWort engine: click capture, take-over of the browser downloader, link grabber, live badge and a floating video button.",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "scripting",
+    "downloads",
+    "notifications",
+    "alarms",
+    "nativeMessaging",
+    "cookies",
+    "webRequest",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "GetWort"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "commands": {
+    "send-current-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "Download the current page with GetWort"
+    },
+    "grab-links": {
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
+      "description": "Send every downloadable link on the page to GetWort"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "getwort@local",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "clickguard.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "media.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "homepage_url": "https://github.com/zougar99/getwort",
+  "developer": {
+    "name": "zougar99",
+    "url": "https://github.com/zougar99"
+  }
+}

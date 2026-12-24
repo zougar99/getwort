@@ -1,13 +1,63 @@
-import type { Download, Settings, Stats, SystemInfo } from './types';
+import type {
+  DailyReport,
+  Download,
+  HistoryReport,
+  HostsReport,
+  LinkCheck,
+  LogLine,
+  MissionReport,
+  DnaReport,
+  DnaEntry,
+  NativeInstallReport,
+  NativeStatus,
+  Pipeline,
+  PipelineTemplate,
+  PilotRun,
+  Settings,
+  Stats,
+  StatsReport,
+  SystemInfo,
+  UpdateReport,
+  WebhookResult,
+} from './types';
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const TOKEN_KEY = 'getwort.token';
+
+function storedToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function authHeaders(): Record<string, string> {
+  const token = storedToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders(),
       ...(init?.headers ?? {}),
     },
   });
+
+  if (res.status === 401 && retry) {
+    // Ask once, then retry with the new token.
+    const token = window.prompt('This GetWort engine needs its API token:');
+    if (token && token.trim()) {
+      try {
+        localStorage.setItem(TOKEN_KEY, token.trim());
+      } catch {
+        /* storage may be unavailable */
+      }
+      return request<T>(path, init, false);
+    }
+  }
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -33,6 +83,55 @@ export interface AddPayload {
   checksum?: string;
   checksumType?: 'sha256' | 'sha1' | 'md5';
   start?: boolean;
+  /** Extra sources tried when the first one fails. */
+  mirrors?: string[];
+  priority?: number;
+  limit?: number;
+  maxRetries?: number;
+}
+
+export interface VideoFormat {
+  id: string;
+  ext: string;
+  kind: 'video' | 'audio';
+  label: string;
+  height: number | null;
+  fps: number | null;
+  filesize: number | null;
+  tbr: number | null;
+}
+
+export interface VideoInfo {
+  title: string;
+  uploader: string | null;
+  duration: number | null;
+  thumbnail: string | null;
+  webpageUrl: string;
+  formats: VideoFormat[];
+}
+
+export interface VideoProbe {
+  available: boolean;
+  bin: string;
+  version?: string;
+  info?: VideoInfo;
+  error?: string;
+}
+
+export interface HfFile {
+  path: string;
+  size: number;
+  sha256: string | null;
+  lfs: boolean;
+}
+
+export interface HfListing {
+  repo: string;
+  revision: string;
+  host: string;
+  gated: boolean;
+  file: (HfFile & { url: string | null }) | null;
+  files: HfFile[];
 }
 
 export interface BrowseResult {
@@ -42,8 +141,74 @@ export interface BrowseResult {
 }
 
 export const api = {
+  stats: () => request<StatsReport>('/api/stats'),
+
+  exportList: () => request<unknown>('/api/downloads/export'),
+
+  logs: () => request<{ logs: LogLine[] }>('/api/logs'),
+
+  update: () => request<UpdateReport>('/api/update'),
+
+  turbo: (minutes: number) =>
+    request<{ ok: true; until: number }>('/api/turbo', {
+      method: 'POST',
+      body: JSON.stringify({ minutes }),
+    }),
+
+  hashFile: (path: string, algorithm: 'sha256' | 'sha1' | 'md5') =>
+    request<{ path: string; algorithm: string; hash: string }>('/api/tools/hash', {
+      method: 'POST',
+      body: JSON.stringify({ path, algorithm }),
+    }),
+
+  checkLink: (url: string) =>
+    request<LinkCheck>('/api/tools/check', { method: 'POST', body: JSON.stringify({ url }) }),
+
+  checkWatchers: () => request<{ ok: true }>('/api/watchers/check', { method: 'POST', body: '{}' }),
+
+  cleanup: () =>
+    request<{ ok: true; removed: string[]; bytes: number }>('/api/tools/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  importList: (data: string, format: 'getwort' | 'aria2', start = true) =>
+    request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads/import', {
+      method: 'POST',
+      body: JSON.stringify({ data, format, start }),
+    }),
+
   state: () =>
     request<{ downloads: Download[]; settings: Settings; system: SystemInfo; stats: Stats }>('/api/state'),
+
+  // Resolve a video/audio page with yt-dlp, then download it like anything else.
+  videoProbe: (url: string) => request<VideoProbe>(`/api/video?url=${encodeURIComponent(url)}`),
+
+  videoAdd: (payload: { url: string; formatId?: string; mode?: 'video' | 'audio'; dir?: string }) =>
+    request<{
+      download: Download;
+      resolved: { formatId: string; fileName: string; page: string; stream: boolean };
+    }>(
+      '/api/video/add',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  // Hugging Face: list a repository, then queue one file (with its SHA-256).
+  hfFiles: (input: string) =>
+    request<HfListing>(`/api/hf?input=${encodeURIComponent(input)}`),
+
+  hfAdd: (payload: { input: string; path?: string; dir?: string }) =>
+    request<{
+      download: Download;
+      resolved: {
+        repo: string;
+        revision: string;
+        path: string;
+        url: string;
+        size: number | null;
+        sha256: string | null;
+      };
+    }>('/api/hf/add', { method: 'POST', body: JSON.stringify(payload) }),
 
   add: (payload: AddPayload) =>
     request<{ added: Download[]; errors: { url: string; error: string }[] }>('/api/downloads', {
@@ -51,11 +216,39 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  action: (id: string, action: string) =>
+  action: (id: string, action: string, extra?: Record<string, unknown>) =>
     request<{ ok: true; download: Download | null }>(`/api/downloads/${id}/action`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ ...extra, action }),
     }),
+
+  /**
+   * The save dialog's first half: create the download Paused and ask the server
+   * for its real size, MIME type, resume support and the free space behind the
+   * folder. Nothing starts until `target()` answers it.
+   */
+  capture: (payload: { url: string; dir?: string; fileName?: string; headers?: Record<string, string> }) =>
+    request<{ download: Download; dir: string; free: number; total: number; remembered: string | null }>(
+      '/api/capture',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  /** The answer: folder, name, category, remember it, and whether to start now. */
+  target: (
+    id: string,
+    payload: {
+      dir?: string;
+      fileName?: string;
+      category?: string;
+      start?: boolean;
+      remember?: boolean;
+      note?: string;
+    },
+  ) =>
+    request<{ download: Download; free: number; total: number; downloads: Download[] }>(
+      `/api/downloads/${id}/target`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   remove: (id: string, deleteFile = false) =>
     request<{ ok: true }>(`/api/downloads/${id}${deleteFile ? '?file=1' : ''}`, { method: 'DELETE' }),
@@ -69,13 +262,82 @@ export const api = {
   settings: () => request<Settings>('/api/settings'),
 
   updateSettings: (patch: Partial<Settings>) =>
-    request<Settings>('/api/settings', { method: 'PATCH', body: JSON.stringify(patch) }),
+    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  history: () => request<HistoryReport>('/api/history'),
+
+  clearHistory: () => request<{ ok: true }>('/api/history', { method: 'DELETE' }),
+
+  daily: () => request<DailyReport>('/api/stats/daily'),
+
+  testWebhook: () => request<WebhookResult>('/api/webhook/test', { method: 'POST', body: '{}' }),
+
+  hosts: () => request<HostsReport>('/api/hosts'),
+
+  mission: () => request<MissionReport>('/api/mission'),
+
+  dna: () => request<DnaReport>('/api/dna'),
+
+  verifyDna: (id?: string) =>
+    request<{ checked: number; entries: DnaEntry[] }>('/api/dna/verify', {
+      method: 'POST',
+      body: JSON.stringify(id ? { id } : {}),
+    }),
+
+  pipelines: () =>
+    request<{ pipelines: Pipeline[]; templates: PipelineTemplate[] }>('/api/pipelines'),
+
+  savePipelines: (pipelines: Pipeline[]) =>
+    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ pipelines }),
+    }),
+
+  runPipeline: (pipelineId: string, downloadId?: string) =>
+    request<PilotRun>('/api/pipelines/run', {
+      method: 'POST',
+      body: JSON.stringify({ pipelineId, downloadId }),
+    }),
+
+  pipelineRuns: () => request<{ runs: PilotRun[] }>('/api/pipelines/runs'),
+
+  native: () => request<NativeStatus>('/api/native'),
+
+  installNative: (extensionId: string) =>
+    request<NativeInstallReport>('/api/native/install', {
+      method: 'POST',
+      body: JSON.stringify({ extensionId }),
+    }),
+
+  forgetHost: (host?: string) =>
+    request<{ cleared: number; hosts: HostsReport['hosts'] }>('/api/hosts/forget', {
+      method: 'POST',
+      body: JSON.stringify(host ? { host } : {}),
+    }),
+
+  /** Free space behind a folder, for the save dialog. */
+  space: (path: string) => request<{ path: string; free: number; total: number }>(
+    `/api/space?path=${encodeURIComponent(path)}`,
+  ),
 
   browse: (path?: string) =>
     request<BrowseResult>(`/api/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`),
 
   open: (path: string, reveal = false) =>
     request<{ ok: true }>('/api/open', { method: 'POST', body: JSON.stringify({ path, reveal }) }),
+
+  openTarget: (target: 'downloads' | 'data' | 'url' | 'folder', path?: string) =>
+    request<{ ok: true }>('/api/open', {
+      method: 'POST',
+      body: JSON.stringify({ target, path }),
+    }),
 };
 
-export const eventsUrl = '/api/events';
+/** EventSource cannot set headers, so the token rides in the query string. */
+export function eventsUrl(): string {
+  const token = storedToken();
+  return token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+}

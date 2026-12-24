@@ -1,0 +1,27 @@
+==============================================================================
+GetWort P0-beta MODEL harness  —  DYNAMIC evidence about the DESIGN only
+Not engine code. Findings: 27 open / 0 closed. V-01..V-06 Open. F-08 Blocked.
+==============================================================================
+  ok    state.bin layout self-test (128B slot, crc, pad, magic)
+
+[A] publication / panic / deadlock
+  PASS  M-01 panic while holding gate.write -> latch, no reentrancy deadlock
+  PASS  M-02 panic before write grant -> single acquisition, latch
+  PASS  M-03 concurrent admissions: zero ticket after first Published
+
+[B] durability / crash / rollback
+  PASS  M-04 append lost entirely after crash -> epoch+1, old token rejected
+  PASS  M-05 append durable, anchor lost -> extra record applied, deny-biased
+  PASS  M-06 tail truncated -> UNUSABLE
+  PASS  M-07 middle record deleted -> UNUSABLE
+  PASS  M-08 coherent older copy restored -> UNUSABLE (anchor hash)
+
+[C] session lifecycle
+  PASS  M-09 clean boot keeps epoch; unclean boot invalidates tokens
+  PASS  M-10 poisoned gate -> every admission and write refused
+  PASS  M-11 admission + revoke after ShuttingDown -> refused
+  PASS  M-12 revoke between last chunk and commit -> zero publication
+
+==============================================================================
+RESULT: 12 PASS / 0 FAIL  (model only — not product evidence)
+==============================================================================

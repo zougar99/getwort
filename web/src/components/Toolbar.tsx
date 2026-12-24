@@ -1,17 +1,18 @@
 import { useEffect, useRef } from 'react';
 import type { Filter, Stats } from '../types';
 import { formatSpeed } from '../format';
-import { Pause, Play, Plus, Search, Settings, Sort } from './Icons';
+import { useT } from '../i18n';
+import { Pause, Play, Plus, Search, Settings, Sort, Zap } from './Icons';
 
 export type SortKey = 'newest' | 'oldest' | 'name' | 'size' | 'progress';
 
-const TITLES: Record<Filter, string> = {
-  all: 'All downloads',
-  active: 'Downloading',
-  queued: 'Queued',
-  completed: 'Completed',
-  paused: 'Paused',
-  failed: 'Failed',
+const TITLE_KEYS: Record<Filter, string> = {
+  all: 'nav.all',
+  active: 'nav.active',
+  queued: 'nav.queued',
+  completed: 'nav.completed',
+  paused: 'nav.paused',
+  failed: 'nav.failed',
 };
 
 const SORT_LABEL: Record<SortKey, string> = {
@@ -26,6 +27,7 @@ const SORT_ORDER: SortKey[] = ['newest', 'oldest', 'name', 'size', 'progress'];
 
 interface Props {
   filter: Filter;
+  categoryLabel: string | null;
   stats: Stats;
   total: number;
   query: string;
@@ -36,10 +38,13 @@ interface Props {
   onSettings: () => void;
   sort: SortKey;
   onSort: () => void;
+  turboMinutes: number;
+  onTurbo: (minutes: number) => void;
 }
 
 export function Toolbar({
   filter,
+  categoryLabel,
   stats,
   total,
   query,
@@ -50,7 +55,10 @@ export function Toolbar({
   onSettings,
   sort,
   onSort,
+  turboMinutes,
+  onTurbo,
 }: Props) {
+  const t = useT();
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -78,7 +86,7 @@ export function Toolbar({
     <header className="topbar">
       <div className="page-head">
         <h1 className="page-title">
-          {TITLES[filter]}
+          {categoryLabel ?? t(TITLE_KEYS[filter])}
           <span className="count">{total}</span>
         </h1>
         <span className="page-sub">{subtitle}</span>
@@ -91,7 +99,7 @@ export function Toolbar({
         <input
           ref={searchRef}
           type="search"
-          placeholder="Search downloads…"
+          placeholder={t('toolbar.search')}
           value={query}
           onChange={(event) => onQuery(event.target.value)}
           aria-label="Search downloads"
@@ -99,11 +107,33 @@ export function Toolbar({
         <kbd>Ctrl F</kbd>
       </div>
 
+      {turboMinutes > 0 ? (
+        <button
+          className="turbo-pill"
+          onClick={() => onTurbo(0)}
+          title="Turbo is on — every limit is lifted. Click to restore."
+          type="button"
+        >
+          <Zap size={13} />
+          Turbo {turboMinutes}m
+        </button>
+      ) : (
+        <button
+          className="icon-btn"
+          onClick={() => onTurbo(30)}
+          title="Turbo: lift every speed limit for 30 minutes"
+          aria-label="Turn on turbo mode"
+          type="button"
+        >
+          <Zap size={15} />
+        </button>
+      )}
+
       <div className="icon-group">
-        <button className="icon-btn" onClick={onPauseAll} title="Pause all" aria-label="Pause all" type="button">
+        <button className="icon-btn" onClick={onPauseAll} title={t('toolbar.pauseAll')} aria-label={t('toolbar.pauseAll')} type="button">
           <Pause size={15} />
         </button>
-        <button className="icon-btn" onClick={onResumeAll} title="Resume all" aria-label="Resume all" type="button">
+        <button className="icon-btn" onClick={onResumeAll} title={t('toolbar.resumeAll')} aria-label={t('toolbar.resumeAll')} type="button">
           <Play size={15} />
         </button>
         <button className="icon-btn" onClick={onSort} title={`Sort: ${SORT_LABEL[sort]}`} aria-label="Change sorting" type="button">
@@ -117,7 +147,7 @@ export function Toolbar({
 
       <button className="btn btn-primary btn-sm" onClick={onAdd} type="button">
         <Plus size={15} />
-        New
+        {t('toolbar.new')}
       </button>
     </header>
   );
