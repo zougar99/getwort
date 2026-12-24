@@ -180,4 +180,71 @@ $('save').addEventListener('click', async () => {
   void check();
 });
 
-void load().then(check).then(refreshPairing);
+// ---------------------------------------------------------------- saved spots
+/** The pill remembers where it was dragged, per site. This is that list. */
+let buttonPositions = {};
+
+async function renderSpots() {
+  const list = $('spots');
+  if (!list) return;
+  const stored = await chrome.storage.local.get({ buttonPositions: {} });
+  buttonPositions = stored.buttonPositions || {};
+  const entries = Object.entries(buttonPositions);
+  list.textContent = '';
+  if (entries.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'sub';
+    empty.textContent = 'none yet — drag the floating button on a site to add one';
+    list.append(empty);
+    return;
+  }
+  for (const [site, spot] of entries) {
+    const row = document.createElement('li');
+    const label = document.createElement('span');
+    label.textContent = `${site} — ${Math.round(spot.x)}, ${Math.round(spot.y)}`;
+    const drop = document.createElement('button');
+    drop.type = 'button';
+    drop.className = 'ghost';
+    drop.textContent = 'Remove';
+    drop.addEventListener('click', async () => {
+      delete buttonPositions[site];
+      await chrome.storage.local.set({ buttonPositions });
+      await renderSpots();
+    });
+    row.append(label, drop);
+    list.append(row);
+  }
+}
+
+// ------------------------------------------------------------------ defaults
+$('reset').addEventListener('click', async () => {
+  const defaults = {
+    takeover: true,
+    interrupt: true,
+    minSizeMb: 0,
+    extensions: '',
+    priority: 1,
+    notify: true,
+    mediaButton: true,
+    smallButton: false,
+    movableButton: false,
+    qualitySites: 'youtube.com, youtu.be, youtube-nocookie.com',
+    blockedSites: '',
+    batchLimit: 50,
+    paused: false,
+    excludedSites: '',
+    bypassKey: 'alt',
+    mimeTypes: '',
+    holdToCapture: false,
+    sendSession: true,
+    sniffMedia: true,
+    askWhereToSave: true,
+  };
+  await chrome.storage.local.set(defaults);
+  await load();
+  $('status').textContent = 'reset to defaults';
+  void check();
+  void renderSpots();
+});
+
+void load().then(check).then(refreshPairing).then(renderSpots);

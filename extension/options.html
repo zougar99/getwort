@@ -32,7 +32,11 @@
       .pair-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
       .pair-row input { flex: 1; text-transform: uppercase; letter-spacing: .12em; font-family: ui-monospace, monospace; }
       kbd { padding: 2px 6px; border-radius: 5px; border: 1px solid var(--stroke); background: #1b1b26; font: 11px/1.4 ui-monospace, monospace; }
-    </style>
+        .spots { list-style: none; padding: 0; margin: 0 0 14px; }
+    .spots li { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 10px; border-radius: 8px; background: rgba(255,255,255,.04); margin-bottom: 6px; font-size: 13px; }
+    .spots .sub { color: #8b8b9e; background: none; padding: 0; }
+  </style>
   </head>
   <body>
     <main>
@@ -214,7 +218,16 @@
         <span class="status" id="sync-status"></span>
       </div>
 
-      <button id="save">Save</button>
+      <label>
+        <span>Saved button places</span>
+        <small>Where you dragged the floating button, per site. Removing a site puts it back over the player.</small>
+      </label>
+      <ul id="spots" class="spots"></ul>
+
+      <div class="row">
+        <button id="save">Save</button>
+        <button id="reset" type="button" class="ghost">Reset to defaults</button>
+      </div>
       <span class="status" id="status"></span>
     </main>
     <script src="options.js"></script>
