@@ -82,15 +82,62 @@ fn app_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.to_path_buf();
-    let name = if cfg!(windows) { "getwort.exe" } else { "getwort" };
-    let candidate = dir.join(name);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // Next to the host first: that is where a portable build keeps the pair.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in [
+                "GetWort.exe",
+                "getwort.exe",
+                "GetWort",
+                "getwort",
+                // macOS bundle layout
+                "../Resources/GetWort",
+            ] {
+                candidates.push(dir.join(name));
+            }
+        }
     }
+
+    // Then the places the installers actually put it. Deliberately a list, not
+    // `PATH`: a host that runs whatever `PATH` resolves to is a way to run an
+    // arbitrary program from a web page (B-01).
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/usr/bin/getwort",
+            "/usr/local/bin/getwort",
+            "/opt/getwort/getwort",
+            "/opt/GetWort/getwort",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/bin/getwort"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/Applications/GetWort.app/Contents/MacOS/GetWort"));
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(
+                PathBuf::from(home).join("Applications/GetWort.app/Contents/MacOS/GetWort"),
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(local).join("Programs/GetWort/GetWort.exe"));
+            candidates.push(PathBuf::from(local).join("GetWort/GetWort.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("GetWort/GetWort.exe"));
+        }
+    }
+
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 /// Start the desktop app, detached. The app is meant to outlive this host, so
@@ -534,6 +581,10 @@ pub struct HostStatus {
     pub firefox_id: String,
     pub manifests: Vec<PathBuf>,
     pub installed: Vec<String>,
+    /// The desktop app this host would start, when it can find one.
+    pub app: Option<String>,
+    /// The first port in the scan window that accepted a connection.
+    pub listening: Option<u16>,
     /// Everything that would stop a browser from reaching this binary, in the
     /// order it would fail. Empty means the manifests are there and agree.
     pub problems: Vec<String>,
@@ -588,12 +639,33 @@ pub fn status() -> HostStatus {
         }
     }
 
+    let app = app_path();
+    let listening = (0..PORT_COUNT)
+        .map(|offset| PORT_FIRST + offset)
+        .find(|port| {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(120)).is_ok()
+        });
+    if app.is_none() {
+        problems.push(
+            "no GetWort app next to this host or in a known install location: a capture with the app closed cannot start it".to_string(),
+        );
+    }
+    if listening.is_none() {
+        problems.push(format!(
+            "nothing is listening on {PORT_FIRST}-{}: the app is not running",
+            PORT_FIRST + PORT_COUNT - 1
+        ));
+    }
+
     HostStatus {
         host: HOST_NAME.to_string(),
         binary: binary.to_string_lossy().to_string(),
         firefox_id: GECKO_ID.to_string(),
         manifests,
         installed,
+        app: app.map(|path| path.to_string_lossy().to_string()),
+        listening,
         problems,
     }
 }

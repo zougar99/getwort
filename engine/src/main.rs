@@ -24,6 +24,39 @@ fn main() -> anyhow::Result<()> {
             println!("  restart the browser to pick the host up");
             return Ok(());
         }
+        Some("--doctor") => {
+            // One command, one report, no logs to read. Every line is a link in
+            // the chain the extension needs, in the order it breaks.
+            let status = getwort_engine::native::status();
+            println!("GetWort {}", env!("CARGO_PKG_VERSION"));
+            println!("  host        {}", status.host);
+            println!("  binary      {}", status.binary);
+            println!("  firefox id  {}", status.firefox_id);
+            println!(
+                "  app         {}",
+                status.app.as_deref().unwrap_or("not found — the host cannot start it")
+            );
+            println!(
+                "  listening   {}",
+                status
+                    .listening
+                    .map(|port| format!("127.0.0.1:{port}"))
+                    .unwrap_or_else(|| "nothing — the app is not running".to_string())
+            );
+            println!(
+                "  manifests   {} of {} written",
+                status.installed.len(),
+                status.manifests.len()
+            );
+            if status.problems.is_empty() {
+                println!("  problems    none");
+            } else {
+                for problem in &status.problems {
+                    println!("  ! {problem}");
+                }
+            }
+            return Ok(());
+        }
         Some("--native-status") => {
             let status = getwort_engine::native::status();
             println!("{}", serde_json::to_string_pretty(&status)?);
