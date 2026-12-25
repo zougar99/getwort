@@ -52,6 +52,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
         .route("/api/tools/mux", post(tool_mux))
+        .route("/api/lan", get(lan_status))
+        .route("/api/lan/start", post(lan_start))
+        .route("/api/lan/stop", post(lan_stop))
         .route("/api/tools/check", post(tool_check))
         .route("/api/tools/cleanup", post(tool_cleanup))
         .route("/api/turbo", post(set_turbo))
@@ -1121,6 +1124,60 @@ async fn tool_hash(
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Hash task failed"))?
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(json!({ "path": path, "algorithm": algorithm, "hash": hash })))
+}
+
+/// Is the LocalSend receiver on, and where do files land?
+async fn lan_status() -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::localsend::status()))
+}
+
+/// Start receiving files from a phone.
+///
+/// Off unless asked for, and the answer says what it is: `protocol: "http"`
+/// means the phone will show its unencrypted warning, which is the truth. A PIN
+/// turns "anyone on this network" into "anyone who knows six digits".
+async fn lan_start(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let port = body
+        .get("port")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u16)
+        .unwrap_or(crate::localsend::DEFAULT_PORT);
+    if port < 1024 {
+        return Err(ApiError::bad_request(
+            "pick a port above 1023 — a phone cannot reach a privileged one here",
+        ));
+    }
+    let pin = body
+        .get("pin")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let dir = body
+        .get("dir")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::localsend::default_dir(&shared));
+    let alias = body
+        .get("alias")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "GetWort".to_string());
+    let receiver = crate::localsend::Receiver::new(alias, pin, dir, port);
+    crate::localsend::start(receiver)
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(crate::localsend::status()))
+}
+
+async fn lan_stop() -> Result<Json<Value>, ApiError> {
+    crate::localsend::stop();
+    Ok(Json(crate::localsend::status()))
 }
 
 /// Combine a video-only download with an audio-only one.

@@ -42,6 +42,7 @@ USAGE
   getwort turbo <minutes|off>     logs [n]
   getwort check <url>
   getwort mux <video> <audio> [--out PATH] [--container EXT]
+  getwort lan [status|start --pin 123456|stop]   # receive from a phone (LocalSend)
   getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
   getwort hf <owner/repo|hf:owner/repo/file> [--path FILE] [--dir PATH] [--dry]
   getwort mcp                    # Model Context Protocol server on stdin/stdout
@@ -527,6 +528,54 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 result.get("out").and_then(|value| value.as_str()).unwrap_or("?"),
                 result.get("bytes").and_then(|value| value.as_u64()).unwrap_or(0)
             );
+        }
+        "lan" => {
+            // Receiving from a phone: LocalSend protocol, unencrypted mode.
+            let action = args.get(1).map(String::as_str).unwrap_or("status");
+            match action {
+                "status" => {
+                    let result = call("GET", "/api/lan", None).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
+                "start" => {
+                    let mut body = json!({});
+                    let mut index = 2;
+                    while index < args.len() {
+                        match args[index].as_str() {
+                            "--pin" => {
+                                body["pin"] = json!(args.get(index + 1).cloned().unwrap_or_default());
+                                index += 2;
+                            }
+                            "--port" => {
+                                body["port"] = json!(args
+                                    .get(index + 1)
+                                    .and_then(|value| value.parse::<u16>().ok())
+                                    .unwrap_or(53317));
+                                index += 2;
+                            }
+                            "--dir" => {
+                                body["dir"] = json!(args.get(index + 1).cloned().unwrap_or_default());
+                                index += 2;
+                            }
+                            "--alias" => {
+                                body["alias"] = json!(args.get(index + 1).cloned().unwrap_or_default());
+                                index += 2;
+                            }
+                            _ => index += 1,
+                        }
+                    }
+                    let result = call("POST", "/api/lan/start", Some(body)).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                    if result.get("pin") == Some(&json!(false)) {
+                        println!("  no PIN: anyone on this network who sees the device can send a file");
+                    }
+                }
+                "stop" => {
+                    let result = call("POST", "/api/lan/stop", None).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
+                other => return Err(format!("lan {other}: use status, start or stop")),
+            }
         }
         "check" => {
             let url = args.get(1).ok_or("check needs a URL")?;
