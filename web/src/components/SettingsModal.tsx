@@ -682,7 +682,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-title">Window and tray</div>
                   <Row
                     title="Keep running when the window is closed"
-                    description="Closing the window hides it to the system tray instead of quitting, so downloads keep going. Left-click the tray icon to bring it back; Quit lives in the tray menu."
+                    description="Closing the window hides it to the system tray instead of quitting, so downloads keep going. Left-click the tray icon, or start GetWort again — a second launch brings the hidden window back instead of doing nothing; Quit lives in the tray menu."
                   >
                     <Switch
                       checked={settings.closeToTray}

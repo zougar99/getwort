@@ -17,7 +17,7 @@
 //! confused with "the same request still sitting there from last week".
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Where the second instance leaves the note.
 pub fn request_path(data_dir: &Path) -> PathBuf {
