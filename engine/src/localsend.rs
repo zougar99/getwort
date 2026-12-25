@@ -510,7 +510,16 @@ pub async fn send(outgoing: &Outgoing) -> anyhow::Result<Value> {
     if let Some(pin) = outgoing.pin.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty()) {
         url.push_str(&format!("?pin={pin}"));
     }
-    let response = client.post(&url).json(&payload).send().await.map_err(|error| {
+    // reqwest is built without its `json` feature here, so the body is
+    // serialised by serde_json and the header is set by hand.
+    let body = serde_json::to_vec(&payload)?;
+    let response = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| {
         anyhow::anyhow!(
             "could not reach {} — same network? ({error})",
             outgoing.target
@@ -531,7 +540,9 @@ pub async fn send(outgoing: &Outgoing) -> anyhow::Result<Value> {
             }
         );
     }
-    let answer: Value = response.json().await?;
+    let text = response.text().await?;
+    let answer: Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("the device answered with something that is not JSON: {error}"))?;
     let session = answer
         .get("sessionId")
         .and_then(Value::as_str)
