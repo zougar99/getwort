@@ -28,8 +28,22 @@ find . -mindepth 1 -maxdepth 1 \
   -exec cp -r {} "$dist/chrome/" \; \
   -exec cp -r {} "$dist/firefox/" \;
 
-# ---------------------------------------------------------------- Chrome/Edge
-# Unchanged: MV3 service worker, as shipped.
+# ---------------------------------------------------------------------- Chrome
+# Chromium and Edge only: a stable extension id, the way Prism does it. The
+# public half of a key pair goes in the manifest, so reloading an unpacked build
+# keeps its identity and the native host's `allowed_origins` stays correct
+# instead of changing on every reload. Only the public half is here: no private
+# key is in this repository, and none is needed to load unpacked — Chrome derives
+# the id from this value alone.
+#
+#   chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/
+node - "$dist/chrome/manifest.json" <<'NODE'
+const path = process.argv[2];
+const fs = require('fs');
+const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));
+manifest.key = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt6Z1cvXtH6VFgTTj67YM7YkYnArcRhHYsDcmL7AV1MXqk8t50IvSUhIhFkqRNeAlDtexK+Hhbb9YqxEyOdYJdu9L0y53hjSTQz+EjVJbOyo73DeSI5B5HbjzFgWtMRRmLzVjk7gpc9DRPQNbUHkr3SPziczAp02zVDyZ9uVND6pOHc33PpiA7dQYyjIVCmO1IwvudjWmKdfRPQKEzURtuF9N5sWWS8shHv3yjKkLJHBvtlkjqOTnyZE/Iw3zNgltApGZlgbj4qcZdOwiqXxyQ/s59SOLaXGSlOQCywCmtS6y9QlbMyEQJ4paXWWaXNMlXAiuLgQgP48louU+3OBFGwIDAQAB';
+fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+NODE
 
 # ---------------------------------------------------------------------- Firefox
 node - "$dist/firefox/manifest.json" <<'NODE'
@@ -47,6 +61,13 @@ manifest.permissions = [...manifest.permissions, 'webRequestBlocking'];
 manifest.optional_host_permissions = ['<all_urls>'];
 // A temporary add-on has no identity, so its storage and its native-messaging
 // host registration do not survive a restart.
+// A stable Chromium extension id, the way Prism does it: the public half of a
+// key pair goes in the manifest, so an unpacked reload keeps its identity and
+// the native host's `allowed_origins` stays right. Only the public half is here;
+// there is no private key in this repository, and none is needed to load
+// unpacked — Chrome derives the id from this value alone.
+// Firefox has no `key`: it uses the gecko id below, which is already stable.
+
 manifest.browser_specific_settings = {
   gecko: {
     id: 'getwort@local',
