@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -414,8 +414,8 @@ pub async fn announce(receiver: Receiver) {
         }
     };
     if let Err(error) = socket.join_multicast_v4(
-        &Ipv4Addr::new(MULTICAST[0], MULTICAST[1], MULTICAST[2], MULTICAST[3]),
-        &Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(MULTICAST[0], MULTICAST[1], MULTICAST[2], MULTICAST[3]),
+        Ipv4Addr::UNSPECIFIED,
     ) {
         log::warn!("localsend: cannot join the multicast group: {error}");
         return;
