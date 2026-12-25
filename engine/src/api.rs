@@ -51,6 +51,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/native/install", post(native_install))
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
+        .route("/api/tools/mux", post(tool_mux))
         .route("/api/tools/check", post(tool_check))
         .route("/api/tools/cleanup", post(tool_cleanup))
         .route("/api/turbo", post(set_turbo))
@@ -1120,6 +1121,76 @@ async fn tool_hash(
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Hash task failed"))?
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(json!({ "path": path, "algorithm": algorithm, "hash": hash })))
+}
+
+/// Combine a video-only download with an audio-only one.
+///
+/// This is the half of "video support" that a page with split streams needs:
+/// 1080p arrives as two files everywhere except in the players that remux them.
+/// ffmpeg does the remux, `-c copy` means no re-encode, and when ffmpeg is not
+/// on this machine the answer says so instead of half-finishing a file.
+async fn tool_mux(
+    State(_shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let read_path = |key: &str| -> Result<PathBuf, ApiError> {
+        body.get(key)
+            .and_then(|value| value.as_str())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| ApiError::bad_request(format!("{key} is missing")))
+    };
+    let video = read_path("video")?;
+    let audio = read_path("audio")?;
+    if !video.is_file() {
+        return Err(ApiError::not_found(format!(
+            "{} is not there",
+            video.display()
+        )));
+    }
+    if !audio.is_file() {
+        return Err(ApiError::not_found(format!(
+            "{} is not there",
+            audio.display()
+        )));
+    }
+    let asked = body.get("container").and_then(|value| value.as_str());
+    let extension = crate::mux::container(&video, &audio, asked);
+    let out = match body.get("out").and_then(|value| value.as_str()) {
+        Some(name) if !name.trim().is_empty() => PathBuf::from(name.trim()),
+        _ => {
+            let stem = video
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("combined");
+            let stem = stem
+                .trim_end_matches(".video")
+                .trim_end_matches("-video")
+                .trim_end_matches(".audio");
+            video
+                .with_file_name(format!("{stem}.muxed.{extension}"))
+        }
+    };
+    let Some(binary) = crate::mux::find() else {
+        return Err(ApiError::new(
+            StatusCode::FAILED_DEPENDENCY,
+            "ffmpeg is not on this machine — install it, or set GETWORT_FFMPEG to its path",
+        ));
+    };
+    let (v, a, o, bin) = (video.clone(), audio.clone(), out.clone(), binary.clone());
+    tokio::task::spawn_blocking(move || crate::mux::run(&bin, &v, &a, &o))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Mux task failed"))?
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let size = std::fs::metadata(&out).map(|meta| meta.len()).unwrap_or(0);
+    Ok(Json(json!({
+        "out": out.to_string_lossy(),
+        "bytes": size,
+        "ffmpeg": binary.to_string_lossy(),
+        "video": video.to_string_lossy(),
+        "audio": audio.to_string_lossy(),
+    })))
 }
 
 /// Probe a URL without downloading it: status, size, ranges and latency.
