@@ -290,6 +290,10 @@ jobs:
           while IFS= read -r file; do
             gh release upload "${GITHUB_REF_NAME}" "$file" --clobber
           done < installers.txt
+      # A dispatch run produces downloadables without a release and without a
+      # tag - the only way to hand somebody a build before "release" is said out
+      # loud. The bare executable is included on purpose: it is the portable
+      # build's payload, and running it needs no installer at all.
       - uses: actions/upload-artifact@v4
         with:
           name: getwort-${{ runner.os }}
@@ -297,4 +301,16 @@ jobs:
             target/release/bundle/deb/**
             target/release/bundle/appimage/**
             target/release/bundle/nsis/**
+            target/release/bundle/msi/**
+            target/release/getwort.exe
+            target/release/getwort
           if-no-files-found: warn
+      - name: Say what was built
+        shell: bash
+        run: |
+          echo "### getwort-${{ runner.os }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh target/release/bundle/*/* 2>/dev/null | head -20 >> "$GITHUB_STEP_SUMMARY" || true
+          ls -lh target/release/getwort* 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          (cd target/release && sha256sum getwort getwort.exe 2>/dev/null || true) >> "$GITHUB_STEP_SUMMARY"
