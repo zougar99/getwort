@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use getwort_engine::single::{request_show, show_request_stamp};
 use getwort_engine::{start_server, StartOptions};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -41,6 +42,28 @@ fn install_crash_log() {
         let path = std::env::temp_dir().join("getwort-crash.log");
         let _ = std::fs::write(path, text);
     }));
+}
+
+/// There is no console in a release build, so a fatal start-up failure used to be
+/// a process that vanishes: no window, no message. This writes the reason to the
+/// start-up log and, on Windows, opens that file — the one thing a double-click
+/// on a broken app can still show. The path is fixed and built here, never from
+/// anything the user or a download supplies (B-04).
+fn fail(message: &str) -> ! {
+    startup_log(&format!("FATAL: {message}"));
+    #[cfg(target_os = "windows")]
+    {
+        let log = std::env::temp_dir().join("getwort-startup.log");
+        let _ = std::process::Command::new("notepad")
+            .arg(&log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    eprintln!("[getwort] FATAL: {message}");
+    std::process::exit(1);
 }
 
 /// Portable mode: a `getwort.portable` marker next to the executable (or
@@ -97,8 +120,18 @@ fn main() {
     let _instance = match getwort_engine::InstanceLock::acquire(&instance_dir) {
         Some(lock) => lock,
         None => {
-            startup_log("another GetWort already owns this data folder; leaving it alone");
-            eprintln!("[getwort] a second copy would fight the first one for the same files");
+            // The first copy is almost certainly still running with its window
+            // hidden in the tray — closing the window only hides it. Turning away
+            // in silence is what made a second double-click look like a dead app,
+            // so leave a note the first copy watches for, then step aside.
+            let asked = request_show(&instance_dir);
+            startup_log(&format!(
+                "another GetWort owns this data folder; asked it to show its window ({})",
+                match asked {
+                    Ok(()) => "noted".to_string(),
+                    Err(error) => format!("could not leave the note: {error}"),
+                }
+            ));
             return;
         }
     };
@@ -121,7 +154,9 @@ fn main() {
             Err(error) => println!("[getwort] port {port} is unavailable ({error}), trying the next one"),
         }
     }
-    let server = started.expect("could not start the GetWort engine");
+    let Some(server) = started else {
+        fail("the engine could not bind a port from 5178 to 5197, nor a random one");
+    };
 
     let url = server.url.clone();
     let shared = server.shared.clone();
@@ -221,14 +256,31 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building the GetWort window");
+        .unwrap_or_else(|error| fail(&format!("the window could not be created: {error}")));
+
+    // Watch for a second launch's note and bring the window back. A thread, not
+    // a timer inside the webview, because the window may be hidden and the
+    // webview may be asleep — this has to work when nothing else does.
+    let watch_dir = instance_dir.clone();
+    let show_handle = app.handle().clone();
+    std::thread::spawn(move || {
+        let mut seen = show_request_stamp(&watch_dir);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let now = show_request_stamp(&watch_dir);
+            if now.is_some() && now != seen {
+                seen = now;
+                startup_log("a second launch asked for the window; showing it");
+                show_main(&show_handle);
+            }
+        }
+    });
 
     app.run(move |handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
             shared.save();
         }
-        // Second launch of the same portable folder: bring the window forward
-        // instead of leaving the user with nothing.
+        // The window exists but may start hidden behind another app.
         if let tauri::RunEvent::Ready = event {
             show_main(handle);
         }
