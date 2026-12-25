@@ -43,6 +43,7 @@ USAGE
   getwort check <url>
   getwort mux <video> <audio> [--out PATH] [--container EXT]
   getwort lan [status|start --pin 123456|stop]   # receive from a phone (LocalSend)
+  getwort torrent <magnet|file.torrent> [--dir PATH] | status | stop
   getwort lan send <file>... --to HOST[:PORT] [--pin 123456]
   getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
   getwort hf <owner/repo|hf:owner/repo/file> [--path FILE] [--dir PATH] [--dry]
@@ -613,6 +614,46 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                     );
                 }
                 other => return Err(format!("lan {other}: use status, start or stop")),
+            }
+        }
+        "torrent" => {
+            // One at a time, like `lan`: start, watch, stop.
+            let action = args.get(1).map(String::as_str).unwrap_or("status");
+            match action {
+                "status" => {
+                    let result = call("GET", "/api/torrent", None).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
+                "stop" => {
+                    let result = call("DELETE", "/api/torrent", None).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
+                other => {
+                    let mut dir = None;
+                    let mut index = 1;
+                    let mut source = None;
+                    while index < args.len() {
+                        match args[index].as_str() {
+                            "--dir" => {
+                                dir = args.get(index + 1).cloned();
+                                index += 2;
+                            }
+                            value if source.is_none() => {
+                                source = Some(value.to_string());
+                                index += 1;
+                            }
+                            _ => index += 1,
+                        }
+                    }
+                    let Some(source) = source else {
+                        return Err(format!(
+                            "torrent {other}: give a magnet link or a .torrent file"
+                        ));
+                    };
+                    let body = json!({ "source": source, "dir": dir });
+                    let result = call("POST", "/api/torrent", Some(body)).await?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
             }
         }
         "check" => {

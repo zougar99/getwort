@@ -1,0 +1,13 @@
+{
+  "name": "getwort-sidecar",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "The parts that need a library the Rust build does not carry: BitTorrent.",
+  "scripts": {
+    "torrent": "node torrent.mjs"
+  },
+  "dependencies": {
+    "torrent-stream": "^1.2.1"
+  }
+}

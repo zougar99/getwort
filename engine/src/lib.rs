@@ -27,6 +27,7 @@ pub mod types;
 pub mod video;
 pub mod hf;
 pub mod localsend;
+pub mod torrent;
 pub mod mcp;
 pub mod mux;
 pub mod util;

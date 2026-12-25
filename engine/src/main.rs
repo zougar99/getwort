@@ -48,6 +48,22 @@ fn main() -> anyhow::Result<()> {
                 status.installed.len(),
                 status.manifests.len()
             );
+            // The torrent sidecar needs a Node on this machine; say so here
+            // rather than at the first magnet link.
+            println!(
+                "  node        {}",
+                match getwort_engine::torrent::node_path() {
+                    Some(path) => path.to_string_lossy().to_string(),
+                    None => "not found — torrents need Node.js (or GETWORT_NODE)".to_string(),
+                }
+            );
+            println!(
+                "  torrent     {}",
+                match getwort_engine::torrent::script_path() {
+                    Some(path) => path.to_string_lossy().to_string(),
+                    None => "sidecar/torrent.mjs not found".to_string(),
+                }
+            );
             if status.problems.is_empty() {
                 println!("  problems    none");
             } else {

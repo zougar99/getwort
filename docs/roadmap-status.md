@@ -9,7 +9,7 @@ a plan — and it names the two that are genuinely open, with the reason.
 | 1 | Rust workspace + Tauri 2 | `Cargo.toml` (workspace), `engine/`, `src-tauri/` — `tauri = "2"` with `tray-icon` | **done** |
 | 2 | React 19 + Vite | `package.json`, `web/` rebuilt into `web/dist` (CI fails if it is stale) | **done** |
 | 3 | Per-host limits, AIMD, `hosts.json` | `engine/src/hosts.rs`, persisted beside the config | **done** |
-| 4 | BitTorrent via librqbit | — | **open** (see below) |
+| 4 | BitTorrent via librqbit | `sidecar/torrent.mjs` (Node + torrent-stream) driven by `engine/src/torrent.rs`, `getwort torrent`, `POST /api/torrent` | **done by delegation** (see below) |
 | 5 | yt-dlp + ffmpeg muxing | `engine/src/video.rs` (lookup), `engine/src/mux.rs` (`-c copy`), `getwort mux`, `POST /api/tools/mux` | **done** (ffmpeg found, not bundled) |
 | 6 | Prism Send / LocalSend | `engine/src/localsend.rs`: receiver (4 routes + multicast), sender (`getwort lan send`) | **done** (http mode, PIN always) |
 | 7 | Mission Control | `web/src/components/MissionControl.tsx` | **done** |
@@ -19,7 +19,17 @@ a plan — and it names the two that are genuinely open, with the reason.
 | 11 | Checksums, AutoPilot, and the rest | `job::hash_file`, `/api/tools/hash`; `engine/src/pilot.rs`; plus `mcp.rs`, `webhook.rs`, `probe.rs`, `dash.rs` | **done** |
 | 12 | — | — | — |
 
-## Item 4, BitTorrent: why it is not done here
+## Item 4, BitTorrent: done by delegation, in another language
+
+The protocol does not run in Rust here: it runs in `sidecar/torrent.mjs`, a Node
+script over `torrent-stream`, and `engine/src/torrent.rs` starts it and reads one
+JSON line per event. Same goal, same algorithm, different language — because the
+Rust version needs a dependency this workspace cannot lock. Details and the exact
+contract: `docs/bittorrent.md`.
+
+It needs Node.js on the machine, and `--doctor` says which node it found.
+
+## Item 4 as Rust, if you have a compiler
 
 `librqbit` is not in `Cargo.lock`. Adding it changes `Cargo.toml` **and**
 `Cargo.lock`, and this workspace has no `cargo` — only CI does, and CI builds with
