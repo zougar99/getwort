@@ -31,6 +31,12 @@ pub const HOST_NAME: &str = "com.getwort.host";
 /// Firefox matches on the extension's gecko id, not on an origin.
 pub const GECKO_ID: &str = "getwort@local";
 
+/// The Chromium id this repository's extension always has, because `build.sh`
+/// puts the public half of a key pair in its manifest. A stable id is what makes
+/// "install the host" a once-only step: an unpacked reload keeps the same origin,
+/// so `allowed_origins` does not go stale every time the folder is loaded again.
+pub const CHROME_ID: &str = "elejdlbdkkmokmoppaegakokkejkkgbb";
+
 /// Ports scanned when the host has to find its own engine.
 const PORT_FIRST: u16 = 5178;
 const PORT_COUNT: u16 = 20;
@@ -489,11 +495,9 @@ pub struct InstallReport {
 /// Write the manifests for the extension id the user pasted.
 pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
     let given = extension_id.trim();
-    if given.is_empty() {
-        bail!(
-            "Paste the add-on id: 32 letters a-p from chrome://extensions, or the Firefox id ({GECKO_ID})"
-        );
-    }
+    // No argument means "the ids this repository builds": the gecko id is fixed
+    // in `build.sh`, and the Chromium id is fixed by the public key it embeds.
+    let given = if given.is_empty() { CHROME_ID } else { given };
     // Firefox never sees a Chrome extension id: it matches the gecko id in the
     // add-on's own manifest. Refusing anything without the a-p shape is what
     // made the Firefox half of this impossible to install from the app.
@@ -750,7 +754,11 @@ mod tests {
 
     #[test]
     fn install_needs_a_plausible_extension_id() {
-        assert!(install("").is_err());
+        // No argument now means the ids this repository builds, so the check is
+        // that those two constants are well formed — and that junk is still
+        // refused *before* anything is written.
+        assert!(looks_like_chrome_id(CHROME_ID));
+        assert!(looks_like_gecko_id(GECKO_ID));
         assert!(install("SHORT").is_err());
         // A real id is 32 letters in a-p; this one is not.
         assert!(install("www.example.com-is-not-an-id").is_err());

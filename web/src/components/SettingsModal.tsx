@@ -1922,9 +1922,11 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-title">Native messaging host</div>
                   <div className="card-note">
                     Optional. Instead of scanning ports, the extension can ask the browser to launch
-                    the engine itself and talk over a pipe. Paste the extension ID from{' '}
-                    <b>chrome://extensions</b> (Firefox always uses <b>getwort@local</b>) and install:
-                    the manifest lands in every browser profile this machine has.
+                    the engine itself and talk over a pipe. Leave the field empty to install for the
+                    ids this repository builds — <b>elejdlbdkkmokmoppaegakokkejkkgbb</b> on Chromium
+                    (fixed by the public key in the manifest, so an unpacked reload keeps it) and{' '}
+                    <b>getwort@local</b> on Firefox — or paste another id. The manifest lands in every
+                    browser profile this machine has.
                   </div>
                   <div className="card-field">
                     <div className="btn-row token-row">
