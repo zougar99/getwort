@@ -65,6 +65,9 @@ async function startEngine(mode, port) {
       }
       if (req.method === 'POST' && req.url === '/api/capture') {
         if (state.mode === 'legacy') return send(404, { error: 'not found' });
+        if (state.mode === 'failing') {
+          return send(200, { download: { id: 'row-failing' }, decision: 'pending' });
+        }
         return send(200, { download: { id: 'row-capture' }, decision: 'pending' });
       }
       if (req.method === 'POST' && req.url === '/api/downloads') {
@@ -83,6 +86,11 @@ async function startEngine(mode, port) {
         return send(200, { downloads: [{ id: 'row-queued', url: 'https://example.com/file.zip' }] });
       }
       if (req.method === 'GET' && req.url === '/api/downloads') {
+        if (state.mode === 'failing') {
+          return send(200, {
+            downloads: [{ id: 'row-failing', url: 'https://example.com/locked.zip', status: 'failed' }],
+          });
+        }
         return send(200, {
           downloads: lastQueued ? [{ id: 'row-legacy', url: lastQueued, status: 'paused' }] : [],
         });
@@ -104,8 +112,8 @@ async function startEngine(mode, port) {
 }
 
 // --------------------------------------------------------------- fake chrome
-function makeChrome({ chromium = true, firefox = false } = {}) {
-  const calls = { cancel: [], suggest: [], notifications: [], windows: [] };
+function makeChrome({ chromium = true, firefox = false, cookies = [] } = {}) {
+  const calls = { cancel: [], suggest: [], notifications: [], windows: [], download: [] };
   const storage = () => {
     const data = new Map();
     const area = {
@@ -154,7 +162,10 @@ function makeChrome({ chromium = true, firefox = false } = {}) {
     erase: () => Promise.resolve(),
     removeFile: () => Promise.resolve(),
     search: () => Promise.resolve([]),
-    download: () => Promise.resolve(1),
+    download: (options) => {
+      calls.download.push(options);
+      return Promise.resolve(1);
+    },
     onChanged: hook('downloads.onChanged'),
   };
   if (chromium) downloads.onDeterminingFilename = hook('downloads.onDeterminingFilename');
@@ -231,7 +242,15 @@ function makeChrome({ chromium = true, firefox = false } = {}) {
       onSendHeaders: hook('webRequest.onSendHeaders'),
     },
     cookies: {
-      getAll: () => Promise.resolve([]),
+      getAll: () =>
+        Promise.resolve(
+          cookies.map((cookie) => ({
+            domain: '.example.com',
+            path: '/',
+            secure: true,
+            ...cookie,
+          })),
+        ),
       onChanged: hook('cookies.onChanged'),
     },
     scripting: { executeScript: () => Promise.resolve([]) },
@@ -655,6 +674,73 @@ async function offCase() {
   engine.server.close();
 }
 
+async function sessionCase() {
+  console.log('\n— the cookies that made the link work are the ones the app needs —');
+  const { engine, mock } = await boot({
+    mode: 'modern',
+    port: 5197,
+    settings: { sendSession: true },
+    cookies: [{ name: 'session', value: 'auth-token-123' }],
+  });
+  const hook = mock.listeners.get('downloads.onDeterminingFilename')[0];
+  hook(
+    {
+      id: 51,
+      url: 'https://example.com/private/report.pdf',
+      finalUrl: 'https://example.com/private/report.pdf',
+      filename: 'report.pdf',
+      fileSize: 4096,
+      totalBytes: 4096,
+      mime: 'application/pdf',
+      referrer: 'https://example.com/account',
+    },
+    () => {},
+  );
+  await sleep(700);
+  const capture = engine.log.find((entry) => entry.method === 'POST' && entry.url === '/api/capture');
+  eq(Boolean(capture), true, 'the dialog path was used');
+  const posted = capture ? JSON.parse(capture.body || '{}') : {};
+  eq(Boolean(posted.headers), true, 'the handoff carries the session, not just the URL');
+  if (posted.headers) {
+    eq(String(posted.headers.Cookie || '').includes('auth-token-123'), true, 'including the cookie the site set');
+    eq(posted.headers.Referer, 'https://example.com/account', 'and the referer the page sent');
+  }
+  engine.server.close();
+}
+
+async function lostDownloadCase() {
+  console.log('\n— the app accepts the row and then cannot fetch it —');
+  const { engine, mock } = await boot({ mode: 'failing', port: 5196 });
+  const hook = mock.listeners.get('downloads.onDeterminingFilename')[0];
+  hook(
+    {
+      id: 52,
+      url: 'https://example.com/locked.zip',
+      finalUrl: 'https://example.com/locked.zip',
+      filename: 'locked.zip',
+      fileSize: 8192,
+      totalBytes: 8192,
+      mime: 'application/zip',
+      referrer: '',
+    },
+    () => {},
+  );
+  // The guard looks again after 1.2 s; give it the time to see the failed row.
+  await sleep(2200);
+  eq(mock.calls.cancel, [52], 'the browser copy was still cancelled first');
+  eq(mock.calls.download.length, 1, 'and then given back when the app failed');
+  eq(
+    mock.calls.download[0] && mock.calls.download[0].url,
+    'https://example.com/locked.zip',
+    'the same URL, so the session in the browser is the one that fetches it',
+  );
+  const said = mock.calls.notifications.some((entry) =>
+    String(entry.options && entry.options.message).includes('browser is downloading it instead'),
+  );
+  eq(said, true, 'and the person is told, instead of a silent Cancelled');
+  engine.server.close();
+}
+
 await legacyCase();
 await firefoxCase();
 await selfTestCase();
@@ -662,6 +748,8 @@ await modernCase();
 await twiceCase();
 await offCase();
 await offlineCase();
+await sessionCase();
+await lostDownloadCase();
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

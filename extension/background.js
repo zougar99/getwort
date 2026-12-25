@@ -1274,6 +1274,12 @@ async function offerToEngine({ url, filename, referrer }) {
   if (!ask && cachedSettings.dir) payload.dir = cachedSettings.dir;
   if (filename) payload.fileName = filename;
   const headers = await requestHeadersFor(url, referrer);
+  // The dialog path used to post `{url, start:false}` and nothing else, so the
+  // cookies that made the link work were dropped exactly where the app needs
+  // them most — a logged-in file, a GitHub artifact, a signed URL. The engine
+  // has always accepted `headers` on `/api/capture`; the extension simply never
+  // sent them on that path.
+  if (headers) payload.headers = headers;
   let response;
   let askedDialog = ask;
   try {
@@ -1375,6 +1381,64 @@ async function videoEngine(url, mode) {
     notify('GetWort', 'Added by the video engine');
   } catch (error) {
     notify('GetWort', `The video engine failed: ${String((error && error.message) || error)}`);
+  }
+}
+
+/**
+ * The app accepted the row — check that it can still fetch it.
+ *
+ * Handing a download over means cancelling the browser's copy, and that is only
+ * safe if the app really takes it. When the app's own fetch fails (an expired
+ * signed URL, a host that wants a login, a 403 from a CDN) the browser copy is
+ * already gone: the download list shows `Cancelled` and the file exists nowhere.
+ * That is the worst state this extension can put a person in, so the failure is
+ * watched for and the download is given back.
+ */
+const HANDOFF_CHECKS = [1200, 3000, 6000];
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function guardHandoff(id, url) {
+  if (!id) return;
+  for (const pause of HANDOFF_CHECKS) {
+    await wait(pause);
+    let row = null;
+    try {
+      const response = await engineFetch({ notify: false }, '/api/downloads');
+      if (!response || !response.ok) return; // the app went away: nothing to prove
+      const body = await response.json();
+      const rows = Array.isArray(body) ? body : body.downloads || [];
+      row = rows.find((entry) => String(entry.id) === String(id)) || null;
+    } catch {
+      return;
+    }
+    // Gone from the list: either the person deleted it, or the app dropped it.
+    // A deletion must not come back; nothing here can tell them apart, so stop.
+    if (!row) return;
+    const status = String(row.status || '').toLowerCase();
+    if (status === 'failed') {
+      await handBackToBrowser(url, 'the app could not fetch it');
+      return;
+    }
+    if (status !== 'queued' && status !== 'paused' && status !== 'waiting') return;
+  }
+}
+
+/** Give a download back to the browser, because the app could not finish it. */
+async function handBackToBrowser(url, why) {
+  try {
+    await chrome.downloads.download({ url, conflictAction: 'uniquify' });
+  } catch (error) {
+    lastCaptureFailure = `could not hand it back: ${String((error && error.message) || error)}`;
+    return;
+  }
+  noteCapture(url, `handed back: ${why}`);
+  void rememberDecision(url, 'restored', why);
+  void flashFailure();
+  if (cachedSettings.notify) {
+    notify('GetWort', 'The app could not fetch that file — the browser is downloading it instead.');
   }
 }
 
@@ -1524,6 +1588,7 @@ function initBlockingCapture() {
               return {};
             }
             await rememberDecision(details.url, 'cancelled', 'handed to the app');
+            void guardHandoff(verdict.id, details.url);
             await askNowOrLater(verdict, details.url.split('/').pop() || details.url);
             // Cancelled here means the browser never wrote it: the app owns it.
             return { cancel: true };
@@ -1734,6 +1799,7 @@ async function onDetermining(item, suggest) {
   settled = true;
   await dropBrowserCopy(item.id);
   noteCapture(url, 'handed off');
+  void guardHandoff(verdict.id, url);
   await askNowOrLater(verdict, name || url);
   if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
 }
@@ -1779,6 +1845,7 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
     }
     await dropBrowserCopy(item.id);
     noteCapture(url, 'handed off');
+    void guardHandoff(verdict.id, url);
     await askNowOrLater(verdict, url);
     if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
   });

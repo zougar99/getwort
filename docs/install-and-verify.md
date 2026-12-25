@@ -108,6 +108,14 @@
 الإضافة كتسجّل آخر قرار فآخر 20 محاولة. الپوپوپ كيقول:
 `Last capture 21:04:12: handed off` ولا `skipped: take-over is off`.
 
+## ملاحظة على ملفات GitHub (Artifacts)
+
+ملفات الـArtifacts فGitHub كتحتاج **جلسة** (cookies) — الرابط كيرد redirect
+لـblob خاص. من دابا الإضافة كتصيفط الكوكيز والـReferer مع الطلب
+(`headers` فـ`/api/capture`)، وإلا فشل المحرك فالجلب، الإضافة **كترجّع التحميل
+للمتصفح** وكتمسج ليك: «The app could not fetch that file — the browser is
+downloading it instead». قبل هادشي كان التحميل كيتلغى فالمتصفح وكيضيع.
+
 ## جدول الحكم
 
 | اللي كتشوف | المعنى | اللي تدير |
