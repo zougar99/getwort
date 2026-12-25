@@ -575,6 +575,26 @@ async function firefoxCase() {
   engine.server.close();
 }
 
+async function selfTestCase() {
+  console.log('\n— the self-test does the four things rather than describing them —');
+  const { engine, mock } = await boot({ mode: 'legacy', port: 5196, firefox: true, chromium: false });
+  const onMessage = mock.listeners.get('runtime.onMessage')[0];
+  const reply = await new Promise((resolve) =>
+    onMessage({ type: 'selftest' }, { id: 'getwort-test-extension' }, resolve),
+  );
+  eq(Array.isArray(reply && reply.steps), true, 'four steps come back');
+  eq(reply && reply.steps.length, 4, 'exactly four');
+  const names = (reply.steps || []).map((step) => step.name);
+  eq(names.join('|'), 'Site access|Engine|Capture path|Round trip', 'in the order they break');
+  eq(Boolean(reply.steps[1].ok), true, 'the engine answered');
+  eq(Boolean(reply.steps[3].ok), true, 'the app took a row and deleted it again');
+  const removed = engine.log.find(
+    (entry) => entry.method === 'DELETE' && /\/api\/downloads\//.test(entry.url),
+  );
+  eq(Boolean(removed), true, 'and the row is really gone');
+  engine.server.close();
+}
+
 async function offCase() {
   console.log('\n— capture off: the browser keeps the file, and it says why —');
   const { engine, mock } = await boot({
@@ -637,6 +657,7 @@ async function offCase() {
 
 await legacyCase();
 await firefoxCase();
+await selfTestCase();
 await modernCase();
 await twiceCase();
 await offCase();

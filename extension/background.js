@@ -1822,6 +1822,88 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ accepted: verdict.accepted, reason: verdict.reason });
         return;
       }
+      if (message.type === 'selftest') {
+        // One click, four answers, and nothing to read afterwards. The last
+        // check actually creates a paused row in the app and deletes it again,
+        // because "the app is up" and "the app can take a download" are
+        // different claims.
+        const steps = [];
+        const host = await hostAccess();
+        steps.push({
+          name: 'Site access',
+          ok: host,
+          detail: host
+            ? 'granted — the extension can see pages'
+            : 'not granted — nothing can be captured; press Grant site access',
+        });
+        let port = cachedPort || (await discoverPort());
+        let up = false;
+        try {
+          up = port ? await probe(port) : false;
+        } catch {
+          up = false;
+        }
+        steps.push({
+          name: 'Engine',
+          ok: up,
+          detail: up ? `answering on 127.0.0.1:${port}` : 'nothing answered — is the app running?',
+        });
+        const saved = await chrome.storage.local.get({ captureMode: 'none', lastDecision: null });
+        steps.push({
+          name: 'Capture path',
+          ok: saved.captureMode === 'blocking' || saved.captureMode === 'onCreated',
+          detail:
+            saved.captureMode === 'blocking'
+              ? 'cancels before the first byte (webRequest blocking)'
+              : saved.captureMode === 'onCreated'
+                ? 'cancels after the browser starts it'
+                : 'this browser gave no hook — capture cannot work here',
+        });
+        if (up) {
+          const url = `https://example.com/getwort-selftest-${Date.now()}.bin`;
+          let rowId = '';
+          let failure = '';
+          try {
+            const posted = await engineCall('/api/downloads', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ urls: [url], start: false, priority: 1 }),
+            });
+            const list = Array.isArray(posted) ? posted : posted && posted.downloads ? posted.downloads : [];
+            const match = list.find((item) => item && item.url === url);
+            rowId = (match && match.id) || '';
+            if (!rowId) rowId = (await latestRowId(url)) || '';
+          } catch (error) {
+            failure = String(error && error.message);
+          }
+          let removed = false;
+          if (rowId) {
+            try {
+              await engineCall(`/api/downloads/${encodeURIComponent(rowId)}`, { method: 'DELETE' });
+              removed = true;
+            } catch (error) {
+              failure = failure || String(error && error.message);
+            }
+          }
+          steps.push({
+            name: 'Round trip',
+            ok: Boolean(rowId) && removed,
+            detail: rowId
+              ? removed
+                ? `the app accepted a row and let it go again (${rowId})`
+                : `the app made a row (${rowId}) but would not delete it`
+              : `the app did not take the row${failure ? ` — ${failure}` : ''}`,
+          });
+        } else {
+          steps.push({
+            name: 'Round trip',
+            ok: false,
+            detail: 'skipped: no engine to talk to',
+          });
+        }
+        sendResponse({ ok: true, steps });
+        return;
+      }
       if (message.type === 'diagnostics') {
         // One answer, both questions: what the app said, and what this browser
         // is or is not allowing the capture path to do.
