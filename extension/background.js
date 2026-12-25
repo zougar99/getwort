@@ -1424,6 +1424,17 @@ async function latestRowId(url) {
   return '';
 }
 
+
+/** Is this extension allowed to see web pages? In Firefox MV3 that is a grant. */
+async function hostAccess() {
+  try {
+    if (!chrome.permissions || !chrome.permissions.contains) return true;
+    return Boolean(await chrome.permissions.contains({ origins: ['<all_urls>'] }));
+  } catch {
+    return true;
+  }
+}
+
 /** Firefox answers with a `moz-extension:` URL; Chromium with `chrome-extension:`. */
 const IS_FIREFOX = (() => {
   try {
@@ -1469,6 +1480,22 @@ function looksLikeFile(details) {
  * This is what Prism does, and it is the difference between "the file appears in
  * Downloads and then disappears" and "the file never appears".
  */
+/**
+ * The last thing the capture path decided, kept where the interface can show it
+ * without anyone opening a console.
+ */
+async function rememberDecision(url, outcome, reason = '') {
+  try {
+    await chrome.storage.local.set({
+      lastDecision: { at: Date.now(), url: String(url).slice(0, 160), outcome, reason },
+    });
+  } catch {
+    /* storage is not worth throwing over */
+  }
+}
+
+let captureMode = 'none';
+
 function initBlockingCapture() {
   if (!IS_FIREFOX || !chrome.webRequest || !chrome.webRequest.onHeadersReceived) return;
   try {
@@ -1478,7 +1505,13 @@ function initBlockingCapture() {
           try {
             if (details.tabId < 0) return {};
             if (!looksLikeFile(details)) return {};
-            if (captureRefusal(details.url, 0, headerValue(details.responseHeaders, 'content-type'))) {
+            const refused = captureRefusal(
+              details.url,
+              0,
+              headerValue(details.responseHeaders, 'content-type'),
+            );
+            if (refused) {
+              void rememberDecision(details.url, 'declined', refused);
               return {};
             }
             handledByHeaders.set(details.url, Date.now());
@@ -1486,19 +1519,28 @@ function initBlockingCapture() {
               url: details.url,
               referrer: headerValue(details.requestHeaders, 'referer') || details.originUrl || '',
             });
-            if (!verdict.accepted) return {};
+            if (!verdict.accepted) {
+              void rememberDecision(details.url, 'declined', verdict.reason || 'the app refused it');
+              return {};
+            }
+            await rememberDecision(details.url, 'cancelled', 'handed to the app');
             await askNowOrLater(verdict, details.url.split('/').pop() || details.url);
             // Cancelled here means the browser never wrote it: the app owns it.
             return { cancel: true };
-          } catch {
+          } catch (error) {
+            void rememberDecision(details.url, 'error', String(error && error.message));
             return {};
           }
         })(),
       { urls: ['<all_urls>'], types: ['main_frame', 'object', 'other'] },
       ['blocking', 'responseHeaders'],
     );
+    captureMode = 'blocking';
+    void chrome.storage.local.set({ captureMode });
   } catch {
     /* a Firefox without the blocking form: onCreated still runs below */
+    captureMode = 'onCreated';
+    void chrome.storage.local.set({ captureMode });
   }
 }
 initBlockingCapture();
@@ -1781,11 +1823,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.type === 'diagnostics') {
+        // One answer, both questions: what the app said, and what this browser
+        // is or is not allowing the capture path to do.
+        const port = cachedPort || (await discoverPort());
+        const [host, saved] = await Promise.all([
+          hostAccess(),
+          chrome.storage.local.get({ captureMode: captureMode || 'none', lastDecision: null }),
+        ]);
         sendResponse({
           ok: true,
-          port: cachedPort,
+          port,
           capture: engineCapture,
           recent: recentCaptures,
+          firefox: IS_FIREFOX,
+          hostAccess: host,
+          engine: Boolean(cachedPort),
+          mode: saved.captureMode,
+          lastDecision: saved.lastDecision,
         });
         return;
       }

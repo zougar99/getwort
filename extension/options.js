@@ -247,4 +247,50 @@ $('reset').addEventListener('click', async () => {
   void renderSpots();
 });
 
-void load().then(check).then(refreshPairing).then(renderSpots);
+/**
+ * What the capture path is actually doing. In Firefox the three stoppers are
+ * site access (a grant, not part of installing), the engine being unreachable,
+ * and the browser exposing no hook that lets a capture happen before the file
+ * starts. Each line here is one of those.
+ */
+async function refreshDiag() {
+  const out = $('diag');
+  if (!out) return;
+  const reply = await new Promise((resolve) =>
+    chrome.runtime.sendMessage({ type: 'diagnostics' }, resolve),
+  );
+  if (!reply || !reply.ok) {
+    out.textContent = 'the background script did not answer';
+    return;
+  }
+  const mode =
+    reply.mode === 'blocking'
+      ? 'cancels before the first byte (webRequest blocking)'
+      : reply.mode === 'onCreated'
+        ? 'cancels after the browser starts it (downloads API)'
+        : 'none — this browser gave no hook';
+  const last = reply.lastDecision
+    ? `${reply.lastDecision.outcome}${reply.lastDecision.reason ? ` — ${reply.lastDecision.reason}` : ''}\n      ${reply.lastDecision.url}`
+    : 'nothing seen yet';
+  out.textContent = [
+    `Browser: ${reply.firefox ? 'Firefox' : 'Chromium'}`,
+    `Site access: ${reply.hostAccess ? 'granted' : 'NOT granted — nothing can be captured'}`,
+    `Capture path: ${mode}`,
+    `Engine: ${reply.engine ? `reachable on ${reply.port}` : `not reachable (tried ${reply.port || 'no port'})`}`,
+    `Last response: ${last}`,
+  ].join('\n');
+  const grant = $('grant');
+  if (grant) grant.hidden = Boolean(reply.hostAccess);
+}
+
+$('grant').addEventListener('click', async () => {
+  try {
+    const granted = await chrome.permissions.request({ origins: ['<all_urls>'] });
+    $('status').textContent = granted ? 'site access granted' : 'still not granted';
+    await refreshDiag();
+  } catch {
+    $('status').textContent = 'ask from about:addons → Permissions';
+  }
+});
+
+void load().then(check).then(refreshPairing).then(renderSpots).then(refreshDiag);

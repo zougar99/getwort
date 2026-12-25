@@ -41,6 +41,10 @@ manifest.background = { scripts: ['background.js'] };
 // webRequest is what lets Firefox decide *before* a download starts instead of
 // cancelling one that already began.
 manifest.permissions = [...manifest.permissions, 'webRequestBlocking'];
+// Firefox MV3 does not grant host permissions at install: the user grants them,
+// and until they do, `webRequest` and the content scripts see nothing at all.
+// Declaring them optional is what lets the interface ask for them with a click.
+manifest.optional_host_permissions = ['<all_urls>'];
 // A temporary add-on has no identity, so its storage and its native-messaging
 // host registration do not survive a restart.
 manifest.browser_specific_settings = {
