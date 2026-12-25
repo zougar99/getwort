@@ -55,6 +55,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/lan", get(lan_status))
         .route("/api/lan/start", post(lan_start))
         .route("/api/lan/stop", post(lan_stop))
+        .route("/api/lan/send", post(lan_send))
         .route("/api/tools/check", post(tool_check))
         .route("/api/tools/cleanup", post(tool_cleanup))
         .route("/api/turbo", post(set_turbo))
@@ -1173,6 +1174,39 @@ async fn lan_start(
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(crate::localsend::status()))
+}
+
+/// Send finished files to another LocalSend device (a phone, usually).
+async fn lan_send(Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    let to = body
+        .get("to")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("to is missing — a host or host:port"))?;
+    let pin = body
+        .get("pin")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let files: Vec<PathBuf> = body
+        .get("files")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| entry.as_str())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if files.is_empty() {
+        return Err(ApiError::bad_request("files is missing — a list of paths"));
+    }
+    let outgoing = crate::localsend::Outgoing { target: to, pin, files };
+    let result = crate::localsend::send(&outgoing)
+        .await
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(result))
 }
 
 async fn lan_stop() -> Result<Json<Value>, ApiError> {

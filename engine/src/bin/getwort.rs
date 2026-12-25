@@ -43,6 +43,7 @@ USAGE
   getwort check <url>
   getwort mux <video> <audio> [--out PATH] [--container EXT]
   getwort lan [status|start --pin 123456|stop]   # receive from a phone (LocalSend)
+  getwort lan send <file>... --to HOST[:PORT] [--pin 123456]
   getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
   getwort hf <owner/repo|hf:owner/repo/file> [--path FILE] [--dir PATH] [--dry]
   getwort mcp                    # Model Context Protocol server on stdin/stdout
@@ -573,6 +574,43 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 "stop" => {
                     let result = call("POST", "/api/lan/stop", None).await?;
                     println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+                }
+                "send" => {
+                    // The other direction: a finished file goes to a phone that
+                    // is running LocalSend, over the same protocol.
+                    let mut to = None;
+                    let mut pin = None;
+                    let mut files: Vec<String> = Vec::new();
+                    let mut index = 2;
+                    while index < args.len() {
+                        match args[index].as_str() {
+                            "--to" => {
+                                to = args.get(index + 1).cloned();
+                                index += 2;
+                            }
+                            "--pin" => {
+                                pin = args.get(index + 1).cloned();
+                                index += 2;
+                            }
+                            other => {
+                                files.push(other.to_string());
+                                index += 1;
+                            }
+                        }
+                    }
+                    let Some(to) = to else {
+                        return Err("lan send needs --to <host[:port]>".to_string());
+                    };
+                    if files.is_empty() {
+                        return Err("lan send needs at least one file".to_string());
+                    }
+                    let body = json!({ "to": to, "pin": pin, "files": files });
+                    let result = call("POST", "/api/lan/send", Some(body)).await?;
+                    println!(
+                        "sent {} file(s) to {}",
+                        result.get("sent").and_then(|value| value.as_u64()).unwrap_or(0),
+                        result.get("target").and_then(|value| value.as_str()).unwrap_or("?")
+                    );
                 }
                 other => return Err(format!("lan {other}: use status, start or stop")),
             }
