@@ -80,8 +80,11 @@ downloader.**
   *yt-dlp path*, stored as `settings.ytDlpBin`).
 - A fragmented quality is not refused: the manifest becomes a stream download
   named `.ts` (HLS) or `.mp4` (DASH), because the segment machinery already
-  exists. What GetWort does **not** do is **mux**: a page that offers only split
-  video and audio gives two files. Prism ships ffmpeg and merges them.
+  exists. Splitting is handled too: `crate::mux` runs `ffmpeg -c copy` over the
+  pair (`getwort mux`, `POST /api/tools/mux`), so a page that offers only split
+  video and audio produces one file. Prism *bundles* ffmpeg; this uses the one on
+  the machine and names the gap when there is none — that difference is a
+  licensing decision, not a capability one.
 
 Surface: the add-download dialog grows a *Video or audio page* panel (probe →
 pick a quality → download), `GET /api/video?url=…`, `POST /api/video/add`, and
@@ -190,7 +193,8 @@ What is still not copied: Prism's split "Download later ▾" (its menu is a
 scheduler GetWort does not have — schedule *windows* are a speed limit here, not
 a start time), and per-dialog translations for the 17 locales Prism ships.
 
-Still missing from that list: BitTorrent, FTP, LocalSend, muxing — unchanged,
+Still missing from that list: BitTorrent, FTP, LocalSend — unchanged; muxing is
+done (see above), with ffmpeg found on the machine rather than bundled,
 and still for the reasons in §4.
 
 ## 5. Where GetWort is ahead, and should stay

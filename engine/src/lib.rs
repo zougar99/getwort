@@ -27,6 +27,7 @@ pub mod types;
 pub mod video;
 pub mod hf;
 pub mod mcp;
+pub mod mux;
 pub mod util;
 
 use crate::manager::Shared;

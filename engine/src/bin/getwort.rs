@@ -41,6 +41,7 @@ USAGE
   getwort remove <id> [--file]    stats
   getwort turbo <minutes|off>     logs [n]
   getwort check <url>
+  getwort mux <video> <audio> [--out PATH] [--container EXT]
   getwort video <page-url> [--format ID | --audio] [--dir PATH] [--dry]
   getwort hf <owner/repo|hf:owner/repo/file> [--path FILE] [--dir PATH] [--dry]
   getwort mcp                    # Model Context Protocol server on stdin/stdout
@@ -481,6 +482,51 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                     row.get("message").and_then(Value::as_str).unwrap_or("")
                 );
             }
+        }
+        "mux" => {
+            // Combine a split video: the page gave 1080p as two files, or the
+            // audio of one and the picture of another.
+            let mut video = None;
+            let mut audio = None;
+            let mut out = None;
+            let mut container = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--out" => {
+                        out = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    "--container" => {
+                        container = args.get(index + 1).cloned();
+                        index += 2;
+                    }
+                    other if video.is_none() => {
+                        video = Some(other.to_string());
+                        index += 1;
+                    }
+                    other => {
+                        audio = Some(other.to_string());
+                        index += 1;
+                    }
+                }
+            }
+            let (Some(video), Some(audio)) = (video, audio) else {
+                return Err("mux needs two files: getwort mux <video> <audio> [--out PATH]".to_string());
+            };
+            let body = json!({
+                "video": video,
+                "audio": audio,
+                "out": out,
+                "container": container,
+            });
+            let result = call("POST", "/api/tools/mux", Some(body)).await?;
+            println!(
+                "{} -> {} ({} bytes)",
+                video,
+                result.get("out").and_then(|value| value.as_str()).unwrap_or("?"),
+                result.get("bytes").and_then(|value| value.as_u64()).unwrap_or(0)
+            );
         }
         "check" => {
             let url = args.get(1).ok_or("check needs a URL")?;

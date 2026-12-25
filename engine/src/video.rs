@@ -14,8 +14,10 @@
 //! Fragmented qualities (HLS `.m3u8`, DASH `.mpd`) are **not** refused: the
 //! engine already has a segment path for both (`job::run_hls`,
 //! `job::run_dash`), so the manifest URL simply goes there. What GetWort does
-//! not do is *mux*: a page that only offers split video and audio streams gives
-//! you two files, because shipping an ffmpeg build is a different decision.
+//! not ship is ffmpeg: a page that only offers split video and audio streams
+//! gives you two files, and `crate::mux` combines them with `-c copy` when an
+//! ffmpeg is present (never bundled, same as `yt-dlp`), or says what is missing
+//! when it is not.
 
 use std::collections::HashMap;
 
