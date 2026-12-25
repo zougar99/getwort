@@ -303,6 +303,27 @@ struct Manifest {
     content: String,
 }
 
+/// A Chrome extension id: 16-32 characters, a-p or a digit.
+fn looks_like_chrome_id(id: &str) -> bool {
+    id.len() >= 16
+        && id
+            .chars()
+            .all(|character| matches!(character, 'a'..='p' | '0'..='9'))
+}
+
+/// A Firefox add-on id, which is what `allowed_extensions` is matched against:
+/// `name@domain`, no spaces, no slashes.
+fn looks_like_gecko_id(id: &str) -> bool {
+    let mut parts = id.split('@');
+    let name = parts.next().unwrap_or_default();
+    let domain = parts.next().unwrap_or_default();
+    !name.is_empty()
+        && !domain.is_empty()
+        && parts.next().is_none()
+        && !id.contains(' ')
+        && !id.contains('/')
+}
+
 fn exe_path() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
@@ -318,21 +339,21 @@ fn chrome_manifest(binary: &Path, extension_id: &str) -> String {
     .to_string()
 }
 
-fn firefox_manifest(binary: &Path) -> String {
+fn firefox_manifest(binary: &Path, gecko_id: &str) -> String {
     json!({
         "name": HOST_NAME,
         "description": "GetWort engine bridge",
         "path": binary.to_string_lossy(),
         "type": "stdio",
-        "allowed_extensions": [GECKO_ID],
+        "allowed_extensions": [gecko_id],
     })
     .to_string()
 }
 
 /// Directories Chrome-likes look in, per platform, plus Firefox's own.
-fn manifest_targets(binary: &Path, extension_id: &str) -> Vec<Manifest> {
-    let chrome = chrome_manifest(binary, extension_id);
-    let firefox = firefox_manifest(binary);
+fn manifest_targets(binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
+    let chrome = chrome_manifest(binary, chrome_id.unwrap_or(GECKO_ID));
+    let firefox = firefox_manifest(binary, gecko_id);
     let mut out = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -413,27 +434,36 @@ pub struct InstallReport {
     pub failed: Vec<String>,
     /// Chrome needs the extension's ID, which only the browser's own page knows.
     pub extension_id: String,
+    /// The id written into `allowed_extensions`, which Firefox matches against.
+    pub firefox_id: String,
 }
 
 /// Write the manifests for the extension id the user pasted.
 pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
-    let extension_id = extension_id.trim();
-    if extension_id.is_empty() {
-        bail!("Paste the extension ID from chrome://extensions first");
+    let given = extension_id.trim();
+    if given.is_empty() {
+        bail!(
+            "Paste the add-on id: 32 letters a-p from chrome://extensions, or the Firefox id ({GECKO_ID})"
+        );
     }
-    if !extension_id
-        .chars()
-        .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
-        || extension_id.len() < 16
-    {
-        bail!("That does not look like an extension ID (32 lowercase letters a-p)");
+    // Firefox never sees a Chrome extension id: it matches the gecko id in the
+    // add-on's own manifest. Refusing anything without the a-p shape is what
+    // made the Firefox half of this impossible to install from the app.
+    let looks_chrome = looks_like_chrome_id(given);
+    let looks_gecko = looks_like_gecko_id(given);
+    if !looks_chrome && !looks_gecko {
+        bail!(
+            "That does not look like an add-on id: Chrome uses 32 letters a-p, Firefox uses name@example"
+        );
     }
+    let gecko_id = if looks_gecko { given } else { GECKO_ID };
 
     let binary = exe_path()?;
     let mut written = Vec::new();
     let mut failed = Vec::new();
 
-    for manifest in manifest_targets(&binary, extension_id) {
+    let chrome_id = if looks_chrome { Some(given) } else { None };
+    for manifest in manifest_targets(&binary, chrome_id, gecko_id) {
         let path = manifest.path.clone();
         let result = (|| -> anyhow::Result<()> {
             if let Some(parent) = path.parent() {
@@ -490,7 +520,8 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
         binary: binary.to_string_lossy().to_string(),
         written,
         failed,
-        extension_id: extension_id.to_string(),
+        extension_id: given.to_string(),
+        firefox_id: gecko_id.to_string(),
     })
 }
 
@@ -503,26 +534,67 @@ pub struct HostStatus {
     pub firefox_id: String,
     pub manifests: Vec<PathBuf>,
     pub installed: Vec<String>,
+    /// Everything that would stop a browser from reaching this binary, in the
+    /// order it would fail. Empty means the manifests are there and agree.
+    pub problems: Vec<String>,
 }
 
 pub fn status() -> HostStatus {
     let binary = exe_path().unwrap_or_default();
     // The extension id does not matter for the paths, only the directories.
-    let manifests: Vec<PathBuf> = manifest_targets(&binary, "unknown")
+    let manifests: Vec<PathBuf> = manifest_targets(&binary, None, GECKO_ID)
         .into_iter()
         .map(|manifest| manifest.path)
         .collect();
-    let installed = manifests
+    let installed: Vec<String> = manifests
         .iter()
         .filter(|path| path.exists())
         .map(|path| path.to_string_lossy().to_string())
         .collect();
+
+    // A manifest that exists can still be useless: it may point at a binary
+    // that was moved by an update, or allow an extension id that is not this
+    // add-on's. Both look exactly like "the extension does nothing".
+    let mut problems: Vec<String> = Vec::new();
+    for path in &manifests {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(_) => {
+                problems.push(format!("not written: {}", path.to_string_lossy()));
+                continue;
+            }
+        };
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match value.get("path").and_then(Value::as_str) {
+            Some(target) if !Path::new(target).exists() => problems.push(format!(
+                "{}: points at {target}, which is not there",
+                path.to_string_lossy()
+            )),
+            Some(_) => {}
+            None => problems.push(format!(
+                "{}: has no \"path\" entry",
+                path.to_string_lossy()
+            )),
+        }
+        if let Some(list) = value.get("allowed_extensions").and_then(Value::as_array) {
+            let allowed: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+            if !allowed.iter().any(|id| *id == GECKO_ID) {
+                problems.push(format!(
+                    "{}: allows {:?}, but this build of the add-on is {GECKO_ID}",
+                    path.to_string_lossy(),
+                    allowed
+                ));
+            }
+        }
+    }
+
     HostStatus {
         host: HOST_NAME.to_string(),
         binary: binary.to_string_lossy().to_string(),
         firefox_id: GECKO_ID.to_string(),
         manifests,
         installed,
+        problems,
     }
 }
 
@@ -577,9 +649,30 @@ mod tests {
         assert_eq!(chrome["path"], "/opt/getwort");
         assert_eq!(chrome["allowed_origins"][0], "chrome-extension://abcdefghijklmnop/");
 
-        let firefox: Value = serde_json::from_str(&firefox_manifest(binary)).unwrap();
+        let firefox: Value = serde_json::from_str(&firefox_manifest(binary, GECKO_ID)).unwrap();
         assert_eq!(firefox["allowed_extensions"][0], GECKO_ID);
         assert!(firefox.get("allowed_origins").is_none());
+    }
+
+    #[test]
+    fn a_firefox_id_is_a_thing_that_can_be_installed() {
+        // Firefox matches the gecko id, not a Chrome id, so refusing it is what
+        // made the extension unreachable from the app.
+        assert!(looks_like_gecko_id(GECKO_ID));
+        assert!(looks_like_gecko_id("getwort@zougar99.github.io"));
+        assert!(!looks_like_gecko_id("getwort"));
+        assert!(!looks_like_gecko_id("@nothing"));
+        assert!(!looks_like_gecko_id("two@at@signs"));
+        assert!(!looks_like_gecko_id("has space@here"));
+        assert!(!looks_like_gecko_id(""));
+    }
+
+    #[test]
+    fn a_chrome_id_is_still_a_chrome_id() {
+        assert!(looks_like_chrome_id("abcdefghijklmnop"));
+        assert!(looks_like_chrome_id("abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!looks_like_chrome_id("getwort@local"));
+        assert!(!looks_like_chrome_id("SHORT"));
     }
 
     #[test]
