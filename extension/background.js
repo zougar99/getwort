@@ -2034,6 +2034,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, paused: value });
         return;
       }
+      if (message.type === 'set-hold') {
+        // The key-only mode, switched off from the checks page. It is a plain
+        // storage flag read by the click guard and by every capture path, so one
+        // write is enough.
+        const value = Boolean(message.value);
+        await chrome.storage.local.set({ holdToCapture: value });
+        cachedSettings.holdToCapture = value;
+        sendResponse({ ok: true, holdToCapture: value });
+        return;
+      }
       if (message.type === 'capture-state') {
         const { paused, takeover, holdToCapture } = await chrome.storage.local.get({
           paused: false,
@@ -2102,6 +2112,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // a download hook at all.
           captureMode: (await chrome.storage.local.get({ captureMode: 'none' })).captureMode,
           takeover: cachedSettings.takeover !== false,
+          holdToCapture: Boolean(cachedSettings.holdToCapture),
         });
         return;
       }

@@ -22,6 +22,7 @@
    * @param {boolean|null} input.siteAccess  host permission granted (null: unknown browser)
    * @param {'ok'|'unpaired'|'missing'|'unknown'} input.engine
    * @param {boolean} input.takeover     is take-over switched on?
+   * @param {boolean} input.holdToCapture  capture only while the bypass key is held?
    * @param {string} input.captureMode   'blocking' | 'onCreated' | 'none'
    */
   function diagnose(input) {
@@ -30,6 +31,7 @@
       siteAccess: true,
       engine: 'ok',
       takeover: true,
+      holdToCapture: false,
       captureMode: 'blocking',
       ...(input || {}),
     };
@@ -84,7 +86,21 @@
       };
     }
 
-    // 4. Capture switched off, or no hook at all.
+    // 4. Capture switched off, the key-only mode, or no hook at all.
+    if (state.holdToCapture) {
+      // The mode that looks exactly like a dead extension: every click without
+      // the bypass key is handed to the browser on purpose, so nothing is ever
+      // captured unless a person happens to hold Alt. It was on, and the only
+      // place that said so was a line of small text in the popup.
+      return {
+        key: 'hold-to-capture',
+        ok: false,
+        title: 'capture only with the bypass key held',
+        why: 'Clicks without that key go to the browser on purpose, so it looks like nothing is captured at all.',
+        fix: 'Capture every download',
+        action: 'unhold',
+      };
+    }
     if (!state.takeover) {
       return {
         key: 'takeover-off',
@@ -116,6 +132,32 @@
     };
   }
 
+  /**
+   * The engine's refusal, in a sentence that says whether it is a failure.
+   *
+   * "Could not add: Already in the list" is not an error at all — the row is
+   * already there. Reading it as a failure sends people looking for a broken
+   * integration that is in fact working, which is what happened.
+   */
+  function friendlyError(message) {
+    const text = String(message == null ? '' : message).trim();
+    if (!text) return 'the app did not answer — open it and try again';
+    if (/already in the list/i.test(text)) {
+      return 'already queued — the app has this link in its list already';
+    }
+    if (/only http/i.test(text)) {
+      return 'that link is not http(s) — the engine downloads over HTTP and HTTPS only';
+    }
+    if (/\b401\b|unauthorized/i.test(text)) {
+      return 'the app refused the token — pair again from Settings → Browser integration';
+    }
+    if (/engine offline|did not answer|failed to fetch|networkerror/i.test(text)) {
+      return 'the app did not answer — open the checks page, line 3 says why';
+    }
+    return text;
+  }
+
   root.GetwortDiagnose = diagnose;
-  if (typeof module !== 'undefined' && module.exports) module.exports = { diagnose };
+  root.GetwortFriendlyError = friendlyError;
+  if (typeof module !== 'undefined' && module.exports) module.exports = { diagnose, friendlyError };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

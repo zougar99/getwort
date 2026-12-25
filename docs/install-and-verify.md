@@ -65,6 +65,20 @@
 `/api/health` ديال المحرك. إلا كتب `answering on :5178`، معناها الإضافة لقاو
 بعضياتهم. إلا كتب `refusing (401)`، معناها لقاوه ولكن ما زال ما تعارفو (pairing).
 
+## 4b. واش هادي الإضافة ديالنا ولا ديال Prism؟
+
+جوج الإضافات عندهم صفحة إعدادات كتشبه لبعضياتها. إلا شفت فالعنوان:
+
+> File types to capture — *Extensions separated by spaces. Wildcards allowed (e.g. `R0*`)*
+
+هادي **ديال Prism** (تحققنا منها فالشجرة ديالهم: `extension/src/options/options.html:51-57`).
+الديالنا كتب:
+
+> Only these extensions (comma separated) / MIME types
+
+ومن دابا صفحة الإعدادات ديالنا كتكتب فالأعلى **id** ديال الإضافة. إلا ما شفتيش
+داك السطر، راك فالإضافة الأخرى — بدّل الإعدادات تما ما غادي يبدّل والو عندنا.
+
 ## 5. الاقتران
 
 الإضافة → Options → **Pairing** → لصق الكود من خطوة 2 → Save.

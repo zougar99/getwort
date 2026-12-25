@@ -80,7 +80,7 @@ function showVerdict(verdict) {
   const fixRow = $('fix-row');
   const setupRow = $('setup-row');
   if (hostRow) hostRow.hidden = verdict.key !== 'no-site-access';
-  if (fixRow) fixRow.hidden = verdict.key !== 'takeover-off';
+  if (fixRow) fixRow.hidden = !['takeover-off', 'hold-to-capture'].includes(verdict.key);
   if (setupRow) setupRow.hidden = !['no-background', 'no-hook', 'engine-missing', 'engine-unpaired'].includes(verdict.key);
 }
 
@@ -128,6 +128,7 @@ async function refresh() {
     siteAccess: await siteAccessState(),
     engine: !result ? 'unknown' : result.ok ? (result.unauthorized ? 'unpaired' : 'ok') : 'missing',
     takeover: result ? result.takeover !== false : true,
+    holdToCapture: Boolean(result && result.holdToCapture),
     captureMode: (result && result.captureMode) || 'none',
   });
   showVerdict(verdict);
@@ -316,7 +317,7 @@ $('add').addEventListener('click', async () => {
     await refresh();
     void refreshRecent();
   } else {
-    say(`Could not add: ${(result && result.error) || 'engine offline'}`);
+    say(`Could not add — ${GetwortFriendlyError(result && result.error)}`);
   }
 });
 
@@ -364,20 +365,28 @@ async function refreshCapture() {
       : state.holdToCapture
         ? 'capture only when the bypass key is held'
         : 'take-over is on';
-    // If it is off, the reason is on this line and the fix is one click away.
+    // If it is off — or on but key-only, which captures nothing either — the
+    // reason is on this line and the fix is one click away.
     const fix = $('fix-row');
-    if (fix) fix.hidden = Boolean(state.takeover);
+    if (fix) fix.hidden = Boolean(state.takeover) && !state.holdToCapture;
+    const label = $('enable-capture');
+    if (label) {
+      label.textContent = state.holdToCapture ? 'Capture every download' : 'Turn capture on';
+    }
   }
 }
 
 const enable = $('enable-capture');
 if (enable) {
   enable.addEventListener('click', async () => {
+    // Both switches, because "capture is on" is not true while the key-only
+    // mode is on: it captures nothing unless the key happens to be held.
     const reply = await send({ type: 'set-capture', value: true });
+    await send({ type: 'set-hold', value: false });
     if (reply && reply.ok) {
       $('capture').checked = true;
       await refreshCapture();
-      say('Capture is on — click a download link to test it.');
+      say('Capture is on for every download — click a download link to test it.');
     }
   });
 }

@@ -65,12 +65,14 @@ async function check() {
       : 'missing';
   const captureMode = (status && status.captureMode) || 'none';
   const takeover = status ? status.takeover !== false : true;
+  const holdToCapture = Boolean(status && status.holdToCapture);
 
   const verdict = GetwortDiagnose({
     background,
     siteAccess: access,
     engine: engine === 'unpaired' ? 'unpaired' : engine,
     takeover,
+    holdToCapture,
     captureMode,
   });
 
@@ -83,7 +85,7 @@ async function check() {
     line(1, true, 'running', 'this page only exists because it started');
     line(2, access !== false, access === false ? 'not granted' : 'granted', 'pages are visible to the extension');
     line(3, true, `answering${status.port ? ` on :${status.port}` : ''}`, status.version ? `engine v${status.version}` : '');
-    line(4, true, 'on', 'take-over is enabled');
+    line(4, true, 'on', 'every download, no key needed');
     line(5, true, captureMode === 'blocking' ? 'blocking webRequest' : 'downloads.onCreated', '');
     const grant = document.createElement('button');
     grant.type = 'button';
@@ -106,7 +108,16 @@ async function check() {
   if (broken !== 'no-background') {
     line(2, !(broken === 'no-site-access'), broken === 'no-site-access' ? 'not granted' : access === false ? 'not granted' : 'granted', '');
     line(3, !(broken === 'engine-missing' || broken === 'engine-unpaired'), broken === 'engine-unpaired' ? 'refusing (401)' : broken === 'engine-missing' ? 'not answering' : 'answering', '');
-    line(4, !(broken === 'takeover-off'), broken === 'takeover-off' ? 'off' : 'on', '');
+    line(
+      4,
+      !(broken === 'takeover-off' || broken === 'hold-to-capture'),
+      broken === 'takeover-off'
+        ? 'off'
+        : broken === 'hold-to-capture'
+          ? 'only with the key held'
+          : 'on',
+      broken === 'hold-to-capture' ? 'every click without the bypass key goes to the browser' : '',
+    );
     line(5, !(broken === 'no-hook'), broken === 'no-hook' ? 'none' : captureMode === 'blocking' ? 'blocking webRequest' : captureMode === 'onCreated' ? 'downloads.onCreated' : 'none', '');
   }
 
@@ -127,6 +138,10 @@ async function act(action) {
     } catch {
       $('why').textContent = 'this browser will not ask from here — use about:addons → Permissions';
     }
+    return check();
+  }
+  if (action === 'unhold') {
+    await ask({ type: 'set-hold', value: false });
     return check();
   }
   if (action === 'enable') {
