@@ -747,7 +747,8 @@ mod tests {
         assert_eq!(chrome["path"], "/opt/getwort");
         assert_eq!(chrome["allowed_origins"][0], "chrome-extension://abcdefghijklmnop/");
 
-        let firefox: Value = serde_json::from_str(&firefox_manifest(binary, GECKO_ID)).unwrap();
+        let firefox: Value =
+            serde_json::from_str(&firefox_manifest(binary, &firefox_ids(GECKO_ID))).unwrap();
         assert_eq!(firefox["allowed_extensions"][0], GECKO_ID);
         assert!(firefox.get("allowed_origins").is_none());
     }
