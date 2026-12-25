@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
             let extension_id = args.next().unwrap_or_default();
             let report = getwort_engine::native::install(&extension_id)?;
             println!("  {} manifest(s) written for {}", report.written.len(), report.host);
+            println!("  Firefox matches the add-on id: {}", report.firefox_id);
             for path in &report.written {
                 println!("  · {path}");
             }
