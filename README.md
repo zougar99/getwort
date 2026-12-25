@@ -50,13 +50,17 @@ cargo run -p getwort-engine      # UI + API على http://127.0.0.1:5178
 
 > الـ UI ديال production مدموجة فـ الـ binary، donc ما محتاجش Node باش تبني التطبيق.
 
-باش تحل النافذة ديال الديسكتوب:
+باش تحل النافذة ديال الديسكتوب — بلا `tauri-cli`:
 
 ```bash
-cargo install tauri-cli --version "^2" --locked   # مرة وحدة
-cargo tauri dev                                   # نافذة فـ وضع التطوير
-cargo tauri build                                 # installers
+npm install
+npm run build                  # كيكتب web/dist (التطبيق كيدمجه فالتوقيت ديال الكونپيل)
+cargo run -p getwort-app       # النافذة
 ```
+
+`tauri-cli` محتاج **غير** للـinstallers (`.msi` / `.deb` / `.AppImage`)— ماشي باش تشغّل
+التطبيق. إلا فشل `cargo install tauri-cli` بـ`os error 3` على Windows، شوف
+[`docs/build-windows.md`](docs/build-windows.md).
 
 إلا بغيت تطوير الواجهة بـ hot reload (Vite):
 
@@ -256,7 +260,7 @@ The installers are built by CI on every `v*` tag (`.github/workflows/ci.yml`, jo
 Run the engine and open the UI it serves:
 
 ```bash
-cargo run -p getwort-engine        # http://127.0.0.1:5178
+cargo run -p getwort-engine        # getwort-server (default-run) → http://127.0.0.1:5178
 cargo run -p getwort-engine --release
 ```
 
@@ -312,9 +316,9 @@ If the icon is not visible on Windows 11, it is in the tray overflow: Windows hi
 `extension/` is a Manifest V3 add-on with no build step for development:
 
 1. **Chrome / Edge** — `chrome://extensions` → *Developer mode* → *Load unpacked* → pick `extension/`.
-2. **Firefox** — `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → `extension/manifest.json`.
-3. **Store packages** — `./extension/build.sh` writes `extension/dist/GetWort-1.8.1-chrome.zip` and `…-firefox.zip` (the Firefox one swaps `background.service_worker` for the event-page `background.scripts`, which is what AMO accepts). The `extension` workflow signs and uploads to addons.mozilla.org with the `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets; see [`extension/README.md`](extension/README.md).
-3. Open the extension options and set the engine port (default `5178`; the desktop app picks a random port, so run `GETWORT_PORT=5178 cargo run -p getwort-engine` if you want the browser bridge next to the window).
+2. **Firefox** — `./extension/build.sh` once, then `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on* → **`extension/dist/firefox/manifest.json`**. Loading `extension/manifest.json` gives you the Chromium build: it uses `background.service_worker`, which Firefox never runs, so it installs and does nothing.
+3. **Store packages** — `./extension/build.sh` writes `extension/dist/GetWort-<version>-chrome.zip` and `…-firefox.zip` (the Firefox one swaps `background.service_worker` for the event-page `background.scripts`, which is what AMO accepts). The `extension` workflow signs and uploads to addons.mozilla.org with the `AMO_JWT_ISSUER` / `AMO_JWT_SECRET` secrets; see [`extension/README.md`](extension/README.md).
+3. The engine publishes its port in `ipc.json`, so the extension follows the app instead of you typing a number. The app binds `5178` first and only walks up (to `5197`) when something else owns it; `GETWORT_PORT=5178` pins it.
 
 What it does:
 

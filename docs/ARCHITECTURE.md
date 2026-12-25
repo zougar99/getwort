@@ -24,9 +24,10 @@ downloading, and a UI that only ever talks to it over local HTTP.**
 
 | Mode | How it runs | Where state lives |
 |---|---|---|
-| `cargo run -p getwort-engine` | one process: axum serves the UI, the API and the downloads on `127.0.0.1:5178` | `GETWORT_DATA_DIR`, else the OS config dir |
+| `cargo run -p getwort-engine` | one process: axum serves the UI, the API and the downloads on `127.0.0.1:5178` (`default-run = "getwort-server"`; the crate also holds the `getwort` CLI and `mz1-bench`) | `GETWORT_DATA_DIR`, else the OS config dir |
 | `cargo run --release -p getwort-engine` | same, optimised binary | same |
-| `cargo tauri dev` / `cargo tauri build` | Tauri shell starts the engine in-process on a **free loopback port** and opens a window at `http://127.0.0.1:<port>` | OS config dir (`%APPDATA%\GetWort`, `~/.config/GetWort`) |
+| `cargo run -p getwort-app` | Tauri shell starts the engine in-process, binds 5178 first and walks to 5197, then opens a window at `http://127.0.0.1:<port>` | OS config dir (`%APPDATA%\GetWort`, `~/.config/GetWort`) |
+| `cargo tauri build` | the same binary, bundled into `.msi` / `.deb` / `.AppImage`; needs `tauri-cli`, the app does not | — |
 | `npm run dev` (UI only) | Vite on `:5173`, proxying `/api` (and the SSE stream) to `:5178` | engine's |
 
 The desktop shell embeds the engine as a library — there is no sidecar process

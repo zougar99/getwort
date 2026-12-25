@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "GetWort download engine: multi-connection HTTP downloads, queue, resume and a local REST API."
+# Three binaries live in this crate (`getwort-server`, the `getwort` CLI, and the
+# audit-only `mz1-bench`), so a bare `cargo run -p getwort-engine` had nothing to
+# pick and stopped with "could not determine which binary to run". The server is
+# what the README promises that command starts.
+default-run = "getwort-server"
 
 [lib]
 name = "getwort_engine"
