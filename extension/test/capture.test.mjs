@@ -70,6 +70,15 @@ async function startEngine(mode, port) {
         }
         return send(200, { download: { id: 'row-capture' }, decision: 'pending' });
       }
+      if (req.method === 'POST' && req.url === '/api/tools/check') {
+        if (state.mode === 'unfetchable') {
+          return send(200, { ok: false, status: 403, url: lastQueued });
+        }
+        if (state.mode === 'headless') {
+          return send(200, { ok: false, status: 405, url: lastQueued });
+        }
+        return send(200, { ok: true, status: 200, size: 1024, resumable: true });
+      }
       if (req.method === 'POST' && req.url === '/api/downloads') {
         try {
           const posted = JSON.parse(body || '{}');
@@ -741,6 +750,64 @@ async function lostDownloadCase() {
   engine.server.close();
 }
 
+async function unfetchableCase() {
+  console.log('\n— the app cannot fetch it: the browser keeps its own copy —');
+  const { engine, mock } = await boot({ mode: 'unfetchable', port: 5193 });
+  const hook = mock.listeners.get('downloads.onDeterminingFilename')[0];
+  let suggested = 0;
+  hook(
+    {
+      id: 61,
+      url: 'https://example.com/artifact.zip',
+      finalUrl: 'https://example.com/artifact.zip',
+      filename: 'artifact.zip',
+      fileSize: 4096,
+      totalBytes: 4096,
+      mime: 'application/zip',
+      referrer: '',
+    },
+    () => {
+      suggested += 1;
+    },
+  );
+  await sleep(900);
+  eq(mock.calls.cancel, [], 'nothing is cancelled when the app says it cannot fetch it');
+  eq(suggested, 1, 'the browser is released to write its own copy');
+  eq(
+    engine.log.some((entry) => entry.url === '/api/capture'),
+    false,
+    'and no row is created for a download that would have failed',
+  );
+  engine.server.close();
+}
+
+async function headRefusedCase() {
+  console.log('\n— a server that refuses HEAD is not a dead download —');
+  const { engine, mock } = await boot({ mode: 'headless', port: 5194 });
+  const hook = mock.listeners.get('downloads.onDeterminingFilename')[0];
+  hook(
+    {
+      id: 62,
+      url: 'https://example.com/file.zip',
+      finalUrl: 'https://example.com/file.zip',
+      filename: 'file.zip',
+      fileSize: 1024,
+      totalBytes: 1024,
+      mime: 'application/zip',
+      referrer: '',
+    },
+    () => {},
+  );
+  await sleep(900);
+  eq(mock.calls.cancel, [62], 'a 405 on the probe still hands the download over');
+  eq(
+    engine.log.some((entry) => entry.url === '/api/capture'),
+    true,
+    'and the row is created',
+  );
+  engine.server.close();
+}
+
 await legacyCase();
 await firefoxCase();
 await selfTestCase();
@@ -750,6 +817,8 @@ await offCase();
 await offlineCase();
 await sessionCase();
 await lostDownloadCase();
+await unfetchableCase();
+await headRefusedCase();
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

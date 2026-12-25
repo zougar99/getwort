@@ -434,6 +434,79 @@ async fn the_api_serves_state_and_the_embedded_ui() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A source that refuses unless the cookie the extension would have sent is
+/// there — the shape of every logged-in file on the internet.
+async fn spawn_locked_source() -> String {
+    async fn locked(headers: HeaderMap) -> Response {
+        let allowed = headers
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.contains("pass=1"))
+            .unwrap_or(false);
+        if allowed {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, 4)
+                .body(Body::from(vec![1u8, 2, 3, 4]))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    let router = Router::new().route("/locked.bin", get(locked));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{address}")
+}
+
+/// The probe has to answer "can *this* engine fetch it", not "can an anonymous
+/// HEAD reach it" — the extension cancels the browser's copy on the strength of
+/// this answer, so a false 403 costs a download and a false 200 costs the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_probe_carries_the_session_it_was_given() {
+    let root = work_dir("probe");
+    let server = engine(&root).await;
+    let base = spawn_locked_source().await;
+    let client = reqwest::Client::new();
+    let check = format!("{}/api/tools/check", server.url);
+
+    let anonymous = client
+        .post(&check)
+        .json(&json!({ "url": format!("{base}/locked.bin") }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(anonymous["ok"], false);
+    assert_eq!(anonymous["status"], 403);
+
+    let with_session = client
+        .post(&check)
+        .json(&json!({
+            "url": format!("{base}/locked.bin"),
+            "headers": { "Cookie": "pass=1", "Referer": "https://example.com/" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(with_session["ok"], true);
+    assert_eq!(with_session["status"], 200);
+    assert_eq!(with_session["size"], 4);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broadcasts_events_to_subscribers() {
     let data = payload(1_500_000);

@@ -1280,6 +1280,21 @@ async function offerToEngine({ url, filename, referrer }) {
   // has always accepted `headers` on `/api/capture`; the extension simply never
   // sent them on that path.
   if (headers) payload.headers = headers;
+
+  // Ask the app to fetch it before cancelling anything.
+  //
+  // The browser's copy is cancelled the moment the app accepts, so "can the app
+  // reach this URL at all" has to be answered *first*. A HEAD through the app,
+  // carrying the same session, costs a few hundred milliseconds and turns the
+  // worst outcome (Cancelled, nowhere) into a decision the browser keeps.
+  const startedAt = Date.now();
+  const probe = await probeBeforeHandoff(url, headers);
+  if (probe.verdict === 'no') {
+    lastCaptureFailure = `the app cannot fetch it (${probe.why})`;
+    noteCapture(url, `skipped: ${lastCaptureFailure}`);
+    return { accepted: false, reason: lastCaptureFailure };
+  }
+
   let response;
   let askedDialog = ask;
   try {
@@ -1290,7 +1305,10 @@ async function offerToEngine({ url, filename, referrer }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS - 200),
+        // The browser is held for CAPTURE_TIMEOUT_MS in total, and the probe
+        // just spent part of it: whatever is left is the budget for this call,
+        // never less than a few hundred milliseconds.
+        signal: AbortSignal.timeout(Math.max(300, CAPTURE_TIMEOUT_MS - (Date.now() - startedAt) - 200)),
       },
     );
     if (ask && response && response.status === 404) {
@@ -1381,6 +1399,40 @@ async function videoEngine(url, mode) {
     notify('GetWort', 'Added by the video engine');
   } catch (error) {
     notify('GetWort', `The video engine failed: ${String((error && error.message) || error)}`);
+  }
+}
+
+/**
+ * Can the app fetch this URL? `yes`, `no`, or `unknown` — and unknown always
+ * means "carry on": a probe that fails to answer must never cost a handoff that
+ * would have worked, and the guard after the handoff still catches a failure.
+ */
+const PROBE_TIMEOUT_MS = 900;
+
+async function probeBeforeHandoff(url, headers) {
+  if (cachedSettings.preflight === false) return { verdict: 'unknown' };
+  try {
+    const response = await engineFetch(
+      { port: cachedPort || DEFAULT_PORT, notify: false },
+      '/api/tools/check',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(headers ? { url, headers } : { url }),
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      },
+    );
+    // An app too old to have the route keeps the old behaviour.
+    if (!response || !response.ok) return { verdict: 'unknown' };
+    const body = await response.json().catch(() => null);
+    if (!body || typeof body.ok !== 'boolean') return { verdict: 'unknown' };
+    if (body.ok) return { verdict: 'yes' };
+    // A server that will not answer HEAD is not a server that cannot serve the
+    // file: 405/501 say something about the method, nothing about the download.
+    if (body.status === 405 || body.status === 501) return { verdict: 'unknown' };
+    return { verdict: 'no', why: body.status ? `HTTP ${body.status}` : String(body.error || 'no answer') };
+  } catch {
+    return { verdict: 'unknown' };
   }
 }
 

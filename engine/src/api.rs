@@ -1342,13 +1342,30 @@ async fn tool_check(
         return Err(ApiError::bad_request("Only http and https are supported"));
     }
 
+    // The same session the extension hands over for the download itself, so the
+    // probe answers the question that matters — "can *this* engine fetch it?" —
+    // instead of "can an anonymous HEAD reach it?". Without this a logged-in
+    // file answered 403 here while the download would have worked.
+    let headers = body.get("headers").and_then(|value| value.as_object()).map(|map| {
+        map.iter()
+            .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_string())))
+            .collect::<Vec<(String, String)>>()
+    });
+
     let started = std::time::Instant::now();
     let client = shared.client();
-    let response = client
+    let mut request = client
         .head(parsed.clone())
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await;
+        .timeout(std::time::Duration::from_secs(15));
+    for (name, value) in headers.unwrap_or_default() {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            request = request.header(name, value);
+        }
+    }
+    let response = request.send().await;
     let (status, size, resumable, content_type) = match response {
         Ok(response) => {
             let status = response.status();
