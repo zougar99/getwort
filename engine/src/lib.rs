@@ -96,6 +96,13 @@ pub struct RunningServer {
 }
 
 pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
+    // The browser integration repairs itself: a manifest that points at an old
+    // path, or that lists an id this build no longer uses, is rewritten before
+    // anything else happens. It cannot fail the startup — see `native::ensure`.
+    for line in native::ensure() {
+        log::info!("native host: {line}");
+    }
+
     let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
     let snapshot = store::load(&data_dir);
     let mut settings = snapshot.settings;

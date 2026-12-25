@@ -73,6 +73,18 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        Some("--fix-native-host") => {
+            let done = getwort_engine::native::ensure();
+            if done.is_empty() {
+                println!("  nothing to repair: every manifest already matches this build");
+            } else {
+                for line in done {
+                    println!("  {line}");
+                }
+            }
+            println!("  restart the browser so it reads them again");
+            return Ok(());
+        }
         Some("--native-status") => {
             let status = getwort_engine::native::status();
             println!("{}", serde_json::to_string_pretty(&status)?);
