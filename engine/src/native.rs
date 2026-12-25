@@ -129,8 +129,9 @@ fn app_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local).join("Programs/GetWort/GetWort.exe"));
-            candidates.push(PathBuf::from(local).join("GetWort/GetWort.exe"));
+            let base = PathBuf::from(local);
+            candidates.push(base.join("Programs/GetWort/GetWort.exe"));
+            candidates.push(base.join("GetWort/GetWort.exe"));
         }
         if let Some(pf) = std::env::var_os("ProgramFiles") {
             candidates.push(PathBuf::from(pf).join("GetWort/GetWort.exe"));
