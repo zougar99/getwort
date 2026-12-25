@@ -283,6 +283,38 @@ async function refreshDiag() {
   if (grant) grant.hidden = Boolean(reply.hostAccess);
 }
 
+/**
+ * The four things that have to be true, checked by doing them. The last one
+ * puts a paused row in the app and deletes it, because a running app and an app
+ * that accepts downloads are not the same claim.
+ */
+$('selftest').addEventListener('click', async () => {
+  const out = $('selftest-out');
+  out.textContent = '';
+  const pending = document.createElement('li');
+  pending.className = 'sub';
+  pending.textContent = 'running…';
+  out.append(pending);
+  const reply = await new Promise((resolve) =>
+    chrome.runtime.sendMessage({ type: 'selftest' }, resolve),
+  );
+  out.textContent = '';
+  if (!reply || !reply.ok) {
+    const failed = document.createElement('li');
+    failed.className = 'sub';
+    failed.textContent = 'the background script did not answer';
+    out.append(failed);
+    return;
+  }
+  for (const step of reply.steps || []) {
+    const row = document.createElement('li');
+    row.textContent = `${step.ok ? '✓' : '✕'}  ${step.name} — ${step.detail}`;
+    if (!step.ok) row.style.color = '#ffb4b4';
+    out.append(row);
+  }
+  await refreshDiag();
+});
+
 $('grant').addEventListener('click', async () => {
   try {
     const granted = await chrome.permissions.request({ origins: ['<all_urls>'] });
