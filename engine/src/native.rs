@@ -555,10 +555,14 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
     {
         // HKCU\Software\<Browser>\NativeMessagingHosts\<name> = path to the JSON.
         let manifest = crate::config::data_dir().join(format!("{HOST_NAME}.json"));
+        // The Mozilla key is the only way Firefox on Windows finds a host: the
+        // JSON file alone is inert there. It was missing, so every Windows
+        // Firefox user had an extension that could never reach the app.
         for key in [
             "Software\\Google\\Chrome\\NativeMessagingHosts",
             "Software\\Chromium\\NativeMessagingHosts",
             "Software\\Microsoft\\Edge\\NativeMessagingHosts",
+            "Software\\Mozilla\\NativeMessagingHosts",
         ] {
             let status = std::process::Command::new("reg")
                 .args([
@@ -570,6 +574,9 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
                     "/d",
                     &manifest.to_string_lossy(),
                     "/f",
+                    // A 32-bit shell would otherwise write the Wow6432Node view,
+                    // where a 64-bit Firefox never looks.
+                    "/reg:64",
                 ])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
