@@ -1,5 +1,9 @@
 # GetWort and Prism, side by side
 
+> Backend-to-backend (process shape, auth, storage, torrents, video, LAN):
+> [`comparison-backend.md`](comparison-backend.md).
+
+
 Both are Rust + Tauri 2 + React 19 + Vite, both are download managers with a
 browser extension, both are MIT. This page compares them by **what is in the
 source**, not by what either README says, and it says how each line was checked.
