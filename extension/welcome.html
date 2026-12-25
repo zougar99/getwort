@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>GetWort — checks</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0; padding: 32px 20px; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+        background: #0b0f14; color: #e6edf3;
+      }
+      main { max-width: 720px; margin: 0 auto; }
+      h1 { font-size: 20px; margin: 0 0 4px; }
+      p.lede { color: #9aa7b4; margin: 0 0 20px; }
+      .card { background: #131a22; border: 1px solid #1f2a35; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
+      .verdict { display: flex; gap: 12px; align-items: flex-start; }
+      .mark { width: 28px; height: 28px; border-radius: 50%; flex: 0 0 28px; display: grid; place-items: center; font-weight: 700; }
+      .mark.ok { background: #10331f; color: #4ade80; }
+      .mark.bad { background: #3a1414; color: #f87171; }
+      .mark.wait { background: #1f2a35; color: #9aa7b4; }
+      .title { font-weight: 600; font-size: 16px; }
+      .why { color: #9aa7b4; margin-top: 2px; }
+      ol { margin: 12px 0 0; padding-left: 20px; color: #c6d2de; }
+      li { margin: 6px 0; }
+      li b { color: #e6edf3; font-weight: 600; }
+      button {
+        font: inherit; padding: 9px 15px; border-radius: 9px; border: 1px solid #2a3644;
+        background: #1b2530; color: #e6edf3; cursor: pointer;
+      }
+      button.primary { background: #2563eb; border-color: #2563eb; font-weight: 600; }
+      button:disabled { opacity: .55; cursor: default; }
+      .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+      code { background: #0b0f14; border: 1px solid #1f2a35; border-radius: 5px; padding: 1px 5px; }
+      .step { display: flex; gap: 10px; align-items: center; padding: 7px 0; border-bottom: 1px solid #1a232d; }
+      .step:last-child { border-bottom: 0; }
+      .step .dot { width: 9px; height: 9px; border-radius: 50%; background: #475569; }
+      .step.ok .dot { background: #4ade80; }
+      .step.bad .dot { background: #f87171; }
+      .step small { color: #9aa7b4; display: block; }
+      .name { width: 132px; flex: 0 0 132px; font-weight: 600; }
+      .foot { color: #6b7a89; font-size: 13px; margin-top: 18px; }
+      a { color: #7aa7ff; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Does the extension actually work here?</h1>
+      <p class="lede">Five links have to hold for a click to reach the app. This page says which one is broken — in this browser, right now.</p>
+
+      <section class="card" id="verdict-card">
+        <div class="verdict">
+          <div class="mark wait" id="mark">…</div>
+          <div>
+            <div class="title" id="verdict">checking</div>
+            <div class="why" id="why">asking the background page…</div>
+          </div>
+        </div>
+        <div class="row" id="actions"></div>
+      </section>
+
+      <section class="card">
+        <div class="step" id="s1"><span class="dot"></span><span class="name">Background</span><span><span id="d1">…</span><small id="h1"></small></span></div>
+        <div class="step" id="s2"><span class="dot"></span><span class="name">Site access</span><span><span id="d2">…</span><small id="h2"></small></span></div>
+        <div class="step" id="s3"><span class="dot"></span><span class="name">App</span><span><span id="d3">…</span><small id="h3"></small></span></div>
+        <div class="step" id="s4"><span class="dot"></span><span class="name">Capture</span><span><span id="d4">…</span><small id="h4"></small></span></div>
+        <div class="step" id="s5"><span class="dot"></span><span class="name">Download hook</span><span><span id="d5">…</span><small id="h5"></small></span></div>
+        <div class="row">
+          <button type="button" id="again">Check again</button>
+          <button type="button" id="selftest">Run the self-test</button>
+          <button type="button" id="options">Settings</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="title">If the first line is red</div>
+        <ol>
+          <li><b>Firefox runs an event page, not a service worker.</b> A manifest with <code>background.service_worker</code> loads without an error and does nothing. Load <code>extension/dist/firefox</code> (run <code>./build.sh</code>), or reload the temporary add-on from that folder.</li>
+          <li><b>Site access is a separate grant in Firefox.</b> Press <b>Grant site access</b> above, or about:addons → GetWort → Permissions.</li>
+          <li><b>The app has to be running</b> and paired: Settings → Browser integration shows the code.</li>
+        </ol>
+        <p class="foot" id="host"></p>
+      </section>
+    </main>
+    <script src="diagnose.js"></script>
+    <script src="welcome.js"></script>
+  </body>
+</html>

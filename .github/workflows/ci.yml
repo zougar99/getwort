@@ -138,6 +138,10 @@ jobs:
         # background.js in a VM with a `chrome` stand-in, against a local server
         # that speaks both the v1.0.2 API and this branch's. 21 cases.
         run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
+      - name: The verdict must name the first broken link
+        # diagnose.js is pure, so this is the real function the popup and the
+        # checks page call - 14 cases, including the order of the causes.
+        run: node extension/test/diagnose.test.mjs 2>&1 | tee -a build.log
       - name: Build both archives
         run: ./extension/build.sh 2>&1 | tee build.log
       - name: Lint the Firefox build (manifest + API use)

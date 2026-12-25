@@ -1,5 +1,14 @@
 const $ = (id) => document.getElementById(id);
 
+/** The checks page — the one place that says which link is broken. */
+function openChecks() {
+  try {
+    chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
+  } catch {
+    chrome.runtime.openOptionsPage();
+  }
+}
+
 function formatBytes(bytes) {
   if (!bytes) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -7,8 +16,45 @@ function formatBytes(bytes) {
   return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-function send(message) {
-  return new Promise((resolve) => chrome.runtime.sendMessage(message, resolve));
+/**
+ * Ask the background, and treat *silence* as an answer.
+ *
+ * This used to resolve with whatever arrived, so a background that never
+ * started (the Chromium build loaded in Firefox, the one mistake that looks
+ * like nothing at all) produced `undefined` — which the page then reported as
+ * "engine not found". Wrong diagnosis, sent to the one person who cannot check.
+ */
+function send(message, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    try {
+      chrome.runtime.sendMessage(message, (reply) => {
+        const failed = Boolean(chrome.runtime.lastError);
+        finish(failed ? undefined : reply);
+      });
+    } catch {
+      finish(undefined);
+    }
+  });
+}
+
+/** Host permission state: as a grant, Firefox MV3 does not include it in install. */
+async function siteAccessState() {
+  try {
+    if (chrome.permissions && chrome.permissions.contains) {
+      return Boolean(await chrome.permissions.contains({ origins: ['<all_urls>'] }));
+    }
+  } catch {
+    /* unknown, not granted */
+  }
+  return null;
 }
 
 function status(text, ok) {
@@ -18,6 +64,24 @@ function status(text, ok) {
 
 function say(text) {
   $('message').textContent = text;
+}
+
+/**
+ * Paint the verdict and light up exactly one fix.
+ *
+ * Before this, the popup could say "engine not found" while the real problem was
+ * that its own background never started — and the fix for that (load the other
+ * build) did not exist anywhere in the interface.
+ */
+function showVerdict(verdict) {
+  status(verdict.ok ? 'ready' : verdict.title, verdict.ok);
+  say(verdict.ok ? verdict.why : `${verdict.why} ${verdict.fix}`.trim());
+  const hostRow = $('host-row');
+  const fixRow = $('fix-row');
+  const setupRow = $('setup-row');
+  if (hostRow) hostRow.hidden = verdict.key !== 'no-site-access';
+  if (fixRow) fixRow.hidden = verdict.key !== 'takeover-off';
+  if (setupRow) setupRow.hidden = !['no-background', 'no-hook', 'engine-missing', 'engine-unpaired'].includes(verdict.key);
 }
 
 async function activeTab() {
@@ -31,8 +95,6 @@ async function activeTab() {
  * rather than letting a download quietly go to the browser.
  */
 async function checkHostAccess() {
-  const row = $('host-row');
-  if (!row) return;
   let allowed = true;
   try {
     if (chrome.permissions && chrome.permissions.contains) {
@@ -41,14 +103,14 @@ async function checkHostAccess() {
   } catch {
     allowed = true;
   }
-  row.hidden = allowed;
+  // Visibility is the verdict's job (showVerdict); this only wires the button.
   const button = $('grant-host');
   if (button && !button.dataset.wired) {
     button.dataset.wired = '1';
     button.addEventListener('click', async () => {
       try {
         const granted = await chrome.permissions.request({ origins: ['<all_urls>'] });
-        if (granted) row.hidden = true;
+        if (granted) refresh();
         else say('still not granted — about:addons → GetWort → Permissions');
       } catch {
         say('this browser will not ask from here — use about:addons → Permissions');
@@ -59,10 +121,20 @@ async function checkHostAccess() {
 
 async function refresh() {
   const result = await send({ type: 'status' });
-  if (!result || !result.ok) {
-    // The state says which of the four fixes applies; the hint says how.
-    status(result && result.state === 'host_missing' ? 'native host not registered' : 'engine not found', false);
-    if (result && result.hint) say(result.hint);
+  // One verdict, computed in diagnose.js from what actually answered — the same
+  // function the checks page uses, so the two can never disagree.
+  const verdict = GetwortDiagnose({
+    background: Boolean(result),
+    siteAccess: await siteAccessState(),
+    engine: !result ? 'unknown' : result.ok ? (result.unauthorized ? 'unpaired' : 'ok') : 'missing',
+    takeover: result ? result.takeover !== false : true,
+    captureMode: (result && result.captureMode) || 'none',
+  });
+  showVerdict(verdict);
+  if (!verdict.ok) return false;
+  if (!result.ok) {
+    status('engine not found', false);
+    if (result.hint) say(result.hint);
     return false;
   }
   if (result.unauthorized) {
@@ -347,5 +419,8 @@ $('options').addEventListener('click', (event) => {
   event.preventDefault();
   chrome.runtime.openOptionsPage();
 });
+
+const checksButton = $('open-checks');
+if (checksButton) checksButton.addEventListener('click', openChecks);
 
 void initI18n(() => void init());
