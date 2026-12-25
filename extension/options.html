@@ -50,6 +50,24 @@
         </select>
       </label>
 
+      <!-- Which add-on this is, in the one place a person opens to change
+           settings. Prism's options page looks similar and uses the same three
+           headings ("File types to capture", "MIME types to capture", bypass
+           key), so an id here is the difference between configuring this
+           extension and configuring the other one. -->
+      <div class="card" id="identity">
+        <h2>This add-on</h2>
+        <p class="sub" style="margin:0 0 8px">
+          <b>GetWort bridge</b> · id <code id="who-id">…</code> · v<span id="who-version">…</span>
+          · <span id="who-engine">asking the engine…</span>
+        </p>
+        <p class="sub" style="margin:0">
+          Prism's add-on is a different one: its options page has “File types to capture”,
+          “MIME types to capture” and “Bypass key”. This page is GetWort's.
+          <a href="#" id="who-checks">Open the checks</a>
+        </p>
+      </div>
+
       <h1>GetWort bridge</h1>
       <p class="sub">The extension finds the engine on loopback (5178 and up) and only adopts a port whose <code>/api/health</code> introduces itself as GetWort. When the app is protected by an API token, paste the <b>pairing code</b> from <i>Settings → Browser integration</i> below instead of copying the token by hand.</p>
 

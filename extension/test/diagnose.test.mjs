@@ -73,5 +73,46 @@ eq(
 // No input at all must not throw: the popup calls this before anything loaded.
 eq(diagnose(undefined).key, 'ready', 'no input means defaults, not a crash');
 
+// The key-only mode: capture is on, the hook exists, and nothing is captured.
+const healthy2 = { ...healthy, holdToCapture: false };
+eq(diagnose(healthy2).key, 'ready', 'the normal mode stays ready');
+eq(
+  diagnose({ ...healthy, holdToCapture: true }).key,
+  'hold-to-capture',
+  'key-only capture is reported as its own state, not as ready',
+);
+eq(
+  diagnose({ ...healthy, holdToCapture: true }).action,
+  'unhold',
+  'and the fix is the one-click switch, not a docs link',
+);
+eq(
+  diagnose({ ...healthy, holdToCapture: true, engine: 'missing' }).key,
+  'engine-missing',
+  'a closed app is still reported before the capture mode',
+);
+eq(
+  diagnose({ ...healthy, holdToCapture: true, takeover: false }).key,
+  'hold-to-capture',
+  'key-only outranks "capture off" because turning it on alone would not fix it',
+);
+
+// The engine's refusals are not all failures, and one of them reads like one.
+const friendly = sandbox.GetwortFriendlyError;
+eq(
+  friendly('Already in the list'),
+  'already queued — the app has this link in its list already',
+  'a duplicate is stated as "already queued", not as a failure',
+);
+eq(
+  friendly('Only http:// and https:// links are supported').startsWith('that link is not http(s)'),
+  true,
+  'a non-http link says what the engine accepts',
+);
+eq(friendly('').includes('did not answer'), true, 'an empty error is the app not answering');
+eq(friendly(undefined).includes('did not answer'), true, 'a missing error is the same thing');
+eq(friendly('boom').valueOf(), 'boom', 'an unknown message is passed through untouched');
+eq(friendly(401).includes('pair again'), true, 'a 401 points at pairing');
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

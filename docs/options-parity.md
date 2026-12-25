@@ -6,6 +6,15 @@ Read from `FortoGraphy/prism-download-manager` at
 
 **Prism has 12 controls. All 12 are here. This page has 14 more.**
 
+> **The first column is Prism's wording, not ours.** Both options pages carry
+> the same three headings — *File types to capture*, *MIME types to capture*,
+> *Bypass key* — so a page that says "File types to capture / Extensions
+> separated by spaces. Wildcards allowed (e.g. `R0*`)" is **Prism's**
+> (`extension/src/options/options.html:51-57` in their tree). GetWort's says
+> "Only these extensions (comma separated)" and "MIME types" (`extension/options.html`).
+> Editing the wrong one is silent: it has no effect on the other extension.
+> GetWort's options page now prints its own id at the top for exactly this reason.
+
 | # | Prism control | Prism id | Here | Ours |
 |---|---|---|---|---|
 | 1 | Capture downloads | `captureEnabled` | ✅ | `takeover` |

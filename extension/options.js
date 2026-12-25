@@ -49,6 +49,46 @@ async function load() {
   $('askWhereToSave').checked = stored.askWhereToSave !== false;
 }
 
+/**
+ * Fill the identity card: which add-on this is, and whether the engine answers.
+ *
+ * The reason this exists is not vanity. Prism's add-on has an options page with
+ * the same three headings GetWort's has, so "it still does not capture" can be a
+ * person editing the wrong add-on's settings — and nothing in either page said
+ * which one it was.
+ */
+function describeIdentity(engine) {
+  const idElement = $('who-id');
+  if (idElement) {
+    try {
+      idElement.textContent = chrome.runtime.id;
+    } catch {
+      idElement.textContent = 'unknown';
+    }
+  }
+  const version = $('who-version');
+  if (version) {
+    try {
+      version.textContent = chrome.runtime.getManifest().version;
+    } catch {
+      version.textContent = '?';
+    }
+  }
+  const where = $('who-engine');
+  if (where) where.textContent = engine;
+  const link = $('who-checks');
+  if (link) {
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      try {
+        chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
+      } catch {
+        window.open(chrome.runtime.getURL('welcome.html'));
+      }
+    });
+  }
+}
+
 async function check() {
   const port = Number($('port').value) || 5178;
   try {
@@ -56,6 +96,7 @@ async function check() {
     const body = await response.json();
     if (response.ok) {
       $('status').textContent = `connected · ${body.name || 'GetWort'} ${body.version || ''} on port ${port}`;
+      describeIdentity(`engine answering on :${port}`);
       return;
     }
     throw new Error(`engine said ${response.status}`);
@@ -67,8 +108,10 @@ async function check() {
       $('port').value = result.port;
       await chrome.storage.local.set({ port: result.port });
       $('status').textContent = `connected on port ${result.port}`;
+      describeIdentity(`engine answering on :${result.port}`);
     } else {
       $('status').textContent = 'engine not found — is the GetWort app running?';
+      describeIdentity('no engine answered');
     }
   }
 }
