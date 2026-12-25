@@ -154,6 +154,24 @@ jobs:
           { echo '### Extension build or lint failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
+  ui-smoke:
+    name: UI · renders
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Build the bundle the app embeds
+        run: npm run build --workspace web
+      # There is no browser in the sandbox this was written in and no way to
+      # compile the Rust shell, so the built bundle is mounted in jsdom against a
+      # server that speaks the engine's JSON shapes: it proves the app draws
+      # itself and that all twelve settings sections render, not that Rust runs.
+      - name: Mount the built bundle and open every settings section
+        run: node web/test/smoke.mjs
+
   release:
     name: Installers (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

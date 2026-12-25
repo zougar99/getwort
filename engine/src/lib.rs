@@ -21,6 +21,7 @@ pub mod net;
 pub mod pilot;
 pub mod probe;
 pub mod ratelimit;
+pub mod single;
 pub mod store;
 pub mod webhook;
 pub mod types;
