@@ -605,6 +605,78 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
     })
 }
 
+/// Make the browser integration correct, from the app, without a terminal.
+///
+/// Two things go stale on their own and both look exactly like "the extension
+/// does nothing":
+///
+/// * the **path** in the manifest, after an update installs the binary
+///   somewhere else;
+/// * the **list of ids**, when the extension's gecko id changes between builds.
+///
+/// So this rewrites every manifest this machine already has (and writes the
+/// ones it is missing), always with every id this build answers to, and on
+/// Windows also fixes the registry keys — including the Mozilla one, which
+/// Firefox alone needs and which was missing.
+///
+/// Best effort by design: it runs at startup and must never stop the app from
+/// starting. What it did is returned so `--doctor` and the UI can show it.
+pub fn ensure() -> Vec<String> {
+    let mut done = Vec::new();
+    let Ok(binary) = exe_path() else {
+        return done;
+    };
+    for manifest in manifest_targets(&binary, Some(CHROME_ID), GECKO_ID) {
+        let wanted = manifest.content.clone();
+        let current = std::fs::read_to_string(&manifest.path).ok();
+        if current.as_deref() == Some(wanted.as_str()) {
+            continue;
+        }
+        if let Some(parent) = manifest.path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        if std::fs::write(&manifest.path, wanted.as_bytes()).is_ok() {
+            done.push(format!(
+                "{} {}",
+                if current.is_some() { "repaired" } else { "wrote" },
+                manifest.path.to_string_lossy()
+            ));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let manifest = crate::config::data_dir().join(format!("{HOST_NAME}.json"));
+        for key in [
+            "Software\\Google\\Chrome\\NativeMessagingHosts",
+            "Software\\Chromium\\NativeMessagingHosts",
+            "Software\\Microsoft\\Edge\\NativeMessagingHosts",
+            "Software\\Mozilla\\NativeMessagingHosts",
+        ] {
+            let status = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    &format!("{key}\\{HOST_NAME}"),
+                    "/ve",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &manifest.to_string_lossy(),
+                    "/f",
+                    "/reg:64",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if matches!(status, Ok(status) if status.success()) {
+                done.push(format!("registry {key}"));
+            }
+        }
+    }
+    done
+}
+
 /// Every place a manifest would live, plus whether it is there right now.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

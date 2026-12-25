@@ -49,6 +49,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/pipelines/runs", get(list_runs))
         .route("/api/native", get(native_status))
         .route("/api/native/install", post(native_install))
+        .route("/api/native/repair", post(native_repair))
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
         .route("/api/tools/mux", post(tool_mux))
@@ -1126,6 +1127,13 @@ async fn tool_hash(
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Hash task failed"))?
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(json!({ "path": path, "algorithm": algorithm, "hash": hash })))
+}
+
+/// Repair the browser integration from the app: rewrite the manifests this
+/// machine has, fix their id list, and on Windows write the registry keys.
+async fn native_repair() -> Result<Json<Value>, ApiError> {
+    let done = crate::native::ensure();
+    Ok(Json(json!({ "repaired": done })))
 }
 
 /// Is the LocalSend receiver on, and where do files land?

@@ -9,6 +9,33 @@ manifest ديال الإضافة:   getwort@zougar99.github.io
 allowed_extensions:      ["getwort@local"]              ← ما كيتطابقش
 ```
 
+## الحل 0 — التطبيق كيصلح راسو (الأسهل)
+
+ملي كيتشغّل GetWort كيدير هادشي بيدو: كيعاود يكتب الـmanifest إلا كان المسار
+قديم ولا الـids ناقصة، وعلى Windows كيكتب الريجستري — بما فيه `Mozilla`.
+
+```console
+$ getwort-server --fix-native-host
+  repaired /home/you/.mozilla/native-messaging-hosts/com.getwort.host.json
+  restart the browser so it reads them again
+```
+
+ولا بغيتي غير تشيك بلا ما تبدل والو:
+
+```console
+$ getwort-server --native-status
+$ getwort-server --doctor
+```
+
+**ملف سكريبت، إلا التطبيق اللي عندك قديم وما عندوش هاد الأمر:**
+
+```
+Windows:  powershell -ExecutionPolicy Bypass -File scripts\fix-browser-host.ps1
+Linux/macOS:  sh scripts/fix-browser-host.sh /path/to/getwort-server
+```
+
+كيصاوبو نفس الحاجة بلا build جديد.
+
 ## الحل — 3 طرق، من الأسهل
 
 ### 1. عاود كتب الملف (بلا build)

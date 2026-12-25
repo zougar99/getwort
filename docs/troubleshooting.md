@@ -30,7 +30,7 @@ after it are consequences.
 | `firefox id` | `getwort@local` | the add-on's id must be exactly this | rebuild the extension: `extension/build.sh` sets it |
 | `app` | a path | `not found — the host cannot start it` | the app was installed somewhere unusual: set `GETWORT_APP_PATH` to the executable |
 | `listening` | `127.0.0.1:5178` | `nothing` | start the app; if it starts and dies, that is the bug, not the extension |
-| `manifests` | some written | `0 of N` | `--install-native-host getwort@local` |
+| `manifests` | some written | `0 of N` | `--install-native-host`, or `--fix-native-host` to rewrite what is already there |
 | `problems` | `none` | one line per broken link | each line names the file and what is wrong with it |
 
 ## The problems that are not in `--doctor`
@@ -69,6 +69,10 @@ now / later / cancel                                  a small window
 The two ends are in *Options → Diagnosis*, because they happen inside Firefox.
 
 ## Sending a report
+
+If a manifest exists but points at an old path or lists an id this build no
+longer uses, the app repairs it at startup; `--fix-native-host` does the same
+thing on demand and prints what it changed.
 
 The two blocks together are enough to name the failure without a screen share:
 
