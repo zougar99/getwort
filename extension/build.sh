@@ -70,7 +70,7 @@ manifest.optional_host_permissions = ['<all_urls>'];
 
 manifest.browser_specific_settings = {
   gecko: {
-    id: 'getwort@local',
+    id: 'getwort@zougar99.github.io',
     strict_min_version: '128.0',
     // AMO now asks every add-on to declare this, and it is true: nothing leaves
     // the browser except the request to the app on this machine.

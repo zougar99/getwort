@@ -29,7 +29,16 @@ use std::time::Duration;
 pub const HOST_NAME: &str = "com.getwort.host";
 
 /// Firefox matches on the extension's gecko id, not on an origin.
-pub const GECKO_ID: &str = "getwort@local";
+///
+/// Two ids exist in the wild because this build has shipped both: the domain
+/// form below (what the extension is today, and what a permanent install already
+/// has in its storage) and the older short form. A native host may list several
+/// in `allowed_extensions`, so it lists both — an id change must never be the
+/// reason a working install stops talking to the app.
+pub const GECKO_ID: &str = "getwort@zougar99.github.io";
+
+/// Every gecko id this host answers to, newest first.
+pub const GECKO_IDS: [&str; 2] = ["getwort@zougar99.github.io", "getwort@local"];
 
 /// The Chromium id this repository's extension always has, because `build.sh`
 /// puts the public half of a key pair in its manifest. A stable id is what makes
@@ -357,6 +366,18 @@ struct Manifest {
     content: String,
 }
 
+/// The ids written into `allowed_extensions`: the one asked for, plus every id
+/// this build has ever shipped, so an older install is not locked out.
+fn firefox_ids(asked: &str) -> Vec<String> {
+    let mut ids: Vec<String> = vec![asked.to_string()];
+    for known in GECKO_IDS {
+        if !ids.iter().any(|id| id == known) {
+            ids.push(known.to_string());
+        }
+    }
+    ids
+}
+
 /// A Chrome extension id: 16-32 characters, a-p or a digit.
 fn looks_like_chrome_id(id: &str) -> bool {
     id.len() >= 16
@@ -393,13 +414,13 @@ fn chrome_manifest(binary: &Path, extension_id: &str) -> String {
     .to_string()
 }
 
-fn firefox_manifest(binary: &Path, gecko_id: &str) -> String {
+fn firefox_manifest(binary: &Path, gecko_ids: &[String]) -> String {
     json!({
         "name": HOST_NAME,
         "description": "GetWort engine bridge",
         "path": binary.to_string_lossy(),
         "type": "stdio",
-        "allowed_extensions": [gecko_id],
+        "allowed_extensions": gecko_ids,
     })
     .to_string()
 }
@@ -407,7 +428,7 @@ fn firefox_manifest(binary: &Path, gecko_id: &str) -> String {
 /// Directories Chrome-likes look in, per platform, plus Firefox's own.
 fn manifest_targets(binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
     let chrome = chrome_manifest(binary, chrome_id.unwrap_or(GECKO_ID));
-    let firefox = firefox_manifest(binary, gecko_id);
+    let firefox = firefox_manifest(binary, &firefox_ids(gecko_id));
     let mut out = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -634,7 +655,7 @@ pub fn status() -> HostStatus {
         }
         if let Some(list) = value.get("allowed_extensions").and_then(Value::as_array) {
             let allowed: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-            if !allowed.iter().any(|id| *id == GECKO_ID) {
+            if !allowed.iter().any(|id| GECKO_IDS.contains(id)) {
                 problems.push(format!(
                     "{}: allows {:?}, but this build of the add-on is {GECKO_ID}",
                     path.to_string_lossy(),
@@ -742,6 +763,35 @@ mod tests {
         assert!(!looks_like_gecko_id("two@at@signs"));
         assert!(!looks_like_gecko_id("has space@here"));
         assert!(!looks_like_gecko_id(""));
+    }
+
+    #[test]
+    fn a_manifest_answers_to_every_id_this_build_has_shipped() {
+        let ids = firefox_ids(GECKO_ID);
+        // The one asked for, and the older short form: an install from before
+        // the rename keeps working instead of going silent.
+        assert!(ids.contains(&GECKO_ID.to_string()));
+        assert!(ids.contains(&"getwort@local".to_string()));
+        // No duplicates when the asked-for id is already in the list.
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len());
+        let asked_old = firefox_ids("getwort@local");
+        assert_eq!(asked_old.len(), 2);
+        // A stranger's id is honoured too, and ours ride along.
+        let stranger = firefox_ids("someone@else.example");
+        assert!(stranger.contains(&"someone@else.example".to_string()));
+        assert!(stranger.contains(&GECKO_ID.to_string()));
+    }
+
+    #[test]
+    fn the_firefox_manifest_lists_them_all() {
+        let manifest = firefox_manifest(Path::new("/opt/getwort-server"), &firefox_ids(GECKO_ID));
+        let value: Value = serde_json::from_str(&manifest).unwrap();
+        let list = value["allowed_extensions"].as_array().expect("allowed_extensions");
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|id| id == GECKO_ID));
     }
 
     #[test]

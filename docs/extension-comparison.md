@@ -36,9 +36,11 @@ Prism embeds the public half of a key pair in the Chromium manifest
 unpacked reload keeps the same extension id and the native host's
 `allowed_origins` never goes stale.
 
-GetWort now does the same (`extension/build.sh`) and the id is
+GetWort now does the same (`extension/build.sh`) and the Chromium id is
 **`elejdlbdkkmokmoppaegakokkejkkgbb`**. Only the public half is committed, and
-none is needed to load unpacked.
+none is needed to load unpacked. Firefox keeps a domain-form gecko id,
+`getwort@zougar99.github.io`, and the native host lists both that and the older
+`getwort@local` so a previously installed copy keeps working.
 
 ## Options page
 
