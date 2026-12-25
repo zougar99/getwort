@@ -348,4 +348,4 @@ $('options').addEventListener('click', (event) => {
   chrome.runtime.openOptionsPage();
 });
 
-void init();
+void initI18n(() => void init());

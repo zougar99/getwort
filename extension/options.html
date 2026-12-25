@@ -40,6 +40,16 @@
   </head>
   <body>
     <main>
+      <label>
+        <span>Language</span>
+        <select id="language">
+          <option value="auto">Follow the browser</option>
+          <option value="en">English</option>
+          <option value="ar">العربية</option>
+          <option value="fr">Français</option>
+        </select>
+      </label>
+
       <h1>GetWort bridge</h1>
       <p class="sub">The extension finds the engine on loopback (5178 and up) and only adopts a port whose <code>/api/health</code> introduces itself as GetWort. When the app is protected by an API token, paste the <b>pairing code</b> from <i>Settings → Browser integration</i> below instead of copying the token by hand.</p>
 
@@ -241,6 +251,7 @@
       </div>
       <span class="status" id="status"></span>
     </main>
+    <script src="i18n.js"></script>
     <script src="options.js"></script>
   </body>
 </html>
