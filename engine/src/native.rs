@@ -366,6 +366,21 @@ struct Manifest {
     content: String,
 }
 
+/// One manifest that both browser families accept: Chromium reads
+/// `allowed_origins`, Firefox reads `allowed_extensions`, and each ignores the
+/// other's key. Used where a single file has to serve both (Windows registry).
+fn merged_manifest(binary: &Path, chrome_id: &str, gecko_id: &str) -> String {
+    let mut value: Value = serde_json::from_str(&firefox_manifest(binary, &firefox_ids(gecko_id)))
+        .unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "allowed_origins".to_string(),
+            json!([format!("chrome-extension://{chrome_id}/")]),
+        );
+    }
+    value.to_string()
+}
+
 /// The ids written into `allowed_extensions`: the one asked for, plus every id
 /// this build has ever shipped, so an older install is not locked out.
 fn firefox_ids(asked: &str) -> Vec<String> {
@@ -483,17 +498,20 @@ fn manifest_targets(binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> V
 
     #[cfg(target_os = "windows")]
     {
-        // Windows finds hosts through the registry, which points at a file
-        // anywhere on disk: the data directory is as good as any.
-        let dir = crate::config::data_dir();
+        // Windows finds hosts through the registry, which points at one file
+        // anywhere on disk — and every browser's key can point at the *same*
+        // file. So there is one, carrying both shapes: `allowed_origins` for the
+        // Chromium browsers and `allowed_extensions` for Firefox, each ignoring
+        // the key that is not theirs.
+        //
+        // Two files with one registry key used to mean Firefox read the Chromium
+        // manifest, which has no `allowed_extensions` at all — a refusal with no
+        // error, again.
         out.push(Manifest {
-            path: dir.join(format!("{HOST_NAME}.json")),
-            content: chrome.clone(),
+            path: crate::config::data_dir().join(format!("{HOST_NAME}.json")),
+            content: merged_manifest(binary, chrome_id.unwrap_or(GECKO_ID), gecko_id),
         });
-        out.push(Manifest {
-            path: dir.join(format!("{HOST_NAME}.firefox.json")),
-            content: firefox,
-        });
+        let _ = (chrome, firefox);
     }
 
     out
@@ -863,6 +881,25 @@ mod tests {
         let stranger = firefox_ids("someone@else.example");
         assert!(stranger.contains(&"someone@else.example".to_string()));
         assert!(stranger.contains(&GECKO_ID.to_string()));
+    }
+
+    #[test]
+    fn the_merged_manifest_speaks_both_languages() {
+        // Windows has one file and one registry key per browser, all pointing at
+        // it, so it must carry both keys. Chromium ignores `allowed_extensions`,
+        // Firefox ignores `allowed_origins` — but a file with only one of them
+        // makes the other browser refuse without saying why.
+        let manifest = merged_manifest(Path::new("/opt/getwort-server"), CHROME_ID, GECKO_ID);
+        let value: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(value["name"], json!(HOST_NAME));
+        assert_eq!(value["type"], json!("stdio"));
+        assert_eq!(
+            value["allowed_origins"][0],
+            json!(format!("chrome-extension://{CHROME_ID}/"))
+        );
+        let ids = value["allowed_extensions"].as_array().expect("allowed_extensions");
+        assert!(ids.iter().any(|id| id == GECKO_ID));
+        assert!(ids.iter().any(|id| id == "getwort@local"));
     }
 
     #[test]

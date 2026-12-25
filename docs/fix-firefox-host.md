@@ -124,3 +124,31 @@ $ getwort-server --doctor
 
 **ملاحظة على الـid:** إلا بدّلتي الـid فـ`build.sh` من بعد، الـhost كيبقى
 كيقبل الجوج — وعلاش `allowed_extensions` لستة ماشي string.
+
+## على Windows: ملف واحد، مفتاحين
+
+Windows ما كيقراش الملفات من مجلد معيّن — كيقرا من الريجستري، وكل متصفح عندو
+مفتاح كيشير لنفس الملف. كان GetWort كيكتب ملفين
+(`com.getwort.host.json` و`com.getwort.host.firefox.json`) والمفتاح ديال Mozilla
+كان كيشير للأول، يعني Firefox كان كيقرا manifest ديال Chrome اللي ما فيهش
+`allowed_extensions` — رفض بلا رسالة.
+
+دابا على Windows كيتكتب **ملف واحد** فيه بجوج:
+
+```json
+{
+  "name": "com.getwort.host",
+  "path": "C:\\…\\getwort-server.exe",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/"],
+  "allowed_extensions": ["getwort@zougar99.github.io", "getwort@local"]
+}
+```
+
+Chrome كيقرا `allowed_origins` وكيجهل `allowed_extensions`، Firefox العكس.
+على Linux وmacOS بقاو الملفات مفروقة، حيت المسارات مختلفة أصلاً.
+
+## زر Repair now
+
+الإعدادات ← Browser integration ← **Repair now** كيعاود يكتب الملفات بالمسار
+الحالي وبكل الـids، وكيصلّح الريجستري على Windows. ما كتحتاجش terminal.

@@ -287,9 +287,11 @@ export function SettingsModal({ settings, system, onClose }: Props) {
         if (!alive) return;
         setNative(status);
         setNativeHint(
-          status.installed.length
-            ? `Installed: ${status.installed.length} manifest(s). ${status.binary}`
-            : 'Not installed yet — the extension falls back to the port scan.',
+          status.problems.length === 0
+            ? `Correct: ${status.installed.length} manifest(s), binary ${status.binary}`
+            : status.problems.length === status.manifests.length
+              ? 'Not installed yet. The engine writes these on its next start — or press Repair now.'
+              : `Needs repair — ${status.problems[0]}`,
         );
       })
       .catch(() => {
@@ -316,6 +318,29 @@ export function SettingsModal({ settings, system, onClose }: Props) {
       setNativeBusy(false);
     }
   };
+  /** Rewrite the manifests in place: current path, every id this build uses. */
+  const repairNative = async () => {
+    setNativeBusy(true);
+    try {
+      const report = await api.repairNative();
+      setNative(await api.native());
+      setNativeHint(
+        report.repaired.length
+          ? `${report.repaired.length} file(s) rewritten — restart the browser.`
+          : 'Nothing to repair: every manifest already matches this build.',
+      );
+      pushToast(
+        report.repaired.length ? 'Browser integration repaired' : 'Nothing to repair',
+        'success',
+      );
+    } catch (error) {
+      setNativeHint((error as Error).message);
+      pushToast((error as Error).message, 'error');
+    } finally {
+      setNativeBusy(false);
+    }
+  };
+
   const [uploadDraft, setUploadDraft] = useState(settings.uploadUrl ?? '');
   const [webhookDraft, setWebhookDraft] = useState(settings.webhookUrl ?? '');
   const [webhookTesting, setWebhookTesting] = useState(false);
@@ -1946,6 +1971,14 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       >
                         {nativeBusy ? 'Installing…' : 'Install host'}
                       </button>
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        disabled={nativeBusy}
+                        onClick={() => void repairNative()}
+                      >
+                        {nativeBusy ? 'Working…' : 'Repair now'}
+                      </button>
                     </div>
                     <small className="hint-text">{nativeHint}</small>
                   </div>
@@ -1965,6 +1998,18 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                           </li>
                         ))}
                       </ul>
+                      {native.problems.length ? (
+                        <ul className="native-paths">
+                          {native.problems.map((problem) => (
+                            <li key={problem}>{problem}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <small className="hint-text">
+                          Every manifest is present, points at {native.binary} and lists the ids this
+                          build ships.
+                        </small>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -1972,14 +2017,23 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-title">Engine address</div>
                   <Row
                     title="Port"
-                    description="The extension options must match. The desktop app uses a random port; run the engine with GETWORT_PORT=5178 to have a fixed one."
+                    description={`The app tries 5178 first and walks up to 5197 if it is taken. The engine publishes whichever it got in ipc.json, so the extension follows it without you typing a number.`}
                   >
                     <span className="hint-text mono">
                       {typeof window !== 'undefined' ? window.location.port || '5178' : '5178'}
                     </span>
                   </Row>
-                  <Row title="CORS" description="Only extension origins are allowed to call the API.">
-                    <span className="hint-text">loopback only</span>
+                  <Row
+                    title="CORS"
+                    description="Only extension origins may call the API, so a page you visit cannot drive your downloads. This is a boundary, not a setting — the extension does not need cross-origin permission when the host is installed."
+                  >
+                    <span className="hint-text">extension origins only</span>
+                  </Row>
+                  <Row
+                    title="Firefox add-on id"
+                    description="Your add-on is getwort@zougar99.github.io. A temporary add-on keeps that id across reloads, so the host stays paired with it."
+                  >
+                    <span className="hint-text mono">{native?.firefoxId ?? 'getwort@zougar99.github.io'}</span>
                   </Row>
                 </div>
               </>

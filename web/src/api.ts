@@ -312,6 +312,10 @@ export const api = {
       body: JSON.stringify({ extensionId }),
     }),
 
+  /** Rewrite the manifests this machine has, with the current ids and path. */
+  repairNative: () =>
+    request<{ repaired: string[] }>('/api/native/repair', { method: 'POST' }),
+
   forgetHost: (host?: string) =>
     request<{ cleared: number; hosts: HostsReport['hosts'] }>('/api/hosts/forget', {
       method: 'POST',
