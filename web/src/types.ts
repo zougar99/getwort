@@ -222,6 +222,12 @@ export interface NativeStatus {
   firefoxId: string;
   manifests: string[];
   installed: string[];
+  /** The desktop app this host would start, when it can find one. */
+  app: string | null;
+  /** The first port in the scan window that accepted a connection. */
+  listening: number | null;
+  /** Everything that would stop a browser reaching this binary, in order. */
+  problems: string[];
 }
 
 export interface NativeInstallReport {
