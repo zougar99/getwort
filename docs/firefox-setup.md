@@ -6,10 +6,15 @@ says what is missing — nothing here asks you to read a console.
 ## 0. The two halves have to agree on one id
 
 Firefox does not use Chrome extension ids. It matches the native host's
-`allowed_extensions` against the id in the add-on's own manifest, which is
-`getwort@local` (set in `extension/build.sh`, and `GECKO_ID` in
-`engine/src/native.rs`). **If these two strings differ, Firefox refuses to start
-the host and the add-on looks like it does nothing at all.**
+`allowed_extensions` against the id in the add-on's own manifest.
+
+Today that id is **`getwort@zougar99.github.io`** (set in `extension/build.sh` and
+in `native.rs`). The host also lists the older `getwort@local`, because this build
+has shipped both, and an id change must never be why a working install stops
+talking to the app. `allowed_extensions` is a list for exactly this reason.
+
+**If the id in the add-on matches none of the ids in the host manifest, Firefox
+refuses to start the host and the add-on looks like it does nothing at all.**
 
 Check what the engine expects:
 
@@ -33,9 +38,9 @@ stop the browser, e.g.
 ## 1. Write the host manifest
 
 ```console
-$ getwort-server --install-native-host getwort@local
+$ getwort-server --install-native-host            # no argument: the ids this build ships
   2 manifest(s) written for com.getwort.host
-  Firefox matches the add-on id: getwort@local
+  Firefox matches the add-on id: getwort@zougar99.github.io
   · ~/.mozilla/native-messaging-hosts/com.getwort.host.json
   · ~/.config/google-chrome/NativeMessagingHosts/com.getwort.host.json
   restart the browser to pick the host up
