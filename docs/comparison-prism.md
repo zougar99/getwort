@@ -36,7 +36,7 @@ speed, memory or stability number appears, because nobody has produced one.
 | Agent access | MCP server, `engine/src/mcp.rs` **source** | not found **source** | **GetWort** |
 | **Video: split streams** | `engine/src/mux.rs` — `ffmpeg -c copy`, system ffmpeg, `GETWORT_FFMPEG` (264 lines) **source**, **run** (3 unit tests, CI `Engine · tests`) | `crates/prism-video/src/ffmpeg.rs` + `plan.rs` (16 modules) **source** | **Prism** (bundles the binary, more site logic) |
 | Video: site extractors | yt-dlp does the lookup; no per-site code **source** | `crates/prism-video/src/site.rs`, `choices.rs`, `sponsorblock.rs` **source** | **Prism** |
-| **BitTorrent** | none | `crates/prism-torrent/src/lib.rs` — 1215 lines, librqbit **source** | **Prism** |
+| **BitTorrent** | `sidecar/torrent.mjs` + `engine/src/torrent.rs` — torrent-stream in a Node sidecar, one JSON line per event **source**, **run** (sidecar starts; 5 unit tests) | `crates/prism-torrent/src/lib.rs` — 1215 lines, librqbit **source** | **Prism** (in-process, no Node needed) |
 | **LAN receiving** | `engine/src/localsend.rs` — LocalSend protocol v2, receiver only, http mode, PIN always, off by default (597 lines) **source**, **run** (6 unit tests) | `crates/prism-send/src/{client,server,discovery,identity,proto}.rs` (15 modules) **source** | **Prism** (both directions, encrypted by default) |
 | Languages: app | 3 — English, Arabic (RTL), French — `web/src/i18n.ts` **source** | 20 locale files — `app/src/locales/*.json` **source** | **Prism** |
 | Languages: extension | 3 — `extension/i18n.js`, 66 strings each **source**, **run** (`extension/test/i18n.test.mjs`, 13 cases) | `_locales` not at `extension/src/_locales` **source**; unknown where | inconclusive |

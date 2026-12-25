@@ -20,3 +20,6 @@ extension/.env
 
 # Handy copies for download; the archives of record live in extension/dist.
 /releases/
+
+# The torrent sidecar is installed, not committed.
+sidecar/node_modules/

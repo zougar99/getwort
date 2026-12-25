@@ -56,6 +56,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/lan/start", post(lan_start))
         .route("/api/lan/stop", post(lan_stop))
         .route("/api/lan/send", post(lan_send))
+        .route("/api/torrent", get(torrent_status).post(torrent_start).delete(torrent_stop))
         .route("/api/tools/check", post(tool_check))
         .route("/api/tools/cleanup", post(tool_cleanup))
         .route("/api/turbo", post(set_turbo))
@@ -1207,6 +1208,38 @@ async fn lan_send(Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(Json(result))
+}
+
+/// A magnet link or a .torrent file, handed to the sidecar.
+async fn torrent_start(
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let source = body
+        .get("source")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("source is missing — a magnet link or a .torrent path"))?;
+    let dir = body
+        .get("dir")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::localsend::default_dir(&shared));
+    let result = crate::torrent::start(&source, &dir)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    Ok(Json(result))
+}
+
+async fn torrent_status() -> Result<Json<Value>, ApiError> {
+    Ok(Json(crate::torrent::status()))
+}
+
+async fn torrent_stop() -> Result<Json<Value>, ApiError> {
+    crate::torrent::stop();
+    Ok(Json(crate::torrent::status()))
 }
 
 async fn lan_stop() -> Result<Json<Value>, ApiError> {
