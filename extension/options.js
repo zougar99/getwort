@@ -325,4 +325,15 @@ $('grant').addEventListener('click', async () => {
   }
 });
 
+$('language').addEventListener('change', async () => {
+  const choice = $('language').value;
+  await chrome.storage.local.set({ language: choice });
+  applyI18n(choice);
+});
+
+void initI18n(async () => {
+  const { language } = await chrome.storage.local.get({ language: 'auto' });
+  $('language').value = language;
+});
+
 void load().then(check).then(refreshPairing).then(renderSpots).then(refreshDiag);
