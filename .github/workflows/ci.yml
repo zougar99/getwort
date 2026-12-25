@@ -35,6 +35,29 @@ jobs:
         run: |
           { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      # Job logs live behind storage this repository's own tooling cannot always
+      # read, so the one thing that proves the tests actually ran - their names -
+      # is published where anyone can read it: a single comment, edited in place.
+      - name: Publish the test summary on the pull request
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '<!-- getwort-test-summary -->'
+            echo '### Engine · test summary'
+            echo
+            echo '```'
+            grep -E '^(test |running |test result:)' build.log | sed 's/ \{2,\}/ /g' | tail -n 300 || echo 'build.log has no test lines'
+            echo '```'
+          } > summary.md
+          id=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate \
+                --jq '.[] | select(.body | contains("getwort-test-summary")) | .id' | head -n1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/$id" -F body=@summary.md >/dev/null
+          else
+            gh api --method POST "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" -F body=@summary.md >/dev/null
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
