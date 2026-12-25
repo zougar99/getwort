@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -386,6 +386,217 @@ async fn upload(State(state): State<Receiver>, Query(query): Query<UploadQuery>,
     StatusCode::OK.into_response()
 }
 
+/// Sending a file to another LocalSend device — the other direction.
+///
+/// The sender is the HTTP client here: `prepare-upload` declares the files and
+/// gets a token each, `upload` streams them. Both directions speak the same
+/// unencrypted mode, so the target must accept `http` (LocalSend calls this
+/// "encryption off"); a device that only offers https answers with a TLS error
+/// and the message says so rather than hanging.
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    /// `host:port`, e.g. `192.168.1.24:53317`.
+    pub target: String,
+    pub pin: Option<String>,
+    pub files: Vec<PathBuf>,
+}
+
+/// `host:port` with the default port filled in.
+pub fn target_address(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with('[') {
+        return trimmed.to_string();
+    }
+    let colons = trimmed.matches(':').count();
+    if colons == 1 {
+        if let Some(port) = trimmed.rsplit(':').next() {
+            if port.parse::<u16>().is_ok() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    // More than one colon and no brackets is an IPv6 literal: it needs brackets
+    // before a port can follow it.
+    if colons > 1 {
+        return format!("[{trimmed}]:{DEFAULT_PORT}");
+    }
+    format!("{trimmed}:{DEFAULT_PORT}")
+}
+
+fn file_metadata(path: &Path) -> anyhow::Result<(String, u64)> {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_string())
+        .ok_or_else(|| anyhow::anyhow!("{} has no file name", path.display()))?;
+    let size = std::fs::metadata(path)?.len();
+    Ok((name, size))
+}
+
+async fn sha256_of(path: &Path) -> anyhow::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The body `prepare-upload` expects, built from what is on disk.
+pub fn prepare_payload(files: &[(String, u64, String)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (index, (name, size, sha)) in files.iter().enumerate() {
+        let id = format!("file-{index}");
+        map.insert(
+            id.clone(),
+            json!({
+                "id": id,
+                "fileName": name,
+                "size": size,
+                "fileType": "application/octet-stream",
+                "sha256": sha,
+            }),
+        );
+    }
+    json!({
+        "info": {
+            "alias": "GetWort",
+            "version": VERSION,
+            "deviceModel": "GetWort",
+            "deviceType": DEVICE_TYPE,
+            "fingerprint": random_fingerprint(),
+            "port": DEFAULT_PORT,
+            "protocol": "http",
+            "download": false,
+        },
+        "files": Value::Object(map),
+    })
+}
+
+/// `http://host:port/api/localsend/v2/...`
+pub fn endpoint(target: &str, route: &str) -> String {
+    format!("http://{}{}", target_address(target), route)
+}
+
+pub async fn send(outgoing: &Outgoing) -> anyhow::Result<Value> {
+    if outgoing.files.is_empty() {
+        anyhow::bail!("nothing to send");
+    }
+    for path in &outgoing.files {
+        if !path.is_file() {
+            anyhow::bail!("{} is not a file", path.display());
+        }
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(format!("GetWort/{}", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+
+    let mut metadata = Vec::new();
+    for path in &outgoing.files {
+        let (name, size) = file_metadata(path)?;
+        let sha = sha256_of(path).await?;
+        metadata.push((name, size, sha));
+    }
+    let payload = prepare_payload(&metadata);
+
+    let mut url = endpoint(&outgoing.target, "/api/localsend/v2/prepare-upload");
+    if let Some(pin) = outgoing.pin.as_ref().map(|value| value.trim()).filter(|value| !value.is_empty()) {
+        url.push_str(&format!("?pin={pin}"));
+    }
+    // reqwest is built without its `json` feature here, so the body is
+    // serialised by serde_json and the header is set by hand.
+    let body = serde_json::to_vec(&payload)?;
+    let response = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| {
+        anyhow::anyhow!(
+            "could not reach {} — same network? ({error})",
+            outgoing.target
+        )
+    })?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        anyhow::bail!("the device wants a PIN, and this one is wrong or missing");
+    }
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "the device refused the session ({status}){}",
+            if body.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", body.trim().chars().take(200).collect::<String>())
+            }
+        );
+    }
+    let text = response.text().await?;
+    let answer: Value = serde_json::from_str(&text)
+        .map_err(|error| anyhow::anyhow!("the device answered with something that is not JSON: {error}"))?;
+    let session = answer
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("the device answered without a sessionId"))?
+        .to_string();
+
+    let mut sent = 0usize;
+    for (index, path) in outgoing.files.iter().enumerate() {
+        let id = format!("file-{index}");
+        let token = answer
+            .get("files")
+            .and_then(|files| files.get(&id))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("the device did not accept {id}"))?
+            .to_string();
+        let upload = format!(
+            "{}?sessionId={}&fileId={}&token={}",
+            endpoint(&outgoing.target, "/api/localsend/v2/upload"),
+            session,
+            id,
+            token
+        );
+        let file = tokio::fs::File::open(path).await?;
+        // A stream, not a buffer: a 4 GB file must not become 4 GB of RAM.
+        let stream = futures_util::stream::unfold(file, |mut file| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = vec![0u8; 128 * 1024];
+            match file.read(&mut buffer).await {
+                Ok(0) => None,
+                Ok(read) => {
+                    buffer.truncate(read);
+                    Some((Ok::<Vec<u8>, std::io::Error>(buffer), file))
+                }
+                Err(error) => Some((Err(error), file)),
+            }
+        });
+        let response = client
+            .post(&upload)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "{} was refused ({})",
+                path.display(),
+                response.status()
+            );
+        }
+        sent += 1;
+    }
+    Ok(json!({ "sent": sent, "target": outgoing.target, "session": session }))
+}
+
 /// Serve the four routes on `0.0.0.0:<port>`.
 pub async fn serve(receiver: Receiver) -> anyhow::Result<()> {
     let app = Router::new()
@@ -558,6 +769,45 @@ mod tests {
         let second = Receiver::new("b", None, PathBuf::from("/tmp"), DEFAULT_PORT);
         assert_ne!(first.fingerprint, second.fingerprint);
         assert_ne!(random_token(), random_token());
+    }
+
+    #[test]
+    fn a_target_gets_the_default_port_when_it_names_none() {
+        assert_eq!(target_address("192.168.1.24"), "192.168.1.24:53317");
+        assert_eq!(target_address("192.168.1.24:53317"), "192.168.1.24:53317");
+        assert_eq!(target_address("  phone.local  "), "phone.local:53317");
+        // A trailing slash from a pasted URL does not become part of the host.
+        assert_eq!(target_address("10.0.0.5:8080/"), "10.0.0.5:8080");
+        // An IPv6 literal gets brackets, which is what a URL needs.
+        assert_eq!(target_address("fd00::1"), "[fd00::1]:53317");
+        assert_eq!(target_address("[fd00::1]:53317"), "[fd00::1]:53317");
+    }
+
+    #[test]
+    fn the_endpoint_is_http_and_names_the_route() {
+        // The sender says http because the receiver it talks to speaks http;
+        // a device that only offers https fails with a TLS error, not silently.
+        assert_eq!(
+            endpoint("192.168.1.24", "/api/localsend/v2/prepare-upload"),
+            "http://192.168.1.24:53317/api/localsend/v2/prepare-upload"
+        );
+    }
+
+    #[test]
+    fn prepare_declares_every_file_with_a_hash() {
+        let payload = prepare_payload(&[
+            ("a.jpg".to_string(), 1234, "aa".repeat(32)),
+            ("b.pdf".to_string(), 99, "bb".repeat(32)),
+        ]);
+        let files = payload["files"].as_object().expect("files");
+        assert_eq!(files.len(), 2);
+        for (id, file) in files {
+            assert_eq!(file["id"], json!(id));
+            assert_eq!(file["size"].as_u64().unwrap_or(0) > 0, true);
+            assert_eq!(file["sha256"].as_str().unwrap_or("").len(), 64);
+        }
+        // The sender declares itself as http here too: no pretending.
+        assert_eq!(payload["info"]["protocol"], json!("http"));
     }
 
     #[test]
