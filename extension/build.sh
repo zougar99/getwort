@@ -80,6 +80,27 @@ manifest.browser_specific_settings = {
 fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
 NODE
 
+# ------------------------------------------------------------------- guards
+# The failure this prevents is invisible: a Firefox build that still carries
+# `background.service_worker` loads happily and then does nothing at all — no
+# interception, no badge, no error. Fail the build instead of shipping it.
+node - "$dist/chrome/manifest.json" "$dist/firefox/manifest.json" <<'NODE'
+const fs = require('fs');
+const chrome = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const firefox = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const bad = [];
+if (!chrome.background || !chrome.background.service_worker) bad.push('chrome build has no background.service_worker');
+if (chrome.background && chrome.background.scripts) bad.push('chrome build carries background.scripts');
+if (!firefox.background || !Array.isArray(firefox.background.scripts)) bad.push('firefox build has no background.scripts');
+if (firefox.background && firefox.background.service_worker) bad.push('firefox build carries background.service_worker — it would load and never run');
+if (!firefox.permissions.includes('webRequestBlocking')) bad.push('firefox build cannot block a request before it starts');
+if (bad.length) {
+  console.error('manifest guard failed:\n  ' + bad.join('\n  '));
+  process.exit(1);
+}
+console.log('manifests: chrome=service_worker, firefox=scripts+webRequestBlocking');
+NODE
+
 # ------------------------------------------------------------------------- zip
 (cd "$dist/chrome"  && zip -qr "../GetWort-$version-chrome.zip"  .)
 (cd "$dist/firefox" && zip -qr "../GetWort-$version-firefox.zip" .)

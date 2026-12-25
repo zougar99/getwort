@@ -55,6 +55,37 @@ On Linux the Firefox path is `~/.mozilla/native-messaging-hosts/`; on macOS it i
 a registry key under
 `HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host`.
 
+## 1b. Load the *right* folder — the mistake that looks like "the extension is dead"
+
+`extension/manifest.json` is the Chromium source: it declares
+`background.service_worker`. **Firefox never runs a service worker.** A build with
+that key loads without an error, shows its icon, opens its popup — and does
+nothing at all: no interception, no badge, no native host. Every download simply
+goes to Firefox.
+
+So the folder to load is `extension/dist/firefox` (written by `build.sh`, which
+swaps `background.service_worker` for `background.scripts` and adds
+`webRequestBlocking`). `build.sh` now fails when either manifest is wrong instead
+of shipping it:
+
+```console
+$ cd extension && ./build.sh
+manifests: chrome=service_worker, firefox=scripts+webRequestBlocking
+```
+
+From this build on, the popup cannot lie about it either: silence from the
+background is reported as *"this build's background did not start"*, not as
+"engine not found". `welcome.html` (opens itself once on install) shows the five
+links in order and the first one broken:
+
+| # | Link | Red means |
+|---|------|-----------|
+| 1 | Background | the Chromium build is loaded in Firefox |
+| 2 | Site access | the `<all_urls>` grant was never given |
+| 3 | App | the engine is not running, or answers 401 (unpaired) |
+| 4 | Capture | take-over is switched off |
+| 5 | Download hook | neither `webRequest` blocking nor `downloads.onCreated` exists |
+
 ## 2. Load the add-on
 
 ```console

@@ -1784,6 +1784,27 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
   });
 });
 
+// The one moment a user has no idea whether any of this works is right after
+// loading the add-on. So the checks open themselves once, in a tab, instead of
+// waiting for the first download to fail silently.
+try {
+  chrome.runtime.onInstalled.addListener((details) => {
+    if (details && details.reason !== 'install') return;
+    void (async () => {
+      const { welcomeSeen } = await chrome.storage.local.get({ welcomeSeen: false });
+      if (welcomeSeen) return;
+      await chrome.storage.local.set({ welcomeSeen: true });
+      try {
+        await chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
+      } catch {
+        /* no tabs permission on this profile: the popup links to it instead */
+      }
+    })();
+  });
+} catch {
+  /* an older browser without runtime.onInstalled */
+}
+
 // Chromium-only API (Firefox has no equivalent, hence the property lookup rather
 // than a static member access — the AMO linter flags the latter as unsupported).
 const filenameHook = chrome.downloads['onDeterminingFilename'];
@@ -2076,6 +2097,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // "It just downloaded in the browser" — this is the answer to why.
           lastFailure: lastCaptureFailure,
           lastCapture: recentCaptures[0] || null,
+          // The two facts the popup needs to name the *first* broken link rather
+          // than guessing: is capture switched on, and does this browser give us
+          // a download hook at all.
+          captureMode: (await chrome.storage.local.get({ captureMode: 'none' })).captureMode,
+          takeover: cachedSettings.takeover !== false,
         });
         return;
       }
