@@ -559,6 +559,19 @@ async function firefoxCase() {
     const start = engine.log.find((entry) => entry.method === 'POST' && /\/action$/.test(entry.url));
     eq(Boolean(start), true, '"Download now" in the window starts the row');
   }
+  // the diagnosis the interface shows instead of a console
+  if (onMessage) {
+    const diag = await new Promise((resolve) =>
+      onMessage({ type: 'diagnostics' }, { id: 'getwort-test-extension' }, resolve),
+    );
+    eq(diag && diag.firefox, true, 'diagnosis says Firefox');
+    eq(diag && diag.mode, 'blocking', 'and names the path it is using');
+    eq(
+      diag && diag.lastDecision ? diag.lastDecision.outcome : null,
+      'cancelled',
+      'and remembers the last decision',
+    );
+  }
   engine.server.close();
 }
 

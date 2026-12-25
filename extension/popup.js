@@ -25,6 +25,38 @@ async function activeTab() {
   return tab;
 }
 
+/**
+ * Firefox MV3 hands out site access as a grant, not as part of installing. Until
+ * it is given, `webRequest` and the content scripts see nothing — so say it here
+ * rather than letting a download quietly go to the browser.
+ */
+async function checkHostAccess() {
+  const row = $('host-row');
+  if (!row) return;
+  let allowed = true;
+  try {
+    if (chrome.permissions && chrome.permissions.contains) {
+      allowed = Boolean(await chrome.permissions.contains({ origins: ['<all_urls>'] }));
+    }
+  } catch {
+    allowed = true;
+  }
+  row.hidden = allowed;
+  const button = $('grant-host');
+  if (button && !button.dataset.wired) {
+    button.dataset.wired = '1';
+    button.addEventListener('click', async () => {
+      try {
+        const granted = await chrome.permissions.request({ origins: ['<all_urls>'] });
+        if (granted) row.hidden = true;
+        else say('still not granted — about:addons → GetWort → Permissions');
+      } catch {
+        say('this browser will not ask from here — use about:addons → Permissions');
+      }
+    });
+  }
+}
+
 async function refresh() {
   const result = await send({ type: 'status' });
   if (!result || !result.ok) {
@@ -184,6 +216,7 @@ async function init() {
   if (online) void refreshRecent();
 
   void refreshCapture();
+  void checkHostAccess();
   if (tab && tab.url && /^https?:/i.test(tab.url)) {
     $('url').value = tab.url;
     if (tab.id) {
