@@ -101,12 +101,14 @@ CI, no reproducible-build flag; two runs would differ. Do not publish a claim th
 
 | Source | Version |
 |---|---|
-| `Cargo.toml` workspace · `tauri.conf.json` · `web/package.json` | **1.6.0** |
-| `extension/manifest.json` (and both archives) | **2.2.0** |
+| `Cargo.toml` workspace · `tauri.conf.json` · `web/package.json` · `extension/manifest.json` | **1.6.0** |
 
-Prism has one version (`1.4.4`) and stamps the extension from `package.json` inside `build.mjs`.
-GetWort should do the same in `build.sh` — the artifact names currently advertise the mismatch
-(`GetWort_1.6.0_x64_en-US.msi` next to `GetWort-2.2.0-chrome.zip`).
+**Resolved.** This table used to read 1.6.0 for the desktop and 2.2.0 for the extension, and the
+artifact names advertised the mismatch (`GetWort_1.6.0_x64_en-US.msi` next to
+`GetWort-2.2.0-chrome.zip`). `scripts/check-version.py` now fails the build unless every copy —
+including the `getwort-*` entries in `Cargo.lock` and the archive names in `extension/dist` —
+agrees with `Cargo.toml`, and `--set` changes them together. Which number a release carries is
+still a release decision (#45); having two of them at once is no longer possible.
 
 ---
 
@@ -130,7 +132,11 @@ A green build is not a release. Before any `v*` tag or attachment — and the ta
 
 ## 7. What the next build should change
 
-1. **Stamp one version** through `build.sh`, `tauri.conf.json` and the artifact names.
+1. ~~**Stamp one version** through `build.sh`, `tauri.conf.json` and the artifact names.~~
+   **Done** — `scripts/check-version.py` (commit `0530146`, CI step "One version, or no build"):
+   `Cargo.toml` is the source and the extension, the Tauri config, `package.json`, `Cargo.lock` and
+   the archive names are checked against it. The extension is 1.6.0 like everything else;
+   `--set X.Y.Z` rewrites every copy at once. See §5.
 2. **Add macOS to the release matrix** (or delete the targets from `tauri.conf.json` so the intent and
    the CI agree).
 3. **Bundle the licences**: `LICENSE` + a generated `THIRD_PARTY.md` inside each installer and each
