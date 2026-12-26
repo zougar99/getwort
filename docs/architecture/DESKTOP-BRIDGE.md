@@ -108,6 +108,19 @@ display, no browser and no Windows host, so "Tested" means a unit test in CI and
   app can show it. This is a real, named gap — not an oversight: the UI should
   open external links through the OS browser, and that call is not verified.
 
+## The trade-off in `withGlobalTauri`
+
+Turning the Tauri global on gives the page an IPC surface it did not have before;
+before this change `window.__TAURI__` was absent, so `pairing_secrets` was
+unreachable *and* nothing else was either. That is a real widening, and the reason
+it is acceptable is the guard above: IPC is reachable only from a document the
+webview may load, and the webview may load only the engine. If the guard were
+removed, this flag would have to go with it — they are one decision, not two.
+
+The alternative — keep IPC off and let the init script's values go stale after a
+token rotation — was rejected because a stale token means a UI that silently 401s
+until the app restarts, which is the class of bug this stage exists to remove.
+
 ## What is deliberately not changed
 
 `src-tauri/tauri.conf.json` still has `"csp": null`. A Content-Security-Policy is
