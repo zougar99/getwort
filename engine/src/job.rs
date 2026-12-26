@@ -678,6 +678,9 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     let finished = shared.get(id).unwrap_or_else(|| record.clone());
     shared.record_finished(&finished);
     shared.deliver_webhook("finished", &finished);
+    // Antivirus hook (Prism §M9): detached, and it only ever writes a verdict —
+    // the file is already complete and is never touched (see `antivirus.rs`).
+    crate::antivirus::dispatch(shared, &finished);
 
     // File DNA: remember what this file *is*, then let the AutoPilot pipelines
     // take over (each on its own thread, so a slow step cannot hold the queue).
@@ -1434,6 +1437,7 @@ mod tests {
             manual_start: None,
             auto_named: None,
             note: None,
+            scan: None,
             needs_target: false,
             segments,
         }

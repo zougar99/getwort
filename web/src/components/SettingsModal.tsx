@@ -896,6 +896,48 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 </div>
 
                 <div className="settings-card">
+                  <div className="card-title">Antivirus</div>
+                  <Row
+                    title="Scan finished files"
+                    description="Runs an external scanner on the file once it is complete. Nothing is deleted and nothing is uploaded — an infected verdict is recorded on the row and the file is left for you to decide about."
+                  >
+                    <Switch
+                      checked={Boolean(settings.scanOnComplete)}
+                      onChange={(value) => change({ scanOnComplete: value })}
+                      label="Scan finished files"
+                    />
+                  </Row>
+                  <div className="card-field">
+                    <span className="field-label">Scanner command</span>
+                    <input
+                      className="input mono"
+                      placeholder="leave empty: Windows Defender, or clamscan on PATH"
+                      spellCheck={false}
+                      value={settings.scanCommand ?? ''}
+                      aria-label="Scanner command"
+                      onChange={(event) => change({ scanCommand: event.target.value })}
+                    />
+                    <small className="hint-text">
+                      <b>{'{file}'}</b> is replaced by the path; with no placeholder the path is
+                      appended. Exit codes: 0 clean, 1 infected (ClamAV), 2 infected on{' '}
+                      <b>MpCmdRun.exe</b> — anything else is recorded as a scan error, never as
+                      clean.
+                    </small>
+                  </div>
+                  <div className="card-field">
+                    <span className="field-label">Only these extensions</span>
+                    <input
+                      className="input mono"
+                      placeholder=".exe, .zip, .msi — empty scans everything"
+                      spellCheck={false}
+                      value={settings.scanExtensions ?? ''}
+                      aria-label="Extensions to scan"
+                      onChange={(event) => change({ scanExtensions: event.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-card">
                   <div className="card-title">Reliability</div>
                   <Row
                     title="Retries per download"

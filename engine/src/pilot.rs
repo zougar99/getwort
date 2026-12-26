@@ -487,6 +487,7 @@ mod tests {
             manual_start: None,
             auto_named: None,
             note: None,
+            scan: None,
             needs_target: false,
             segments: Vec::new(),
         }

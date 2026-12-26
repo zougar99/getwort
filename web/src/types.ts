@@ -56,10 +56,22 @@ export interface Download {
   autoNamed?: boolean;
   /** Note typed in the save dialog. */
   note?: string;
+  /** Antivirus verdict for the finished file, when scanning is on. */
+  scan?: ScanVerdict;
   /** Waiting for the save dialog: a link the extension captured, going nowhere yet. */
   needsTarget?: boolean;
   segments: Segment[];
 }
+
+/**
+ * The antivirus verdict for a finished file (Prism §M9). `result` is the
+ * discriminator the engine writes; `detail` only exists for the two that carry it.
+ */
+export type ScanVerdict =
+  | { result: 'clean' }
+  | { result: 'infected'; detail: string }
+  | { result: 'error'; detail: string }
+  | { result: 'skipped' };
 
 export interface Settings {
   downloadDir: string;
@@ -126,6 +138,12 @@ export interface Settings {
    * the live value instead.
    */
   pairingCode?: string;
+  /** Scan finished files with an external antivirus scanner. */
+  scanOnComplete?: boolean;
+  /** The scanner command; empty means "use what the OS has". */
+  scanCommand?: string;
+  /** Comma-separated extensions to scan; empty scans everything. */
+  scanExtensions?: string;
   /**
    * Unix ms when the pairing code stops working (0 or absent = no window open).
    * The engine hands out a ten-minute window and replaces the code on success.

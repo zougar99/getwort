@@ -66,6 +66,31 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
               <span style={{ color: 'var(--success)' }}>Checksum verified</span>
             </>
           ) : null}
+          {download.scan && download.scan.result !== 'skipped' ? (
+            <>
+              <i className="sep" />
+              <span
+                className="scan-verdict"
+                style={{
+                  color:
+                    download.scan.result === 'infected'
+                      ? 'var(--danger, #e5534b)'
+                      : download.scan.result === 'error'
+                        ? 'var(--warning, #d29922)'
+                        : 'var(--success)',
+                }}
+                title={
+                  'detail' in download.scan ? download.scan.detail : 'Scanned on completion'
+                }
+              >
+                {download.scan.result === 'infected'
+                  ? 'Scanner found a threat'
+                  : download.scan.result === 'error'
+                    ? 'Scan failed'
+                    : 'Scanned clean'}
+              </span>
+            </>
+          ) : null}
         </>
       );
     }

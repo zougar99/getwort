@@ -152,6 +152,36 @@ pub struct Rule {
     pub connections: Option<u32>,
 }
 
+/// The outcome of scanning a finished file (Prism §M9).
+///
+/// Serialised with a `result` tag so the UI can switch on it without guessing:
+/// `{ "result": "infected", "detail": "…" }`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "lowercase")]
+pub enum ScanVerdict {
+    /// The scanner said the file is fine.
+    Clean,
+    /// The scanner named a threat. The file is **not** deleted: the user decides.
+    Infected { detail: String },
+    /// No scanner, a crashed scanner, or an exit code we cannot read. The file is
+    /// left exactly where it is and the row says why.
+    Error { detail: String },
+    /// Switched off, or this file type is excluded from scanning.
+    Skipped,
+}
+
+impl ScanVerdict {
+    /// One word for a log line or a badge.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ScanVerdict::Clean => "clean",
+            ScanVerdict::Infected { .. } => "infected",
+            ScanVerdict::Error { .. } => "error",
+            ScanVerdict::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
@@ -212,6 +242,9 @@ pub struct Download {
     /// Free-form note the user typed in the save dialog ("shown in the list").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Antivirus verdict for the finished file, when scanning is on (Prism §M9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanVerdict>,
     /// A captured link waiting for the user to say where it should go. It sits
     /// Paused; `POST /api/downloads/:id/target` clears this and starts it.
     #[serde(default)]
@@ -328,6 +361,16 @@ pub struct Settings {
     /// When set, every /api call needs `Authorization: Bearer <token>`.
     #[serde(default)]
     pub api_token: String,
+    /// Scan finished files with an external antivirus scanner (Prism §M9).
+    #[serde(default)]
+    pub scan_on_complete: bool,
+    /// The scanner command. `{file}` is replaced by the path; empty means "use
+    /// what the OS has" — Windows Defender, or `clamscan` from `PATH`.
+    #[serde(default)]
+    pub scan_command: String,
+    /// Comma-separated extensions to scan (`.exe, .zip`). Empty scans everything.
+    #[serde(default)]
+    pub scan_extensions: String,
     /// Short code the browser extension trades for the API token (`/api/pair`).
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
@@ -422,6 +465,9 @@ impl Default for Settings {
             sound_on_add: false,
             watchers: Vec::new(),
             api_token: String::new(),
+            scan_on_complete: false,
+            scan_command: String::new(),
+            scan_extensions: String::new(),
             pairing_code: String::new(),
             pairing_expires_at: 0,
             yt_dlp_bin: String::new(),

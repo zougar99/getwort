@@ -987,3 +987,88 @@ async fn too_many_wrong_pair_codes_are_refused() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Prism §M9: a finished file is scanned by an external command, the verdict lands
+/// on the row, and nothing is deleted — not even when the scanner says "infected".
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_file_is_scanned_and_its_verdict_kept() {
+    let root = work_dir("antivirus");
+    let server = engine(&root).await;
+    let source = spawn_source(payload(4096), true).await;
+
+    // A stub scanner: `sh -c 'exit N'` with the file appended, so the same code
+    // path a real ClamAV or Defender command takes is exercised.
+    server.shared.update_settings(&json!({
+        "scanOnComplete": true,
+        "scanCommand": "sh -c 'echo scanned $0; exit 0'",
+        "downloadDir": root.join("files").to_string_lossy(),
+    }));
+
+    let record = add_download(&server.shared, source.clone(), &root, 4, None);
+    assert!(
+        wait_for(&server.shared, &record.id, Status::Completed).await,
+        "the download should finish"
+    );
+    assert!(
+        wait_until(|| server.shared.get(&record.id).and_then(|d| d.scan).is_some()).await,
+        "the scanner should have run"
+    );
+    let scanned = server.shared.get(&record.id).expect("row");
+    assert_eq!(
+        scanned.scan,
+        Some(getwort_engine::types::ScanVerdict::Clean),
+        "the stub exited 0, so the file is clean"
+    );
+    assert!(
+        std::path::Path::new(&scanned.file_path).is_file(),
+        "a clean verdict leaves the file alone"
+    );
+
+    // Now a scanner that finds something: exit 1 is ClamAV's "infected".
+    server.shared.update_settings(&json!({
+        "scanCommand": "sh -c 'echo FOUND; exit 1'",
+    }));
+    let second = add_download(&server.shared, source.clone(), &root, 4, None);
+    assert!(wait_for(&server.shared, &second.id, Status::Completed).await);
+    assert!(
+        wait_until(|| server.shared.get(&second.id).and_then(|d| d.scan).is_some()).await,
+        "the scanner should have run"
+    );
+    let flagged = server.shared.get(&second.id).expect("row");
+    match flagged.scan {
+        Some(getwort_engine::types::ScanVerdict::Infected { ref detail }) => {
+            assert!(detail.contains("FOUND"), "the scanner's words are kept: {detail}");
+        }
+        other => panic!("expected an infected verdict, got {other:?}"),
+    }
+    assert!(
+        std::path::Path::new(&flagged.file_path).is_file(),
+        "an infected verdict must not delete the user's file"
+    );
+    assert_eq!(
+        flagged.status,
+        Status::Completed,
+        "the download itself stays completed; the verdict is a separate fact"
+    );
+
+    // And a scanner that cannot run: an error on the row, the file untouched.
+    server.shared.update_settings(&json!({
+        "scanCommand": "no-such-scanner-anywhere --scan",
+    }));
+    let third = add_download(&server.shared, source, &root, 4, None);
+    assert!(wait_for(&server.shared, &third.id, Status::Completed).await);
+    assert!(
+        wait_until(|| server.shared.get(&third.id).and_then(|d| d.scan).is_some()).await,
+        "the hook should record the failure too"
+    );
+    let broken = server.shared.get(&third.id).expect("row");
+    assert!(
+        matches!(broken.scan, Some(getwort_engine::types::ScanVerdict::Error { .. })),
+        "a missing scanner is never read as a clean file: {:?}",
+        broken.scan
+    );
+    assert!(std::path::Path::new(&broken.file_path).is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

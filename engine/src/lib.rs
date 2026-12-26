@@ -8,6 +8,7 @@
 //! Run it standalone with `cargo run -p getwort-engine` (default port 5178).
 
 pub mod aes;
+pub mod antivirus;
 pub mod api;
 pub mod config;
 pub mod dash;

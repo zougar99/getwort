@@ -648,6 +648,7 @@ impl Shared {
             manual_start: Some(!input.start),
             auto_named: Some(auto_named),
             note: None,
+            scan: None,
             needs_target: false,
             segments: Vec::new(),
         };
@@ -1206,6 +1207,15 @@ impl Shared {
         }
         if let Some(value) = patch.get("inboxDir").and_then(|value| value.as_str()) {
             settings.inbox_dir = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("scanOnComplete").and_then(|value| value.as_bool()) {
+            settings.scan_on_complete = value;
+        }
+        if let Some(value) = patch.get("scanCommand").and_then(|value| value.as_str()) {
+            settings.scan_command = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("scanExtensions").and_then(|value| value.as_str()) {
+            settings.scan_extensions = value.trim().to_string();
         }
         if let Some(value) = patch.get("webhookUrl").and_then(|value| value.as_str()) {
             settings.webhook_url = value.trim().to_string();
