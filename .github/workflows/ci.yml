@@ -163,6 +163,11 @@ jobs:
         # diagnose.js is pure, so this is the real function the popup and the
         # checks page call - 14 cases, including the order of the causes.
         run: node extension/test/diagnose.test.mjs 2>&1 | tee -a build.log
+      - name: 1.6.0 must not have lowered compatibility
+        # 24 cases: the 1.3.1 permissions and hosts are still granted, every added
+        # privilege is declared by name, the native host name matches the engine's,
+        # and every /api path the extension calls is still a route.
+        run: node extension/test/compat.test.mjs 2>&1 | tee -a build.log
       - name: Build both archives
         run: ./extension/build.sh 2>&1 | tee build.log
       - name: Lint the Firefox build (manifest + API use)
