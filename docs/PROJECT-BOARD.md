@@ -2,7 +2,7 @@
 
 **Generated** by `scripts/project-board.py` from the repository's issues. Do not edit by hand: re-run it.
 
-**Repository:** zougar99/getwort · **issues:** 30 (22 open) · **branch:** `arena/8bc443ee-getwort`
+**Repository:** zougar99/getwort · **issues:** 30 (21 open) · **branch:** `arena/8bc443ee-getwort`
 
 > A GitHub Projects v2 board could not be created from this session: every
 > `createProjectV2` call returns `FORBIDDEN: Resource not accessible by integration`
@@ -32,7 +32,6 @@
 | #53 | P7 — make the token the default, with the four-client matrix green | open | v1.7 — Security gate (P1-P7) | p:critical stage:10-security verification:blocked |
 | #54 | Feature parity tracker — 56 capabilities against Prism | open | v2.1 — Prism parity | p:medium stage:8-parity verification:implemented |
 | #55 | Parity gap — FTP downloads (Prism §E11) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
-| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #57 | Parity gap — site extraction / yt-dlp-class resolver (Prism §M10) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
 | #58 | Wire mux.rs to a UI path (Prism §M3) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #59 | LAN transfer: TLS before it is wired (Prism §M7, decision O-2) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
@@ -50,6 +49,7 @@
 | #50 | P4 — extension token TTL ≤ 30 days + re-pair path | closed | v1.7 — Security gate (P1-P7) | component:extension p:high stage:10-security stage:5-extension-backend verification:implemented |
 | #51 | P5 — desktop obtains its token over IPC instead of window.prompt + localStorage | closed | v1.7 — Security gate (P1-P7) | component:desktop p:high stage:10-security stage:7-communication verification:implemented |
 | #52 | P6 — CLI / MCP token from a 0600 file, env as the override | closed | v1.7 — Security gate (P1-P7) | component:engine p:medium stage:10-security verification:implemented |
+| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | closed | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #62 | Process — one version across Cargo, tauri, web and extension | closed | v2.1 — Prism parity | component:build p:medium stage:8-parity verification:blocked |
 
 
@@ -99,7 +99,7 @@
 |---|---|---|---|---|
 | #37 | Stage 4 — Desktop app: static window, window state, single-instance focus, OS notifications | open | v2.1 — Prism parity | component:desktop p:medium stage:4-desktop verification:implemented |
 | #51 | P5 — desktop obtains its token over IPC instead of window.prompt + localStorage | closed | v1.7 — Security gate (P1-P7) | component:desktop p:high stage:10-security stage:7-communication verification:implemented |
-| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
+| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | closed | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #58 | Wire mux.rs to a UI path (Prism §M3) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 
 
@@ -118,7 +118,7 @@
 | #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | closed | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
 | #52 | P6 — CLI / MCP token from a 0600 file, env as the override | closed | v1.7 — Security gate (P1-P7) | component:engine p:medium stage:10-security verification:implemented |
 | #55 | Parity gap — FTP downloads (Prism §E11) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
-| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
+| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | closed | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #57 | Parity gap — site extraction / yt-dlp-class resolver (Prism §M10) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
 | #58 | Wire mux.rs to a UI path (Prism §M3) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #59 | LAN transfer: TLS before it is wired (Prism §M7, decision O-2) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
@@ -144,7 +144,7 @@
 | #45 | Stage 12 — Release gate: signing, licences, checksums, one version | open | v2.1 — Prism parity | component:build p:high stage:12-release verification:blocked |
 | #53 | P7 — make the token the default, with the four-client matrix green | open | v1.7 — Security gate (P1-P7) | p:critical stage:10-security verification:blocked |
 | #55 | Parity gap — FTP downloads (Prism §E11) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
-| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
+| #56 | Parity gap — antivirus hook on finished files (Prism §M9) | closed | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #57 | Parity gap — site extraction / yt-dlp-class resolver (Prism §M10) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
 | #58 | Wire mux.rs to a UI path (Prism §M3) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
 | #59 | LAN transfer: TLS before it is wired (Prism §M7, decision O-2) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
