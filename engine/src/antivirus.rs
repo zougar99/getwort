@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(split_args(r#""a b"  "#), vec!["a b"]);
         // An explicitly quoted empty string is a token, because a command may need
         // to be handed one.
-        assert_eq!(split_args(r##), vec![]);
+        assert_eq!(split_args(r#""""#), vec![""]);
         assert_eq!(split_args("   "), Vec::<String>::new());
         assert_eq!(split_args("clamscan"), vec!["clamscan"]);
     }
