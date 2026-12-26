@@ -1,0 +1,111 @@
+# Feature & Behaviour Parity Matrix
+
+**Read with:** `PRISM-COMPARISON.md` (architectures) and `ROOT-CAUSE-ANALYSIS.md` (why the gaps exist).
+**Legend:** `IMP` implemented · `CON` connected to a caller · `TST` a test asserts it · `RT` runtime-verified ·
+`BRK` broken · `BLK` blocked · `UNK` unknown.
+Nothing in the Prism column is `RT`: Prism was read, not run (no `cargo` here). Nothing in the
+GetWort `RT` column exists either — the desktop has never been run in this environment. That is not
+a soft caveat; it is the largest single gap in this audit and it is repeated in every row.
+
+---
+
+## 1. Engine — getting bytes
+
+| # | Capability | Prism (source) | GetWort (source) | GetWort status | Gap |
+|---|---|---|---|---|---|
+| E1 | Multi-connection segmented download | `crates/prism-engine/src/segmented/{supervisor,table,worker,writer}.rs` | `engine/src/job.rs` (`plan_segments`, workers claim/steal) | IMP · CON · TST (13 integration) | none functional |
+| E2 | Dynamic segment stealing | `segmented/supervisor.rs` | `job.rs` `workers_claim_then_steal_the_largest_tail` | IMP · TST | none |
+| E3 | Resume after restart | `resume.rs`, `parts.rs` | `job.rs` + `store.rs` checkpoint (`a_checkpoint_only_resumes_the_playlist_it_belongs_to`) | IMP · TST | none |
+| E4 | Range probe / unknown size | `http/fetcher.rs` | `probe.rs`, `plans_one_segment_for_unknown_size` | IMP · TST | none |
+| E5 | Retry with backoff | `backoff.rs` | retry in `job.rs`/`manager.rs` (no dedicated backoff module) | IMP · partially TST | Prism's backoff is a tested unit; GetWort's is inline |
+| E6 | Per-host connection limits | `hostlimits.rs` | `hosts.rs` (learned caps, parked hosts) | IMP · TST | GetWort *learns* a cap and stores it — a GetWort improvement |
+| E7 | Speed limiter (global + per download) | `limiter.rs`, `speed.rs` | `net.rs` `SpeedLimiter`, `a_per_download_limit_throttles_only_that_download` | IMP · TST | none |
+| E8 | Proxy | reqwest `system-proxy` | `settings.proxy` → rebuilt `Client` (`manager.rs`, `lib.rs`) | IMP · CON | GetWort is explicit-only (no system auto-detect) |
+| E9 | HTTP auth to servers | `http/auth.rs` | headers pass-through (`types.rs` headers), HF token | IMP · partial | no digest/NTLM |
+| E10 | Cookies / Referer carried from the browser | `capture.ts` + `cookies-correlator.test.ts` | `extension/background.js:385-467` remembers Cookie/Referer per URL | IMP · CON · TST (extension) | GetWort stores them for 60 s in memory only |
+| E11 | **FTP** | `ftp.rs` (whole module) | — | **MISSING** | real capability gap |
+| E12 | Checksum verification | `checksum.rs` (sha2/sha1/md5) | `job.rs` + `dna.rs` (expected hash) | IMP · TST | none |
+| E13 | Duplicate detection | `db.rs` (unique rows) | `dna.rs` fingerprint + `manager.rs` refuse | IMP · TST | different mechanism, same outcome |
+| E14 | Filename sanitising / Content-Disposition | `filename.rs`, `encoding.rs` | `util.rs`, `job.rs` | IMP · TST | Prism has RFC 5987 tests; GetWort's parsing is thinner |
+| E15 | Disk space / allocation guard | `storage.rs`, `zone.rs` | `manager.rs` disk guard (`disk_ok`, `disk_warned_at`) | IMP · TST | none |
+| E16 | Site/zone policy (per-site limits) | `site.rs`, `zone.rs` | `rules.rs`-equivalent inside `manager.rs` + UI Rules section | IMP · CON | Prism's is a module, GetWort's is fields |
+
+## 2. Media, video, torrent, LAN
+
+| # | Capability | Prism | GetWort | GetWort status | Gap |
+|---|---|---|---|---|---|
+| M1 | HLS | `media/hls.rs` | `job.rs` media playlist (`media_playlist_resolves_segments_keys_and_sequence`) | IMP · TST | none |
+| M2 | DASH | `media/dash.rs` | `dash.rs` (`picks_the_biggest_rendition_and_numbers_segments`) | IMP · TST | none |
+| M3 | Remux to one container | `media/remux.rs` (`prism-video` 16,292 lines) | `mux.rs` (arguments never re-encode) | IMP · TST · **not wired to UI** | GetWort's mux has **zero call sites in `web/src`** — `IMP` but not `CON` |
+| M4 | DRM refusal | `media/limits.rs` | `dash.rs` `drm_manifests_are_refused` | IMP · TST | none |
+| M5 | Video button on pages | `content/video-button.ts` (178-line `video.ts` background) | `extension/media.js` (505 lines) + `showVideoButton` setting | IMP · CON · TST | none |
+| M6 | Torrent | `crates/prism-torrent` (Rust, 1,997) | `torrent.rs` + Node sidecar `sidecar/torrent.mjs` | IMP · **CON?** | GetWort needs Node at runtime for magnets — Prism does not |
+| M7 | LAN transfer | `crates/prism-send` (5,314) | `localsend.rs` (plain HTTP, PIN in query) | IMP · **BLK** (no TLS, zero UI call sites, decision O-2) | Prism ships it; GetWort must not until TLS |
+| M8 | Archive extraction | `archive.rs`, `zipdir.rs` | `pilot.rs` `a_real_zip_extracts_next_to_itself` | IMP · TST | none |
+| M9 | Antivirus scan of finished files | `antivirus.rs` | — | **MISSING** | capability gap (uses OS scanner on Windows) |
+| M10 | Site extraction (YouTube et al.) | yt-dlp integration + a native YouTube resolver (`crates/prism-core/src/manager/capture.rs:1040-1062,1957`) | — | **MISSING** | GetWort has no extractor at all; `pilot.rs` pipelines are a different thing |
+
+## 3. app ↔ extension plumbing
+
+| # | Capability | Prism | GetWort | GetWort status | Gap |
+|---|---|---|---|---|---|
+| P1 | Native messaging bridge | `crates/prism-native-host` (separate crate, 5,059) | `engine/src/native.rs` inside the server binary | IMP · CON · TST (13 native tests) | same idea, different home |
+| P2 | Host registered **by the installer** | `packaging/windows/native-host.wxs`, `installer-hooks.nsh`, `linux/postinst.sh`, `macos/…` | CLI `getwort-server --install-native-host <id>` + in-app repair route | IMP · CON | **the step a user can miss** |
+| P3 | Port discovery | `ipc.json` + health challenge | `ipc.json` + 20-port scan (`PORT_FIRST 5178`) | IMP · CON · TST | scan is a fallback Prism does not need |
+| P4 | Bearer token | 256-bit, owner-only file, constant-time, HMAC challenge | optional, `/api/state` leaks it, query accepted, `==` compare | IMP · CON · TST (P1 gate only) | **Stage 2A S1–S6** |
+| P5 | **Local REST API (49 routes)** | — (message API only) | `engine/src/api.rs` 49 routes | IMP · CON | GetWort-only; it is also the attack surface |
+| P6 | MCP server for agents | `prism-native-host/src/mcp.rs` | `engine/src/mcp.rs` (stdio JSON-RPC) | IMP · TST (`the_tool_list_is_the_documented_set`) | none |
+| P7 | Pairing | token in file, no user-visible code | 8-char code → token (`api.rs:202-234`) | IMP · CON · TST | GetWort's code never expires (S4) |
+| P8 | Browser download fallback | `capture.ts` "backstop" via `downloads.onCreated` | `background.js` fallback + clickguard | IMP · CON · TST | none |
+
+## 4. Desktop app
+
+| # | Capability | Prism | GetWort | GetWort status | Gap |
+|---|---|---|---|---|---|
+| D1 | Tray + close-to-tray | `app/src-tauri/src/tray.rs`, `main.rs:248-254,402` | `src-tauri/src/main.rs` tray | IMP · CON | none |
+| D2 | Single instance | `tauri-plugin-single-instance` | `engine/src/single.rs` file lock (`instance_lock_tests`) | IMP · TST | none |
+| D3 | Window state restore | `tauri-plugin-window-state` | — (window built at runtime, no restore) | **MISSING** | position/size lost between runs |
+| D4 | Global shortcut | `tauri-plugin-global-shortcut` | — | **MISSING** | small, real |
+| D5 | In-app update | `tauri-plugin-updater`, signed `latest.json`, checkpointed | `/api/update` check only (`api.rs:1053-1070`) | IMP (check) · **no install** | user downloads manually |
+| D6 | Notifications | `tauri-plugin-notification` | Web Notifications API (`web/src/notify.ts`) | IMP · CON | works only while the webview lives |
+| D7 | Autostart | `tauri-plugin-autostart` | `.desktop` / Run key written by `manager.rs` | IMP · TST (`enabling_writes_the_run_key`) | none |
+| D8 | Drag & drop onto the window | `dragged.rs` | web `onDrop` in `App.tsx` | IMP · CON | Prism also fixes network-share drag (`vendor/drag`) |
+| D9 | Clipboard watch | `clipboard.rs` | `manager.rs` clipboard watch + `web/src/clipboard.ts` | IMP · CON | none |
+| D10 | Categories | `categories.rs` + `categories` table | `category_dirs` map in `Settings` | IMP · CON · TST | Prism's is a first-class entity |
+| D11 | Queue scheduling / time windows | `scheduler.rs` + `queues` table | `scheduler` settings fields + `manager.rs` | IMP · CON | Prism's has its own module and table |
+| D12 | Stats | `stats.rs` | `history.rs`, `dash.rs` calendar | IMP · CON · TST | none |
+| D13 | Announcements | `announcements.rs` | — | **MISSING** | minor |
+| D14 | Design system | `design/` + `docs/design-system.md` | `web/src/styles.css` + accent tokens | IMP | Prism's is documented and shared |
+
+## 5. Extension surface
+
+| # | Capability | Prism | GetWort | GetWort status | Gap |
+|---|---|---|---|---|---|
+| X1 | MV3 service worker (Chromium/Edge) | `build.mjs` chromium manifest | `build.sh` chrome manifest | IMP · CON · TST (guard) | none |
+| X2 | Firefox event page + `webRequestBlocking` | `build.mjs` firefox manifest, `strict_min_version 140` | `build.sh` firefox manifest, `128.0` | IMP · CON · TST (guard) | none |
+| X3 | Stable extension identity | `keys/public-key.txt` → `mmcdeiglkbfbicdjboocmhehodogilfl` | `key` inline → `elejdlbdkkmokmoppaegakokkejkkgbb` | IMP · **verified** (derived id == `native.rs` `CHROME_ID`) | none |
+| X4 | Side panel | — | — | — | neither ships it |
+| X5 | Options UI | `options.ts` (native HTML/CSS/TS) | `options.js` (382 lines) | IMP · CON | GetWort's is 1 file |
+| X6 | Per-site rules in the extension | `rules.ts` + `rules.test.ts` | rules live in the app, not the extension | IMP (app-side) | different placement |
+| X7 | Permission set | 9 (`downloads, nativeMessaging, cookies, storage, contextMenus, scripting, webRequest, webNavigation, alarms`) | 12 (+ `activeTab, notifications, tabs`) | IMP — all three are used (`background.js:88,617,983,1100,1751`) | 3 more than Prism needs for the same outcomes |
+| X8 | Bundled + typed | esbuild + TS, 116 files | 9 plain JS files | IMP | no type checking, no module boundaries |
+| X9 | e2e harness | Playwright `mock-app` + `real-app` | — | **MISSING** | the reason GetWort's handoff is only `TST` |
+| X10 | i18n | `_locales` + `i18n.rs` (Rust side) | `i18n.ts` + `extension/i18n.js` | IMP · CON · TST (13) | none |
+
+## 6. Scorecard
+
+| Area | Prism | GetWort | Reading |
+|---|---|---|---|
+| Engine breadth | 8 modules incl. FTP | 6 modules, no FTP | GetWort is behind on breadth, comparable on core transfer |
+| Engine depth | `segmented/` split into 4 files + tests | `job.rs` monolith with tests | same behaviour, worse locality |
+| Persistence | SQLite, 7 tables | one JSON blob | **GetWort's biggest structural debt** |
+| Trust boundary | challenge + owner-only token + CSP + capabilities | optional token, no CSP, no capabilities | **GetWort's biggest security debt** |
+| Extension engineering | TS + bundler + 37 tests + e2e | JS + 4 harnesses | code is fine; process is thin |
+| Desktop integration | 9 Tauri plugins | 1 feature flag | GetWort does less, and needs less |
+| Distribution | installer-registers-host, updater, 7 targets | 7 targets, host installed by CLI, no updater | gap is in *installation*, not in *building* |
+| GetWort-only strengths | — | local REST API, MCP, webhook, HF panel, learned per-host caps, `probe.rs` pre-flight | worth keeping; none of them exist in Prism |
+
+**Count:** 56 capabilities compared. GetWort is missing 7 outright (E11 FTP, M9 antivirus, M10 site extraction,
+D3 window state, D4 global shortcut, D13 announcements, X9 e2e) and has 4 that are implemented but
+not connected or blocked (M3 mux, M7 LAN, D5 update install, P2 host install-by-installer). The
+rest are present on both sides with different internals.
