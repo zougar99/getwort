@@ -2,7 +2,7 @@
 
 **Generated** by `scripts/project-board.py` from the repository's issues. Do not edit by hand: re-run it.
 
-**Repository:** zougar99/getwort · **issues:** 30 (21 open) · **branch:** `arena/8bc443ee-getwort`
+**Repository:** zougar99/getwort · **issues:** 30 (20 open) · **branch:** `arena/8bc443ee-getwort`
 
 > A GitHub Projects v2 board could not be created from this session: every
 > `createProjectV2` call returns `FORBIDDEN: Resource not accessible by integration`
@@ -16,7 +16,6 @@
 
 | # | Title | State | Milestone | Labels |
 |---|---|---|---|---|
-| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | open | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
 | #35 | Stage 2 — Engine: split job.rs, FTP, extractors, mux wiring, torrent without Node | open | v2.1 — Prism parity | component:engine p:high stage:2-engine verification:implemented |
 | #36 | Stage 3 — Native host as its own crate + installer registration | open | v2.0 — Option B — seams | component:build component:engine p:high stage:3-native-host verification:implemented |
 | #37 | Stage 4 — Desktop app: static window, window state, single-instance focus, OS notifications | open | v2.1 — Prism parity | component:desktop p:medium stage:4-desktop verification:implemented |
@@ -43,6 +42,7 @@
 | # | Title | State | Milestone | Labels |
 |---|---|---|---|---|
 | #33 | Stage 0 — comparative audit against Prism (11 documents) | closed | — | component:docs p:high stage:0-audit verification:runtime-verified verification:tested |
+| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | closed | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
 | #46 | P1 — Host/Origin validation (DNS-rebinding gate) | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security verification:tested |
 | #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
 | #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | closed | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
@@ -58,7 +58,7 @@
 | # | Title | State | Milestone | Labels |
 |---|---|---|---|---|
 | #33 | Stage 0 — comparative audit against Prism (11 documents) | closed | — | component:docs p:high stage:0-audit verification:runtime-verified verification:tested |
-| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | open | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
+| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | closed | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
 | #35 | Stage 2 — Engine: split job.rs, FTP, extractors, mux wiring, torrent without Node | open | v2.1 — Prism parity | component:engine p:high stage:2-engine verification:implemented |
 | #36 | Stage 3 — Native host as its own crate + installer registration | open | v2.0 — Option B — seams | component:build component:engine p:high stage:3-native-host verification:implemented |
 | #37 | Stage 4 — Desktop app: static window, window state, single-instance focus, OS notifications | open | v2.1 — Prism parity | component:desktop p:medium stage:4-desktop verification:implemented |
@@ -107,7 +107,7 @@
 
 | # | Title | State | Milestone | Labels |
 |---|---|---|---|---|
-| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | open | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
+| #34 | Stage 1 — Foundation: split api/, extract native host, store trait, one credential channel | closed | v2.0 — Option B — seams | component:engine p:critical stage:1-foundation verification:implemented |
 | #35 | Stage 2 — Engine: split job.rs, FTP, extractors, mux wiring, torrent without Node | open | v2.1 — Prism parity | component:engine p:high stage:2-engine verification:implemented |
 | #36 | Stage 3 — Native host as its own crate + installer registration | open | v2.0 — Option B — seams | component:build component:engine p:high stage:3-native-host verification:implemented |
 | #40 | Stage 7 — Communication + security: P2 redaction, P3 pairing, P4 TTL, P5 shell token, P6 CLI file, P7 default-on | open | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
