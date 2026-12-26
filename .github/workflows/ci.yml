@@ -177,6 +177,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
+      # Publishing the SHA-256 lines as a comment is the point (see the step),
+      # and a token without this cannot write one.
+      pull-requests: write
+      issues: write
     strategy:
       fail-fast: false
       matrix:
