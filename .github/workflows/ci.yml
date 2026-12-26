@@ -261,6 +261,25 @@ jobs:
             e2e.log
             engine.log
           if-no-files-found: warn
+      # The artifact needs a download, and blob storage is not reachable from
+      # everywhere. A comment is: same evidence, readable in a browser.
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '### Browser end-to-end — the built package, a real Chromium, the real host'
+            echo
+            echo '```json'
+            cat extension/test/browser/e2e.json 2>/dev/null || echo '{}'
+            echo '```'
+            echo
+            echo '```'
+            tail -c 4000 e2e.log 2>/dev/null || true
+            echo '```'
+          } > evidence.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -303,9 +322,9 @@ jobs:
         run: |
           .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | Tee-Object -FilePath host.log
           .\target\release\getwort-host.exe --doctor | Tee-Object -FilePath host.log -Append
-          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" /reg:64
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host"
           if ($LASTEXITCODE -ne 0) { throw 'the Chrome registry key was not written' }
-          reg query "HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host" /reg:64
+          reg query "HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host"
           if ($LASTEXITCODE -ne 0) { throw 'the Firefox registry key was not written' }
           $manifest = Get-Content "$env:APPDATA\GetWort\com.getwort.host.json" -Raw | ConvertFrom-Json
           if (-not $manifest.allowed_origins -or -not $manifest.allowed_extensions) {
@@ -395,9 +414,26 @@ jobs:
         shell: pwsh
         run: |
           .\target\release\getwort-host.exe --uninstall-native-host | Tee-Object -FilePath uninstall.log
-          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" /reg:64
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host"
           if ($LASTEXITCODE -eq 0) { throw 'the Chrome key survived the uninstall' }
           if (Test-Path "$env:APPDATA\GetWort\com.getwort.host.json") { throw 'the merged manifest survived the uninstall' }
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Windows runtime — registration, a real download, the token file' | Out-File -FilePath evidence.md -Encoding utf8
+          foreach ($file in 'host.log','download.log','acl.log','uninstall.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -79,11 +79,21 @@ extension/dist/chrome/      → chrome://extensions → Developer mode → Load 
 extension/dist/firefox/     → about:debugging → This Firefox → Load Temporary Add-on
 ```
 
-or build it fresh (needs `node` and `zip`):
+or build it fresh (needs `node` — not `zip`: the archives are written by
+`extension/scripts/zip.mjs`, which sorts entries and pins timestamps so a rebuild
+produces the same bytes):
 
 ```bash
-cd extension && ./build.sh      # → dist/GetWort-1.8.1-{chrome,firefox}.zip
+npm ci                          # once, from the repository root
+npm run build --workspace extension   # → extension/dist/GetWort-<version>-{chrome,firefox}.zip
+# or, the old way, which is now a one-line wrapper:
+cd extension && ./build.sh
 ```
+
+The sources are TypeScript in `extension/src/`: `background.ts` is the MV3 service
+worker (bundled with `lib/transport.ts`, `lib/settings.ts`, `lib/protocol.ts`),
+the pages and content scripts are transpiled beside it, and `dist/{chrome,firefox}`
+are the unpacked packages with their own generated manifests.
 
 Pair the **same generation** of both halves. An old app with a new extension (or
 the reverse) is a protocol mismatch that looks like a bug.
