@@ -420,6 +420,11 @@ impl Shared {
         let downloads = self.downloads.lock().unwrap().clone();
         let all_time = self.all_time();
         store::save(&self.data_dir, &settings, &downloads, all_time);
+        // The CLI and the MCP server read the token from here, not from an
+        // environment variable that every child process inherits (audit S13).
+        // A failure to write it is not worth a log line on every save: the file is
+        // a convenience, and the env override still works without it.
+        let _ = store::save_token(&self.data_dir, &settings.api_token);
         self.save_remembered();
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();

@@ -33,6 +33,64 @@ pub fn state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("state.json")
 }
 
+/// The token file the CLI and the MCP server read (audit S13).
+pub const TOKEN_FILE: &str = "api_token";
+
+pub fn token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TOKEN_FILE)
+}
+
+/// Write — or, for an empty token, remove — the file the CLI authenticates with.
+///
+/// `GETWORT_TOKEN` still works and still wins, but an environment variable leaks
+/// into `ps e`, into every child process and into crash dumps; a 0600 file next
+/// to `state.json` does not. Owner-only on unix, and created with the mode rather
+/// than chmod-ed afterwards, so there is no window in which it is readable.
+pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
+    let path = token_path(data_dir);
+    let token = token.trim();
+    if token.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+    }
+    fs::create_dir_all(data_dir)?;
+    let body = format!("{token}\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        // An existing file keeps its mode, so set it again for the case where the
+        // file was created by an older build.
+        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, body.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Read the token the engine wrote, if there is one.
+pub fn read_token(data_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(token_path(data_dir)).ok()?;
+    let token = text.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
 pub fn load(data_dir: &Path) -> Snapshot {
     let empty = || Snapshot {
         settings: Settings::default(),
@@ -118,6 +176,29 @@ mod tests {
         assert_eq!(snapshot.settings.max_concurrent, 7);
         assert!(snapshot.downloads.is_empty());
         assert_eq!(snapshot.all_time_downloaded, 42);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_token_file_round_trips_and_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("getwort-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(read_token(&dir), None, "nothing written yet");
+        save_token(&dir, "  secret-value\n").expect("write");
+        assert_eq!(read_token(&dir).as_deref(), Some("secret-value"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(token_path(&dir)).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only the owner may read the token");
+        }
+
+        // Clearing the token removes the file rather than leaving an empty one,
+        // so a CLI cannot pick up a blank bearer header.
+        save_token(&dir, "").expect("remove");
+        assert_eq!(read_token(&dir), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -52,13 +52,27 @@ USAGE
 ENV
   GETWORT_PORT   engine port (default 5178)
   GETWORT_HOST   defaults to 127.0.0.1
-  GETWORT_TOKEN  API token, when the engine requires one"
+  GETWORT_TOKEN  API token, when the engine requires one (wins over the file)
+  GETWORT_DATA_DIR  where the engine keeps state.json and api_token"
+}
+
+/// `GETWORT_TOKEN` wins, because that is what the documentation said before the
+/// file existed and what every container sets; the 0600 file the engine writes is
+/// the source when the variable is unset.
+///
+/// The resolution is a pure function so the order can be tested without touching
+/// the process environment of a test binary.
+fn resolve_token(env: Option<String>, file: Option<String>) -> Option<String> {
+    let env = env
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    env.or(file)
 }
 
 fn token() -> Option<String> {
-    std::env::var("GETWORT_TOKEN")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    let from_env = std::env::var("GETWORT_TOKEN").ok();
+    let from_file = getwort_engine::store::read_token(&getwort_engine::config::data_dir());
+    resolve_token(from_env, from_file)
 }
 
 fn base() -> String {
@@ -685,5 +699,39 @@ async fn main() -> ExitCode {
             eprintln!("getwort: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_token;
+
+    #[test]
+    fn the_environment_wins_over_the_file() {
+        assert_eq!(
+            resolve_token(Some("from-env".into()), Some("from-file".into())).as_deref(),
+            Some("from-env")
+        );
+    }
+
+    #[test]
+    fn a_blank_variable_falls_through_to_the_file() {
+        // `GETWORT_TOKEN=""` is what a shell leaves behind after `unset`-less
+        // cleanup, and it must not shadow a token the engine wrote.
+        assert_eq!(
+            resolve_token(Some("   ".into()), Some("from-file".into())).as_deref(),
+            Some("from-file")
+        );
+        assert_eq!(resolve_token(None, Some("from-file".into())).as_deref(), Some("from-file"));
+        assert_eq!(resolve_token(None, None), None);
+    }
+
+    #[test]
+    fn the_token_is_trimmed_before_it_is_used() {
+        // A file read with a trailing newline is the normal case.
+        assert_eq!(
+            resolve_token(Some("  abc123\n".into()), None).as_deref(),
+            Some("abc123")
+        );
     }
 }
