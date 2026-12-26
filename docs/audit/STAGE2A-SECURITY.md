@@ -250,7 +250,7 @@ home first, then a policy, then a default.
 
 | Step | Change | Why it is safe without auth | Proof it works |
 |---|---|---|---|
-| **P1** | `Host`/`Origin` allowlist middleware in `api.rs`, before `require_token` | pure rejection of foreign authorities; loopback clients are unaffected | new engine test: `Host: evil.example` → `403`; `127.0.0.1:<port>` → `200`; extension origin → `200` |
+| **P1** | `Host`/`Origin` allowlist middleware in `api.rs`, before `require_token` — **implemented, compiled on CI run 51972948315, 3 unit tests pass** | pure rejection of foreign authorities; loopback clients are unaffected | unit tests done (`api::tests::host_header_splits_name_from_port`, `loopback_hosts_pass_and_rebinding_hosts_fail`, `origins_are_the_extension_the_shell_or_loopback`); the live-socket matrix (`Host: evil.example` → 403) is still **to write** |
 | **P2** | `/api/state` stops returning `api_token`/`pairing_code` (move them behind a desktop-only path) | the desktop is the only legitimate reader | engine test asserting the keys are absent; a web test asserting Settings still renders via the new path |
 | **P3** | Pairing: single-use, rotate on success, 10-minute expiry, rate-limited via `ratelimit.rs` | worst case is a re-pair | engine test: pair twice with one code → second is `403`; expiry → `403`; 20 wrong codes → `429` |
 | **P4** | Extension: `pairingTokenExpiresAt` ≤ 30 days, refresh flow, "re-pair" UI | a stale token fails closed, and the UI says how to fix it | `extension/test/*.test.mjs` case: expired token ⇒ capture stops with the existing "needs pairing" message, not a silent drop |
@@ -277,7 +277,7 @@ interact with auth at all.
 | id | finding | severity | status |
 |---|---|---|---|
 | S1 | engine open by default (`api_token` empty) | Critical | open, by design |
-| S2 | no `Host`/`Origin` validation | High | open |
+| S2 | no `Host`/`Origin` validation | High | **P1 written, compiled, unit-tested; not yet enabled end-to-end verified** |
 | S3 | `/api/state` returns token + pairing code | High | open |
 | S4 | pairing code permanent / 40-bit / unmetered / returns existing token | High | open |
 | S5 | non-constant-time compare | Medium | open (exploit `INCONCLUSIVE`) |

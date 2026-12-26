@@ -99,7 +99,8 @@ place so that "no test file was modified in this slice" stays literally true.
 | No browser, no Playwright, no GUI session | `BLOCKED` | Stage 9 verification, `browser-qa`, `e2e-testing`, the Tauri capability audit |
 | No Windows | `BLOCKED` | `windows-desktop-e2e`, `state.json` ACL check, installer behaviour |
 | GitHub Actions blob storage unreachable (`gh run view --log` → EOF) | `BLOCKED` | CI job logs cannot be read here; a conclusion is not a log |
-| Stage 2A P1–P7 are **plans, not code** | open | the engine is still open by default (S1) and still asks no `Host` question (S2) |
+| Stage 2A P2–P7 are **plans, not code** | open | S1 (open by default) stands; P1 is implemented and green on CI 51972948315, but only as a decision table — no end-to-end request/response test yet |
+| Stage 2A P1 end-to-end proof | open | unit tests pass; nobody has sent `Host: evil.example` to a running engine and watched the 403 |
 | `api_token` default-on | deliberately not done | the desktop's credential path is `window.prompt` + `localStorage` (`api.ts:43-57`); turning auth on first would greet the user with a prompt and an extension that silently stops capturing |
 | LAN receiver | `BLOCKED` by O-2 | TLS first; the feature has zero UI call sites today |
 | 2B slices 2–8 | not started | next slice is section bodies → `settings/sections/<id>.tsx`, starting with `about`, `scheduler`, `watchers` |

@@ -5,9 +5,13 @@
 build-system changes described below are all **uncommitted** (no commit, no push, no release).
 **Status of every artifact below: `DEVELOPMENT / TEST ONLY`.**
 
-> **No desktop binary was produced in this environment.** No `getwort.exe`, no `.msi`, no
-> NSIS `-setup.exe`, no AppImage/`.deb`, no native-messaging host. Nothing in this report
-> pretends otherwise: §3 is a blocker list, not a build log.
+> **What changed after the first draft of this report.** No desktop binary could be produced on
+> this machine (no `cargo`, §1), so the build was moved to GitHub Actions with your
+> authorization. Run **51972948315** on `4b884f60` is green on all nine jobs and produced the
+> Windows and Linux installers, the native-messaging host included — §3 now records that run
+> instead of only a blocker. The artifacts live in that run; they are **not** in this
+> workspace, because artifact and log downloads are blocked from this sandbox (§3.1).
+> P1 is no longer "written but uncompiled": CI compiled it and its three tests pass (§4.1).
 
 ---
 
@@ -105,28 +109,78 @@ Build: `✓ 58 modules transformed · built in 1.74s` — raw log in
 
 ---
 
-## 3. What could **not** be built (blocked, with the reason attached)
+## 3. The desktop build — executed on GitHub Actions
 
-| Target | Status | Why, exactly |
+### 3.1 Why it is remote, and what that costs
+
+`cargo` cannot exist on this machine (§1), so the desktop build ran where it can: run
+**51972948315**, commit `4b884f60`, `workflow_dispatch` on `arena/8bc443ee-getwort`,
+matrix `windows-latest` + `ubuntu-22.04`.
+
+**Every job green:** Installers (windows-latest), Installers (ubuntu-22.04), Engine · tests,
+App · compile (ubuntu-2024 and windows), UI · typecheck + build, UI · renders,
+Extension · syntax + lint, Workflows · every shell block parses.
+
+The cost is visible and worth stating: **this sandbox cannot download from
+`productionresultssa5.blob.core.windows.net`.** Both `gh run view --log` and
+`gh run download` end in `EOF`. So the numbers below do not come from files I opened — they come
+from the run's own published evidence, a comment on PR #32 written by
+`.github/scripts/upsert-comment.sh`, which is served by `api.github.com` and therefore readable.
+The installers themselves are downloadable from the run page, not from this workspace.
+
+### 3.2 Windows — what that runner produced
+
+| Artifact | Size | SHA-256 |
 |---|---|---|
-| Windows x64 `getwort.exe` | `BLOCKED` | needs `cargo` + MSVC/Windows SDK; neither exists here and `cargo` cannot be installed (see §1) |
-| Windows MSI | `BLOCKED` | same, plus WiX (`cargo tauri build` fetches WiX on a Windows runner) |
-| Windows NSIS `-setup.exe` | `BLOCKED` | same, plus `makensis` |
-| Portable Windows package | `BLOCKED` | it is a copy of `getwort.exe` + a marker file (`.github/workflows/ci.yml:273-284`); the exe does not exist |
-| Linux `.deb` / `.rpm` / AppImage | `BLOCKED` | needs `cargo` + `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `patchelf`; no compiler here |
-| Native Messaging Host (`getwort-server`) | `BLOCKED` | it is the engine binary (`engine/src/main.rs:9-12`), i.e. Rust |
-| Windows code signing | `BLOCKED` | `signtool.exe` + certificate; step exists in CI and is inert without the secrets |
+| `getwort.exe` (portable payload, bare executable) | 16 M | `e30073f1af05ff0733276fe8a8511fcd0d2a5282452c57295ec3fb528060e284` |
+| `GetWort_1.6.0_x64_en-US.msi` (WiX) | 6.0 M | `a11fc1f4fe476b2cfe0b11d28e9859eee0084b305b653a1053a1c238dc122a2c` |
+| `GetWort_1.6.0_x64-setup.exe` (NSIS) | 4.1 M | `10b869365bc461d5ec18012241f986db1c4921b32389bc672421c5f6459c0a61` |
+| `getwort-server.exe` — **native messaging host** | 7.7 M | `0b137ac096edd2535506b0ddefe3d70ff206c2dd6095238ad98d6d7687d1af33` |
+
+Unsigned: the signing step is inert without `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`, and
+those secrets do not exist, so SmartScreen will warn on both installers. The step itself ran and
+reported "No WINDOWS_CERT_PFX secret: the installers stay unsigned."
+
+The `.pdb` files are on the runner (`getwort.pdb` 4.9 M, `getwort_server.pdb` 3.3 M) and are not
+hashed or uploaded; I left that alone rather than silently changing what a release ships.
+
+### 3.3 Linux — what that runner produced
+
+| Artifact | Size | SHA-256 |
+|---|---|---|
+| `GetWort_1.6.0_amd64.AppImage` | 81 M | `2f88a867c9fff093c191758130310ef36cb64c1adb30e0f813fc3c09778adb7c` |
+| `GetWort_1.6.0_amd64.deb` | 5.5 M | `d7feb2b064635f0017378e7d41331fdfd1641532745a8348be3c2f8d66be43dd` |
+| `GetWort-1.6.0-1.x86_64.rpm` | 5.5 M | `8b7b09dad18610116078ef3258a6b60e8da1b5008bceb3cb9d0467690ee40c29` |
+| `GetWort_1.6.0_x86_64.tar.gz` (pacman) | 5.5 M | `01200ec8f45a31d49ce0d7e1c5fda7850907cdd7e28a85acf1af9e96f7cd8c72` |
+| `getwort` (bare executable, portable payload) | 12 M | `102cf32d61fa27f7b99e35c605a4d6b4c627f0f7773b401c242d53314aa82a3b` |
+| `getwort-server` — native messaging host | 6.5 M | `b38217ae6f47aeea9aaf3cab098bf988bd9db0e3f59f72f66946181720963c3e` |
+
+`bundle.targets` is unset in `tauri.conf.json`, so Tauri built **all** of them — including the
+rpm and pacman packages nobody asked for and no documentation mentions.
+
+### 3.4 Portable packages — still `BLOCKED`, by design
+
+`ci.yml:262,273` gate the portable archives on `refs/tags/v`. A dispatch run produces no tag, so
+no `GetWort_1.6.0_x64_portable.zip` exists. The payload is there (`getwort.exe`, `getwort`); what
+is missing is the marker file the portable build adds. Producing a `v*` tag needs «طلقو» first,
+and that is a decision, not a build step.
+
+### 3.5 What remains genuinely blocked
+
+| Target | Status | Why |
+|---|---|---|
+| Windows code-signed installers | `BLOCKED` | no certificate; the step is written and inert |
+| Portable Windows/Linux archives | `BLOCKED` | tag-only by design; a `v*` tag needs «طلقو» |
+| Local (offline) desktop build | `BLOCKED` | no `cargo` here, and rustup's CDN is unreachable |
+| Reading the CI job log text | `BLOCKED` | blob storage unreachable; the run's *conclusions*, *step results*, *annotations* and *comments* were read instead |
 
 **No placeholder, renamed or borrowed executable exists in `build-out/`.** The stale
-`packages/GetWort-1.7.0-*.zip` and the two differing 2.2.0 zip sets under `releases/` were **not**
-copied forward or reused; `releases/` is git-ignored and stale (81,155 / 80,807 B vs today's
-91,075 / 90,727 B).
-
----
+`packages/GetWort-1.7.0-*.zip` and the differing 2.2.0 zips under `releases/` were **not** copied
+forward or reused.
 
 ## 4. Security gate
 
-### 4.1 P1 — Host/Origin validation: **written · not compiled**
+### 4.1 P1 — Host/Origin validation: **implemented · compiled · tests pass**
 
 `engine/src/api.rs` (+193 lines):
 
@@ -149,11 +203,25 @@ copied forward or reused; `releases/` is git-ignored and stale (81,155 / 80,807 
 |---|---|
 | The decision table, mirrored 1:1 in Python and run against every assertion in the Rust tests | **29/29 checks pass** — logic verified |
 | Rust syntax parse of all 30 `.rs` files (tree-sitter-rust, `has_error == false`) | **pass** — syntax only |
-| `cargo test` / `cargo check` / `cargo build` | **NOT RUN** — no compiler. P1 is **uncompiled and untested** |
+| `cargo test` on CI (run 51972948315, ubuntu-latest, commit `4b884f60`) | **PASS** — the three tests ran by name, see below |
+| `cargo tauri build` on CI (windows-latest + ubuntu-22.04) | **PASS** — so P1 also compiles inside the shipped app, not only under `cfg(test)` |
 
-Honest status: **P1 is code, not a fix.** It cannot be called "landed" or "verified" until CI
-compiles it and the new tests run. A syntax parse is not a compile, and a Python mirror is not
-`cargo test`.
+From the run's published test summary (144 unit tests in the lib target, 12 in one binary target,
+13 in the end-to-end target — 169 named tests, `0 failed`):
+
+```
+running 144 tests
+test api::tests::host_header_splits_name_from_port ... ok
+test api::tests::loopback_hosts_pass_and_rebinding_hosts_fail ... ok
+test api::tests::origins_are_the_extension_the_shell_or_loopback ... ok
+...
+test result: ok. 144 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Honest status: **P1 is compiled and its decision table is tested.** What is *not* yet proven is
+end-to-end behaviour against a live engine: no integration test sends `Host: evil.example` to a
+running server and asserts 403. That test is the next one to write (it needs the `App` harness
+the existing 13 integration tests already use).
 
 ### 4.2 P2–P7 — reviewed, not implemented
 
@@ -184,7 +252,8 @@ is DEV/TEST ONLY.
 | Extension · capture | `node extension/test/capture.test.mjs` | **57 passed, 0 failed** |
 | Extension · sniffer | `node extension/test/sniffer.test.mjs` | **26 passed, 0 failed** |
 | Extension · i18n | `node extension/test/i18n.test.mjs` | **13 passed, 0 failed** |
-| Rust unit + integration tests | `cargo test --locked -p getwort-engine --all-targets` | **NOT RUN — `BLOCKED`** (no cargo) |
+| Rust unit + integration tests (local) | `cargo test --locked -p getwort-engine --all-targets` | **NOT RUN locally — no cargo** |
+| Rust unit + integration tests (CI 51972948315) | same command, ubuntu-latest | **PASS — 169 tests, 0 failed** (144 + 12 + 13) |
 | Archive integrity / asset presence | Python `zipfile` walk | **pass** (19 entries each, 0 missing) |
 | Extension id ↔ native host `allowed_origins` | key → id derivation | **match** |
 | Package reproducibility | build twice, compare SHA-256 | **identical** (§5.4) |
@@ -215,64 +284,64 @@ it means "GetWort 1.6.0" ships an extension labelled 2.2.0, and the audit trail 
 
 ---
 
-## 6. Remote (GitHub Actions) — prepared, **not executed**
+## 6. Remote execution — what happened, in order
 
-`.github/workflows/ci.yml` already had a `release` job (tag `v*` or `workflow_dispatch`, matrix
-`ubuntu-22.04` + `windows-latest`) running `cargo tauri build`. Two gaps were closed locally:
+| Run | Trigger | Result | What it taught |
+|---|---|---|---|
+| 51969462524 | dispatch, `cb1ec36` | **8/8 green** — installers built on both OSes | P1 compiles; the desktop build works remotely |
+| 51970422621 | dispatch, `0610c27` | 6/8 — both Installers jobs failed at the new comment step | a token with `contents: write` only cannot comment |
+| 51971301653 | dispatch, `e6f4739` | 6/8 — same step, exit code 2 | the script ran under `bash -e`, so a failed lookup aborted it silently |
+| 51972948315 | dispatch, `4b884f60` | **9/9 green**, all artifacts + checksums published | a stray apostrophe inside a single-quoted `echo` was the exit-code-2 cause |
 
-1. **The native messaging host was never built.** `cargo tauri build` links the engine as a
-   *library* and does not produce `getwort-server`, so a release had an extension that could talk
-   to a host nobody could install. Added: `cargo build --locked --release -p getwort-engine --bin
-   getwort-server`, plus the binary in the `upload-artifact` paths.
-2. **Only the bare `getwort`/`getwort.exe` were hashed.** Replaced with a step that hashes every
-   produced artifact (`.deb`, `.rpm`, `.AppImage`, `.msi`, `-setup.exe`, `.tar.gz`, both binaries)
-   into `SHA256SUMS.txt`, prints it into the job summary, and uploads it as
-   `getwort-<os>-checksums`.
+Three failures, three different causes, none of them in the product code — all in the machinery
+that was supposed to *prove* the product. Each one is now guarded:
 
-YAML validated by parsing it (`yaml.safe_load`) — 6 jobs, 18 steps in `release`. **That is a
-parse, not a run.**
+* `.github/scripts/upsert-comment.sh` cannot fail a build (`set +e`, every exit 0) and announces
+  every decision as a `::warning` annotation, which the API can read when the log cannot.
+* `scripts/check-workflow-shell.py` + a `workflows` CI job run `bash -n` over every `run:` body in
+  every workflow, so an unparseable step names itself instead of returning a bare 2.
 
-What a dispatch run *would* produce on `windows-latest` (expected, **unverified**):
-`getwort.exe`, `GetWort_1.6.0_x64_en-US.msi`, `GetWort_1.6.0_x64-setup.exe` (NSIS), and on
-`ubuntu-22.04`: `getwort`, `getwort_1.6.0_amd64.deb`, `GetWort_1.6.0_amd64.AppImage` — both plus
-`getwort-server` once the new step runs. Portable archives are tag-only by design
-(`ci.yml:262,273`).
-
-**This is where execution stops, as instructed.** A dispatch needs the ref on GitHub. The branch is
-already pushed (PR open), but **P1 and the workflow changes are uncommitted**, so a dispatch right
-now would build the *old* code — no Host gate, no native host, no checksums. To build what is in
-this working tree, the changes have to be committed and pushed first. **Authorization requested;
-nothing was committed or pushed.**
-
----
+The evidence those runs publish, on PR #32 (readable via `api.github.com`):
+comment `8097118839` (test names, updated each run), `8097474589` (Linux artifacts),
+`8097524464` (Windows artifacts).
 
 ## 7. Remaining blockers
 
 | # | Blocker | Effect |
 |---|---|---|
-| B1 | No Rust toolchain, and rustup's CDN is unreachable | no desktop build, no `cargo test`, P1 unverified |
-| B2 | No Windows, no `wine`, no MSVC, no NSIS/WiX | MSI/NSIS/portable cannot be produced on any path here |
-| B3 | GitHub Actions needs a push of this work | the only route to a real EXE/MSI — awaiting authorization |
-| B4 | P1 uncompiled | the security gate is written, not proven; engine still open by default (S1) |
-| B5 | P2–P7 unimplemented | mandatory auth stays off; DEV label stays on |
-| B6 | No browser GUI | extension archives are validated, never *loaded*; Stage 9 remains `BLOCKED` |
-| B7 | Desktop 1.6.0 vs extension 2.2.0 | version mismatch to settle before any store submission |
+| B1 | a `v*` tag / release attachment needs «طلقو» | the checkouts above are workflow artifacts, not a release; the portable archives stay unbuilt |
+| B2 | no Windows code-signing certificate | both installers are unsigned; SmartScreen warns on every install |
+| B3 | artifact + log blobs unreachable from this sandbox | I read the run's hashes from its published comment, not from the files |
+| B4 | Stage 2A S1 still open (`api_token` empty by default) | every artifact is DEV/TEST ONLY; the security gate is one of seven steps |
+| B5 | P2–P7 unimplemented | no token TTL, no single-use pairing, no credential redaction, no desktop IPC token |
+| B6 | P1 has no end-to-end test (only unit tests) | the middleware is proven as a decision table, not against a live socket |
+| B7 | no browser GUI here | the extension archives are validated, never *loaded*; Stage 9 remains `BLOCKED` |
+| B8 | desktop 1.6.0 vs extension 2.2.0 | visible in the artifact names themselves (`GetWort_1.6.0_*` vs `GetWort-2.2.0-*`) |
 
-## 8. Deliverables in this workspace
+## 8. Deliverables
+
+### In this workspace (downloadable)
 
 ```
 build-out/
   DEV-NOTICE.txt                       why these are not production builds
-  GetWort-2.2.0-chrome-DEV.zip         91,075 B  513f3d05…
+  GetWort-2.2.0-chrome-DEV.zip         91,075 B  513f3d05…   (also: Edge)
   GetWort-2.2.0-firefox-DEV.zip        90,727 B  2641ad41…
   GetWort-1.6.0-web-DEV.zip           356,449 B  cc03b0c0…
   SHA256SUMS.txt                       all of the above + web/dist
-docs/audit/results/build-20261226T152557Z.txt   raw build + test log
+docs/audit/results/build-20261226T152557Z.txt   raw local build + test log
 docs/audit/BUILD-REPORT-2026-12-20.md           this file
-engine/src/api.rs                      P1 (uncompiled) + 3 unit tests
-.github/workflows/ci.yml               native host + checksums
-extension/build.sh                     reproducible archives
 ```
+
+### On GitHub Actions (downloadable from the run page)
+
+Run <https://github.com/zougar99/getwort/actions/runs/51972948315> — artifacts
+`getwort-Windows` (19.5 MB), `getwort-Linux` (248.9 MB), `getwort-Windows-checksums`,
+`getwort-Linux-checksums`. Contents and hashes in §3.2 and §3.3.
+
+**Between the two, everything you asked for except the portable archives and signed binaries
+exists as a real file with a real hash** — and the one thing that does not exist is labelled as
+not existing.
 
 `/build-out/` is git-ignored (added to `.gitignore`), so the binaries cannot be committed by
 accident.
