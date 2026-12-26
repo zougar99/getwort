@@ -23,3 +23,6 @@ extension/.env
 
 # The torrent sidecar is installed, not committed.
 sidecar/node_modules/
+
+# Local build output (Stage 2 execution): never committed.
+/build-out/

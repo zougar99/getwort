@@ -84,6 +84,151 @@ pub fn router(shared: Arc<Shared>) -> Router {
         // Browser-extension origins only: a normal web page still cannot poke
         // the API.
         .layer(axum::middleware::from_fn(allow_extensions))
+        // Added last on purpose: the last `.layer()` is the outermost one, so
+        // this runs before any routing, any CORS and any token check. A request
+        // addressed to somebody else's hostname never reaches a handler.
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            require_local_authority,
+        ))
+}
+
+/// Host / Origin gate — audit finding S2 (Stage 2A), step P1.
+///
+/// The engine answers on loopback, and until this existed it never asked *who*
+/// the request was addressed to. A page on `evil.example` that resolves its own
+/// name to `127.0.0.1` (DNS rebinding) arrives with `Host: evil.example`, which
+/// no browser lets a script forge — so refusing a foreign authority kills the
+/// drive-by path without needing a token to be set. That is why this gate ships
+/// before any default changes: it protects an engine that is still open (S1).
+///
+/// Deliberately *not* a full CSRF story: a page that fetches `http://127.0.0.1:PORT`
+/// literally sends `Host: 127.0.0.1`, which is this engine's own address. It is
+/// refused for any request that also carries a foreign `Origin`, and the
+/// response is unreadable cross-origin (no CORS grant), but a blind write from
+/// such a page is only fully closed by P7 (token on by default).
+async fn require_local_authority(
+    State(shared): State<Arc<Shared>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let allow_lan = shared.settings().allow_lan;
+
+    if let Some(host) = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !authority_ok(host, allow_lan) {
+            shared.log("warn", format!("refused request for host {host}"));
+            return refuse("Host");
+        }
+    }
+
+    if let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !origin_ok(origin, allow_lan) {
+            shared.log("warn", format!("refused request from origin {origin}"));
+            return refuse("Origin");
+        }
+    }
+
+    next.run(request).await
+}
+
+fn refuse(what: &str) -> Response {
+    let mut response = Json(json!({
+        "error": format!("{what} is not this engine's address"),
+    }))
+    .into_response();
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response
+}
+
+/// The host part of a `Host` header: `localhost:8080` → `localhost`,
+/// `[::1]:8080` → `::1`, `127.0.0.1` → `127.0.0.1`.
+fn host_part(authority: &str) -> &str {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    // A bare IPv6 literal (`::1`) has several colons and no port to strip.
+    if authority.matches(':').count() > 1 {
+        return authority;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+fn is_loopback_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
+
+/// A private or link-local literal: the addresses `allowLan` actually exposes
+/// the engine on. Kept separate from the rebinding check because a hostname is
+/// never one of these, and rebinding needs a hostname.
+fn is_private_literal(name: &str) -> bool {
+    match name.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_private() || v4.is_loopback() || v4.is_link_local()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            // fc00::/7 is the IPv6 unique-local block; std has no helper for it.
+            v6.is_loopback() || (v6.octets()[0] & 0xfe) == 0xfc
+        }
+        Err(_) => false,
+    }
+}
+
+fn authority_ok(host: &str, allow_lan: bool) -> bool {
+    let name = host_part(host);
+    if is_loopback_name(name) {
+        return true;
+    }
+    // LAN mode is opt-in and already gated on TLS by decision O-2; until then a
+    // peer reaching the engine by IP has to be allowed by literal, not by name.
+    allow_lan && is_private_literal(name)
+}
+
+fn origin_ok(origin: &str, allow_lan: bool) -> bool {
+    let origin = origin.trim();
+    if origin.is_empty() {
+        return true;
+    }
+    // The extension itself. Browsers set this; a web page cannot fake it.
+    if origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("safari-web-extension://")
+    {
+        return true;
+    }
+    // The Tauri shell: it loads the UI from the engine's own URL, and on Windows
+    // the custom protocol origin is `tauri.localhost`.
+    if origin == "tauri://localhost"
+        || origin == "http://tauri.localhost"
+        || origin == "https://tauri.localhost"
+    {
+        return true;
+    }
+    // Same-origin fetches from the desktop UI.
+    if let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    {
+        let name = host_part(rest.split('/').next().unwrap_or(""));
+        if is_loopback_name(name) {
+            return true;
+        }
+        if allow_lan && is_private_literal(name) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn allow_extensions(request: Request<Body>, next: Next) -> Response {
@@ -2435,6 +2580,54 @@ mod tests {
         // Junk is a zero, not a panic.
         assert!(!version_is_newer("", "1.0.0"));
         assert!(!version_is_newer("not-a-version", "1.0.0"));
+    }
+
+    // ---- P1: the Host/Origin gate (Stage 2A finding S2) ----------------------
+    // Pure-function tests: they prove the decision table, not the wiring.
+
+    #[test]
+    fn host_header_splits_name_from_port() {
+        assert_eq!(host_part("127.0.0.1:7878"), "127.0.0.1");
+        assert_eq!(host_part("localhost:7878"), "localhost");
+        assert_eq!(host_part("[::1]:7878"), "::1");
+        assert_eq!(host_part("127.0.0.1"), "127.0.0.1");
+        assert_eq!(host_part("evil.example:7878"), "evil.example");
+        assert_eq!(host_part("evil.example"), "evil.example");
+        // A colon with no digits after it is not a port.
+        assert_eq!(host_part("::1"), "::1");
+    }
+
+    #[test]
+    fn loopback_hosts_pass_and_rebinding_hosts_fail() {
+        assert!(authority_ok("127.0.0.1:7878", false));
+        assert!(authority_ok("localhost:7878", false));
+        assert!(authority_ok("[::1]:7878", false));
+        assert!(authority_ok("LOCALHOST:7878", false));
+        // The attack this exists for: the page's own name arrives as Host.
+        assert!(!authority_ok("evil.example:7878", false));
+        assert!(!authority_ok("attacker.test", false));
+        assert!(!authority_ok("127.0.0.1.nip.io:7878", false));
+        // A LAN address is not local unless LAN mode is on.
+        assert!(!authority_ok("192.168.1.7:7878", false));
+        assert!(authority_ok("192.168.1.7:7878", true));
+        // ...and a LAN-mode engine still refuses hostnames.
+        assert!(!authority_ok("evil.example:7878", true));
+    }
+
+    #[test]
+    fn origins_are_the_extension_the_shell_or_loopback() {
+        assert!(origin_ok("moz-extension://abc-123", false));
+        assert!(origin_ok("chrome-extension://abcdef", false));
+        assert!(origin_ok("tauri://localhost", false));
+        assert!(origin_ok("http://tauri.localhost", false));
+        assert!(origin_ok("http://127.0.0.1:7878", false));
+        assert!(origin_ok("http://localhost:7878", false));
+        assert!(origin_ok("", false));
+        assert!(!origin_ok("https://evil.example", false));
+        assert!(!origin_ok("http://192.168.1.7:7878", false));
+        assert!(origin_ok("http://192.168.1.7:7878", true));
+        assert!(!origin_ok("null", false));
+        assert!(!origin_ok("file://", false));
     }
 
 }

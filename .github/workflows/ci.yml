@@ -203,6 +203,14 @@ jobs:
       - name: cargo tauri build
         shell: bash
         run: cargo tauri build 2>&1 | tee build.log
+      # The native messaging host is not the app: it is `getwort-server
+      # --native-messaging`, i.e. the engine binary. `cargo tauri build` links the
+      # engine as a library and never produces this executable, so without this
+      # step the release has an extension that can talk to a host nobody can
+      # install.
+      - name: Build the native messaging host
+        shell: bash
+        run: cargo build --locked --release -p getwort-engine --bin getwort-server 2>&1 | tee native.log
       - name: Annotate the failure (a dispatch run has no pull request to comment on)
         if: failure()
         shell: bash
@@ -304,13 +312,36 @@ jobs:
             target/release/bundle/msi/**
             target/release/getwort.exe
             target/release/getwort
+            target/release/getwort-server.exe
+            target/release/getwort-server
           if-no-files-found: warn
-      - name: Say what was built
+      - name: Say what was built, and prove it byte for byte
         shell: bash
         run: |
-          echo "### getwort-${{ runner.os }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          ls -lh target/release/bundle/*/* 2>/dev/null | head -20 >> "$GITHUB_STEP_SUMMARY" || true
-          ls -lh target/release/getwort* 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          (cd target/release && sha256sum getwort getwort.exe 2>/dev/null || true) >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### getwort-${{ runner.os }}"
+            echo '```'
+            ls -lh target/release/bundle/*/* 2>/dev/null | head -20 || true
+            ls -lh target/release/getwort* 2>/dev/null || true
+            echo '```'
+            echo "#### SHA-256"
+            echo '```'
+            find target/release/bundle -type f \
+              \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' \
+                 -o -name '*-setup.exe' -o -name '*.tar.gz' \) > artifacts.txt || true
+            find target/release -maxdepth 1 -type f \
+              \( -name 'getwort' -o -name 'getwort.exe' \
+                 -o -name 'getwort-server' -o -name 'getwort-server.exe' \) >> artifacts.txt || true
+            if [ -s artifacts.txt ]; then
+              xargs sha256sum < artifacts.txt | tee SHA256SUMS.txt
+            else
+              echo "no artifact was produced on this runner"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-${{ runner.os }}-checksums
+          path: SHA256SUMS.txt
+          if-no-files-found: warn

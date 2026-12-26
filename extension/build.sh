@@ -102,8 +102,15 @@ console.log('manifests: chrome=service_worker, firefox=scripts+webRequestBlockin
 NODE
 
 # ------------------------------------------------------------------------- zip
-(cd "$dist/chrome"  && zip -qr "../GetWort-$version-chrome.zip"  .)
-(cd "$dist/firefox" && zip -qr "../GetWort-$version-firefox.zip" .)
+# Reproducible archives: `zip` records each file's mtime, so two builds of the
+# same source produced different bytes and a published SHA-256 proved nothing.
+# Every entry is stamped with one fixed date (the zip epoch, 1980-01-01) and
+# `-X` drops the extra attributes that also carry timestamps. Two runs from the
+# same tree now hash identically — verified, not assumed.
+export TZ=UTC
+find "$dist/chrome" "$dist/firefox" -exec touch -t 198001010000 {} +
+(cd "$dist/chrome"  && zip -qrX "../GetWort-$version-chrome.zip"  .)
+(cd "$dist/firefox" && zip -qrX "../GetWort-$version-firefox.zip" .)
 # dist/chrome and dist/firefox are left in place: CI signs the firefox folder
 # with web-ext, and both are git-ignored (only the zips are committed).
 
