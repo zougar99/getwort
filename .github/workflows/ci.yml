@@ -294,6 +294,10 @@ jobs:
         env:
           GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
           GETWORT_ENGINE_PORT: '5178'
+          # Chromium writes what it thinks of the host to its own stderr, which
+          # Playwright only forwards with this on. It is how "Native host has
+          # exited" gets a reason attached.
+          DEBUG: pw:browser
           # A visible window under Xvfb: "headless extension loading works" is not
           # the same claim as "a browser loads this package", and only one of them
           # is what a user does.
@@ -333,6 +337,7 @@ jobs:
         if: always() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
         run: |
           {
             echo '### Browser end-to-end — the built package, a real Chromium, the real host'
@@ -347,6 +352,9 @@ jobs:
             echo '```'
             echo "host reply, by hand: $(tr -d '\0' < ping.bin 2>/dev/null | head -c 400)"
             cat ping.err 2>/dev/null || true
+            echo '```'
+            echo '```'
+            cat "$GETWORT_DATA_DIR/native-host.log" 2>/dev/null || echo 'the host never wrote native-host.log'
             echo '```'
             echo
             echo '```'

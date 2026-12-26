@@ -343,7 +343,40 @@ fn response_ok(status: u16) -> bool {
 }
 
 /// The stdio loop a browser starts. Reads until the pipe closes.
+/// A line in `native-host.log`, best effort.
+///
+/// The browser owns this process's stderr: Chromium swallows it unless it is
+/// started with logging, so "the extension does nothing" arrives with no reason
+/// attached. A short log next to the engine's own files is what makes that
+/// answerable from the outside — including from CI, which is where it was needed.
+fn note(line: &str) {
+    let path = crate::config::data_dir().join("native-host.log");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let row = format!("{stamp} {line}\n");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        // A log that grows forever in a user's profile is a bug of its own.
+        if meta.len() > 64 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(row.as_bytes());
+    }
+}
+
 pub fn run_stdio() -> anyhow::Result<()> {
+    note(&format!(
+        "start argv={:?} data_dir={}",
+        std::env::args().skip(1).collect::<Vec<String>>(),
+        crate::config::data_dir().display()
+    ));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -357,6 +390,7 @@ pub fn run_stdio() -> anyhow::Result<()> {
     let mut writer = stdout.lock();
 
     while let Some(frame) = read_frame(&mut reader)? {
+        note(&format!("frame {} bytes", frame.len()));
         let request: Value = match serde_json::from_slice(&frame) {
             Ok(value) => value,
             Err(error) => json!({"cmd": "request", "id": Value::Null, "bad": error.to_string()}),
@@ -367,7 +401,9 @@ pub fn run_stdio() -> anyhow::Result<()> {
         };
         let payload = serde_json::to_vec(&reply)?;
         write_frame(&mut writer, &payload)?;
+        note(&format!("reply {} bytes", payload.len()));
     }
+    note("stdin closed");
     Ok(())
 }
 
