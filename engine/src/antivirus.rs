@@ -200,28 +200,39 @@ pub async fn scan(settings: &Settings, path: &Path) -> ScanVerdict {
         .map(|arg| arg.replace("{file}", &file))
         .collect();
 
-    let mut command = tokio::process::Command::new(&program);
-    command.args(&args);
-    #[cfg(windows)]
-    {
-        // No console window flashing up for every finished download.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    match command.output().await {
-        Ok(output) => {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            verdict_from(&program, output.status.code(), &text)
+    // `std::process` on a blocking thread rather than `tokio::process`: the engine's
+    // tokio build has no `process` feature, and enabling one to shell out would
+    // mean touching the locked dependency graph for no gain. A scan is one short
+    // child process, and it already runs on its own task.
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(&program);
+        command.args(&args);
+        #[cfg(windows)]
+        {
+            // No console window flashing up for every finished download.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
-        Err(error) => ScanVerdict::Error {
-            detail: format!("{}: {error}", program.display()),
-        },
-    }
+        match command.output() {
+            Ok(output) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                verdict_from(&program, output.status.code(), &text)
+            }
+            Err(error) => ScanVerdict::Error {
+                detail: format!("{}: {error}", program.display()),
+            },
+        }
+    })
+    .await;
+
+    outcome.unwrap_or_else(|error| ScanVerdict::Error {
+        detail: format!("the scan task did not finish: {error}"),
+    })
 }
 
 /// Run the hook for a finished download, detached.
