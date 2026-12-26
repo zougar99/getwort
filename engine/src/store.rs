@@ -46,6 +46,11 @@ pub enum StoreError {
     Io { path: PathBuf, source: std::io::Error },
     /// The value could not be turned into the store's format.
     Encode(String),
+    /// The storage engine itself refused — a SQL error, a schema from a newer
+    /// build, a database that will not open. Distinct from `Io` because the
+    /// answer ("use a newer build", "the file is not a database") is different
+    /// from "the disk is full".
+    Backend(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -69,7 +74,7 @@ impl std::error::Error for StoreError {
 }
 
 impl StoreError {
-    fn io(path: impl Into<PathBuf>, source: std::io::Error) -> StoreError {
+    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> StoreError {
         StoreError::Io {
             path: path.into(),
             source,
@@ -473,7 +478,7 @@ pub fn read_token(data_dir: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -491,7 +496,7 @@ mod tests {
     ///
     /// A store that only exists to make a test pass would fail this: the same
     /// assertions run against the filesystem one and the memory one.
-    fn contract(store: &dyn Store) {
+    pub(crate) fn contract(store: &dyn Store) {
         let first = store.load().expect("a first run is not an error");
         assert_eq!(first.all_time_downloaded, 0, "nothing stored yet");
         assert!(first.downloads.is_empty());

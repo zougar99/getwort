@@ -118,6 +118,7 @@ async fn serve() -> anyhow::Result<()> {
         host,
         data_dir,
         desktop: false,
+        store: None,
     })
     .await?;
 

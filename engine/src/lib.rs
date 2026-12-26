@@ -24,6 +24,7 @@ pub mod pilot;
 pub mod probe;
 pub mod ratelimit;
 pub mod single;
+pub mod sqlite_store;
 pub mod store;
 pub mod webhook;
 pub mod types;
@@ -39,7 +40,7 @@ use crate::manager::Shared;
 use crate::types::{Settings, Status};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -51,6 +52,54 @@ pub struct StartOptions {
     pub host: String,
     pub data_dir: Option<PathBuf>,
     pub desktop: bool,
+    /// Which `Store` backend to open: `sqlite`, `json`, or `None` for
+    /// `GETWORT_STORE` and then the default. Explicit rather than only an
+    /// environment variable so a test can pick a backend without racing every
+    /// other test in the process through `set_var`.
+    pub store: Option<String>,
+}
+
+/// Open the configured backend, falling back loudly.
+///
+/// The one place a concrete `Store` is named (`docs/architecture/STAGE1-STORE.md`).
+/// A SQLite database that cannot be opened is not a reason to refuse to start —
+/// the user still wants to download — so the JSON store takes over and the log
+/// says why. What it must never do is open both and write to both.
+fn build_store(data_dir: &Path, choice: Option<&str>) -> Arc<dyn store::Store> {
+    let choice = choice
+        .map(str::to_string)
+        .or_else(|| std::env::var("GETWORT_STORE").ok())
+        .unwrap_or_default();
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "sqlite" | "sqlite3" | "" => match sqlite_store::SqliteStore::open(data_dir) {
+            Ok(sqlite) => {
+                match sqlite.import_json() {
+                    Ok(true) => log::info!("sqlite: the JSON profile was imported"),
+                    Ok(false) => {}
+                    Err(error) => log::error!("sqlite: the JSON profile could not be imported ({error})"),
+                }
+                Arc::new(sqlite)
+            }
+            Err(error) => {
+                log::error!("sqlite: {error}; falling back to the JSON store");
+                Arc::new(store::JsonStore::new(data_dir.to_path_buf()))
+            }
+        },
+        "json" => Arc::new(store::JsonStore::new(data_dir.to_path_buf())),
+        other => {
+            log::warn!("unknown GETWORT_STORE={other:?}; using SQLite");
+            match sqlite_store::SqliteStore::open(data_dir) {
+                Ok(sqlite) => {
+                    let _ = sqlite.import_json();
+                    Arc::new(sqlite)
+                }
+                Err(error) => {
+                    log::error!("sqlite: {error}; falling back to the JSON store");
+                    Arc::new(store::JsonStore::new(data_dir.to_path_buf()))
+                }
+            }
+        }
+    }
 }
 
 impl Default for StartOptions {
@@ -60,6 +109,7 @@ impl Default for StartOptions {
             host: "127.0.0.1".to_string(),
             data_dir: None,
             desktop: false,
+            store: None,
         }
     }
 }
@@ -110,7 +160,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     // The one place a backend is chosen. Everything below sees `dyn Store`
     // (Stage 1, #34): swapping in SQLite is a line here, not a rewrite of the
     // callers — see `docs/architecture/STAGE1-STORE.md`.
-    let store: Arc<dyn store::Store> = Arc::new(store::JsonStore::new(data_dir.clone()));
+    let store: Arc<dyn store::Store> = build_store(&data_dir, options.store.as_deref());
     let snapshot = match store.load() {
         Ok(snapshot) => snapshot,
         Err(error) => {

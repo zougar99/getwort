@@ -105,11 +105,19 @@ fn payload(size: usize) -> Vec<u8> {
 }
 
 async fn engine(root: &PathBuf) -> getwort_engine::RunningServer {
+    engine_with_store(root, None).await
+}
+
+/// The same engine, with the backend chosen explicitly (Stage 1, #34): passed
+/// through `StartOptions` rather than an environment variable, so a test that
+/// asks for SQLite cannot race the tests that assume JSON.
+async fn engine_with_store(root: &PathBuf, store: Option<&str>) -> getwort_engine::RunningServer {
     start_server(StartOptions {
         port: 0,
         host: "127.0.0.1".to_string(),
         data_dir: Some(root.join("data")),
         desktop: false,
+        store: store.map(str::to_string),
     })
     .await
     .expect("engine should start")
@@ -1262,6 +1270,78 @@ async fn a_broken_state_file_does_not_stop_the_engine() {
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .any(|name| name.starts_with("state.json.broken-"));
     assert!(kept, "the unreadable file is kept, not overwritten");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SQLite is not a side quest: the same engine, the same HTTP surface, the same
+/// restart — with the rows in a database instead of a JSON file.
+#[tokio::test]
+async fn the_engine_runs_on_sqlite_and_keeps_its_state() {
+    let root = work_dir("sqlite-engine");
+    let first = engine_with_store(&root, Some("sqlite")).await;
+
+    let record = add_with(
+        &first.shared,
+        "http://127.0.0.1:9/sqlite-only.bin".to_string(),
+        Vec::new(),
+        &root,
+        2,
+        None,
+        None,
+        false,
+    );
+    first.shared.save();
+
+    assert!(
+        root.join("data").join("getwort.db").is_file(),
+        "the database is where the store said it would be"
+    );
+    assert!(
+        !root.join("data").join("state.json").is_file(),
+        "a fresh profile does not also write the JSON file"
+    );
+
+    let second = engine_with_store(&root, Some("sqlite")).await;
+    let restored = second
+        .shared
+        .get(&record.id)
+        .expect("the download is there after a restart");
+    assert_eq!(restored.status, Status::Paused);
+    assert_eq!(restored.url, "http://127.0.0.1:9/sqlite-only.bin");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A JSON profile written by an older build is imported, and the original file
+/// is kept under a name that says what happened to it.
+#[tokio::test]
+async fn a_json_profile_moves_to_sqlite_without_losing_the_old_file() {
+    let root = work_dir("sqlite-import");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+
+    // The JSON build's own writer, so the file is exactly what it would leave.
+    let json = getwort_engine::store::JsonStore::new(data.clone());
+    let mut settings = getwort_engine::types::Settings::default();
+    settings.download_dir = "/tmp/from-json".to_string();
+    json.save_state(&settings, &[], 4096).expect("json state");
+    drop(json);
+
+    let server = engine_with_store(&root, Some("sqlite")).await;
+    assert_eq!(
+        server.shared.all_time(),
+        4096,
+        "the lifetime counter came across"
+    );
+    assert_eq!(server.shared.settings().download_dir, "/tmp/from-json");
+
+    let archived = std::fs::read_dir(&data)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .any(|name| name.starts_with("state.json.migrated-"));
+    assert!(archived, "the JSON file is archived, not deleted");
 
     let _ = std::fs::remove_dir_all(&root);
 }

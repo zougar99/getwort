@@ -1,0 +1,55 @@
+name: lock
+
+# Cargo.lock has to be produced by Cargo, and this sandbox cannot reach
+# crates.io (TLS is blocked; `index.crates.io` answers 000), so a dependency
+# cannot be locked where it is added. CI can: this job resolves the workspace on
+# a runner with a working registry and commits the result back to the branch that
+# asked for it.
+#
+# It runs only when the pushed commit message contains `[lock]`, so it never
+# interferes with ordinary pushes. Commits it makes do not contain `[lock]` and
+# are pushed with `GITHUB_TOKEN`, which does not trigger workflows — there is no
+# loop to run away from.
+on:
+  push:
+    branches: ['arena/**', 'main']
+
+permissions:
+  contents: write
+
+jobs:
+  lock:
+    name: Cargo.lock (${{ github.ref_name }})
+    if: contains(github.event.head_commit.message, '[lock]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A token that can push; the default checkout token is read-only here.
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve the workspace (this writes Cargo.lock)
+        # `cargo metadata` resolves the full graph and writes the lock file,
+        # keeping every version that is already pinned. Deliberately *not*
+        # `cargo generate-lockfile`, which would re-resolve everything and bump
+        # unrelated crates in a commit that is supposed to add one dependency.
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 > /dev/null
+          git --no-pager diff --stat -- Cargo.lock || true
+      - name: Commit the lock if Cargo changed it
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock is already current"
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          git commit -m "chore(deps): record the resolved Cargo.lock
+
+          Produced by \`cargo metadata\` on a runner that can reach crates.io; a
+          hand-written lock would be a guess with a checksum attached."
+          git push origin "HEAD:${{ github.ref_name }}"

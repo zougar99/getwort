@@ -161,6 +161,7 @@ fn main() {
                 host: "127.0.0.1".to_string(),
                 data_dir: data_dir.clone(),
                 desktop: true,
+                store: None,
             })
             .await
         }) {
