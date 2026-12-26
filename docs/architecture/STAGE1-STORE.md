@@ -172,7 +172,28 @@ losses.
 
 ---
 
-## 4. The SQLite plan (design, not code)
+## 3b. The SQLite adapter, as built
+
+The adapter is **Implemented · Connected · Tested** in CI (`52012198515`:
+engine tests green, 180 lib + 22 integration + 15 in the other test binaries).
+What is *not* claimed: a long-running profile on a user's machine, or a real
+power-loss. What is proven:
+
+| Property | How | Test |
+| --- | --- | --- |
+| one trait call = one transaction | `save_state` / `save_history` / `save_dna` / `save_hosts` each open a transaction, replace their rows, commit | contract test + `a_transaction_that_does_not_commit_leaves_nothing_behind` |
+| WAL + busy timeout + `synchronous=NORMAL` | set at `open`, mode read back and logged | `the_database_is_in_wal_mode` |
+| schema versioning | `PRAGMA user_version`; a migration sets it inside its own transaction | `a_database_from_a_newer_build_is_refused_not_guessed` |
+| JSON → SQLite migration | `import_json()` writes through the trait, then archives `state.json`/`history.json`/`dna.json`/`hosts.json` as `*.migrated-<ms>` | `a_json_profile_is_imported_once_and_the_files_are_kept`, and an engine-level test |
+| data preserved | settings, downloads, history, DNA, hosts and the lifetime counter round-trip | the shared `contract()` against **three** backends |
+| backend choice | `StartOptions.store` (tests) or `GETWORT_STORE` (runtime); the one line that names a concrete backend is `lib.rs::build_store` | engine runs on SQLite and survives a restart |
+
+A database that will not open does not stop the engine: it logs the reason and
+uses the JSON store, so a broken file costs the user a log line rather than their
+session. Opening *both* is not possible by construction — `build_store` returns
+one `Arc<dyn Store>`.
+
+## 4. The SQLite plan as designed (kept for the reasoning)
 
 The JSON backend is correct but the wrong shape at scale: every save rewrites
 the whole download list, and two processes cannot share it. SQLite replaces the
@@ -215,11 +236,12 @@ step is a one-time import: read `state.json` through `JsonStore`, write through
 deleting it. `GETWORT_DATA_DIR` points both backends at the same directory, so a
 user can hold two builds side by side during the transition.
 
-**Not done.** No `rusqlite` dependency is added yet: the sandbox cannot reach
-crates.io (no TLS egress to the registry from here), so a dependency added
-blindly cannot be compiled or tested in this session, and shipping an untested
-persistence path is exactly the kind of change Stage 1 exists to prevent. The
-adapter lands with the environment that can build and test it.
+**How the dependency got locked.** This sandbox cannot reach the registry
+(`index.crates.io` and `static.crates.io` answer `000`), so `rusqlite` could not
+be locked where it was added. `.github/workflows/lock.yml` resolves the workspace
+on a runner that can, and commits the `Cargo.lock` Cargo produced — the lock is
+real, minimal (96 lines added, `rusqlite 0.32.1` + `libsqlite3-sys`), and was
+never hand-written.
 
 ---
 
@@ -231,6 +253,7 @@ Concrete, with IDs, so the claims can be checked rather than believed.
 | --- | --- | --- |
 | Engine unit + integration tests | `cargo test` (CI, `Engine · tests`) | 156 unit + 16 integration, run `51988074324` green |
 | Store tests | included above, `store.rs` | 7 tests (contract × 2 backends — state, history, DNA, hosts, token — concurrency, mode, quarantine) |
+| SQLite adapter | `sqlite_store.rs`, same `contract()` | 7 tests + the shared contract against a **third** backend; run `52012198515` (180 lib, 22 integration, 15 other, 0 failed) |
 | Split boundaries | `engine/tests/engine.rs` | route table still registered, foreign `Host`/`Origin` refused before routing, download list survives a restart, a broken `state.json` does not stop startup |
 | API regression after the split | same suite | run `51996686981` green, all jobs success |
 | UI | `npx tsc -b --noEmit && npm run build && node test/smoke.mjs` | 18 passed, 0 failed |
