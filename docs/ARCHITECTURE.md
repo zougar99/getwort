@@ -731,6 +731,33 @@ for the user who installed it. Pairing remains for the HTTP fallback only.
   a 336×148 always-on-top window with the speed, the current file's progress and
   pause/resume, styled by the `.mini` rules in `styles.css`.
 
+## 4b. Browser extension (`extension/`)
+
+TypeScript in `src/`, bundled with esbuild by `scripts/build.mjs`, packaged for two
+stores from one `manifest.json`.
+
+| Piece | What it is |
+|---|---|
+| `src/background.ts` | The MV3 service worker (2.4k lines): click capture, download take-over, link grabber, media sniffer, badge, context menus, the message router. Bundled, because it imports the three modules below. |
+| `src/lib/protocol.ts` | The contract with the host and the engine: `NATIVE_HOST`, the port window, the framed message shapes, `/api/health`'s fields, the disconnect classification. No browser, no network — a rename here is a compile error there. |
+| `src/lib/settings.ts` | One typed `Settings` interface and one list of defaults, coerced on read. There used to be two hand-written lists that disagreed, so `paused`, `excludedSites`, `bypassKey`, `sniffMedia` and `preflight` were read out of a snapshot that never had them. |
+| `src/lib/transport.ts` | How the engine is reached: native pipe first, then a scan of 5178…5197 that must answer `app: "getwort"`, one re-scan on failure, pairing, the health probe. Typed, shared by the worker and every page. |
+| `src/{popup,options,media,clickguard,ask,welcome,diagnose,i18n}.ts` | Pages and content scripts. No imports, so they are transpiled in place and keep their top-level functions global, which is how the HTML loads them. |
+| `scripts/zip.mjs` | The archive writer: entries sorted, every timestamp pinned to 1980-01-01, fixed attributes, deflate level 9. Two builds of one tree produce the same bytes, so a published SHA-256 can be reproduced. |
+
+`npm run typecheck --workspace extension` is the strict project (`src/lib`); the
+pages are held to `tsconfig.all.json`, which reports how many typing gaps remain
+(202 today, from 251) — a ratchet, per file, printed by CI on every run.
+
+The build is what is tested: `extension/test/run.mjs` builds first, then runs six
+suites (sniffer, capture, pairing, diagnose, i18n, compat — 168 cases), three of
+them against `dist/chrome/background.js` in a `vm` with a `chrome` stand-in. That
+proves the logic and not the packaging, which is what the `browser-e2e` CI job is
+for: a real Chromium loads the built folder, the MV3 worker starts, the popup is
+screenshotted, and the page opens the native messaging pipe to a `getwort-host`
+built from the same commit — a proxied `GET /api/state` answers 200 while the same
+request from the page is 401, because only the host has the engine's token.
+
 ## 5. Desktop shell (`src-tauri/`)
 
 `main.rs` builds a Tokio runtime, starts the engine on **5178** — walking up to

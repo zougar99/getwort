@@ -217,10 +217,22 @@ jobs:
         run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | tee host-build.log
       - name: Register the host exactly as the installer does
         run: |
+          set -euo pipefail
           ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | tee install.log
           ./target/release/getwort-host --doctor | tee -a install.log
           test -f "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
           grep -q 'elejdlbdkkmokmoppaegakokkejkkgbb' "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
+          # Chromium derives the user-level native messaging directory from its own
+          # product name, and a Chrome-for-Testing build does not necessarily call
+          # itself "chromium". Rather than guess, put the *installed* manifest (the
+          # one the host wrote, never a hand-made copy) where every plausible name
+          # would look, and print what ended up where.
+          for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser; do
+            mkdir -p "$HOME/.config/$product/NativeMessagingHosts"
+            cp "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" \
+               "$HOME/.config/$product/NativeMessagingHosts/com.getwort.host.json"
+          done
+          ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json | tee -a install.log
       - name: Start the engine with a token the browser never sees
         run: |
           set -e
@@ -250,7 +262,12 @@ jobs:
           # the same claim as "a browser loads this package", and only one of them
           # is what a user does.
           GETWORT_E2E_HEADFUL: '1'
-        run: xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee e2e.log
+        # `set -o pipefail`, or `tee` decides the exit status and a failing test
+        # reports a green job. That is exactly how this job said "success" once
+        # while the evidence comment said the host was not found.
+        run: |
+          set -o pipefail
+          xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee e2e.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -320,17 +337,35 @@ jobs:
       - name: The host registers itself, in the registry, and says so
         shell: pwsh
         run: |
-          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | Tee-Object -FilePath host.log
-          .\target\release\getwort-host.exe --doctor | Tee-Object -FilePath host.log -Append
-          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host"
-          if ($LASTEXITCODE -ne 0) { throw 'the Chrome registry key was not written' }
-          reg query "HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host"
-          if ($LASTEXITCODE -ne 0) { throw 'the Firefox registry key was not written' }
-          $manifest = Get-Content "$env:APPDATA\GetWort\com.getwort.host.json" -Raw | ConvertFrom-Json
-          if (-not $manifest.allowed_origins -or -not $manifest.allowed_extensions) {
-            throw 'the merged manifest must carry both keys, or one browser family refuses'
+          # Every line of this step lands in host.log, including stderr from `reg`
+          # and from the host itself: an assertion whose reason is invisible is a
+          # test that can only say "failed".
+          function Say($line) { $line | Tee-Object -FilePath host.log -Append }
+          function Verify($ok, $what) {
+            Say ("{0}  {1}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $what)
+            if (-not $ok) { throw $what }
           }
-          if (-not (Test-Path $manifest.path)) { throw "the manifest points at $($manifest.path), which does not exist" }
+          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb *>&1 | Tee-Object -FilePath host.log
+          .\target\release\getwort-host.exe --doctor *>&1 | Tee-Object -FilePath host.log -Append
+
+          Say '--- the registry keys Chrome and Firefox read ---'
+          $chrome = reg query 'HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host' 2>&1
+          Say ($chrome -join "`n")
+          Verify ($LASTEXITCODE -eq 0) 'the Chrome registry key exists'
+          $mozilla = reg query 'HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host' 2>&1
+          Say ($mozilla -join "`n")
+          Verify ($LASTEXITCODE -eq 0) 'the Firefox registry key exists'
+
+          Say '--- what both keys point at ---'
+          $path = "$env:APPDATA\GetWort\com.getwort.host.json"
+          Verify (Test-Path $path) "the merged manifest exists at $path"
+          $raw = Get-Content $path -Raw
+          Say $raw
+          $manifest = $raw | ConvertFrom-Json
+          Verify ([bool]$manifest.allowed_origins) 'the merged manifest carries allowed_origins (Chromium)'
+          Verify ([bool]$manifest.allowed_extensions) 'the merged manifest carries allowed_extensions (Firefox)'
+          Verify ($manifest.allowed_origins -contains 'chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/') 'the Chromium origin is the id this build ships'
+          Verify (Test-Path $manifest.path) "the manifest points at a file that exists: $($manifest.path)" 
       - name: A real download, over HTTP, from the release binary
         shell: pwsh
         run: |

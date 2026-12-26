@@ -22,7 +22,7 @@
  *   GETWORT_E2E_HEADFUL   1 = show the window (use `xvfb-run -a` on a runner)
  *   GETWORT_E2E_EVIDENCE  where to write the JSON result (default e2e.json)
  */
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +41,44 @@ const check = (name, ok, detail) => {
   if (!ok) throw new Error(name);
 };
 
-const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'getwort-e2e-')), {
+const profile = mkdtempSync(join(tmpdir(), 'getwort-e2e-'));
+const manifestName = 'com.getwort.host.json';
+
+/**
+ * Where a browser looks for a native host manifest is three conventions, not one:
+ * the product directories under `~/.config`, and — for a browser started with
+ * `--user-data-dir` — the profile itself. `getwort-host --install-native-host`
+ * writes the first group; this copies the one it wrote into the profile as well,
+ * so the test does not depend on which convention this Chromium build uses. It
+ * copies the *installed* file: a hand-written manifest here would test nothing.
+ */
+const candidates = [
+  join(profile, 'NativeMessagingHosts'),
+  join(process.env.HOME || '', '.config', 'chromium', 'NativeMessagingHosts'),
+  join(process.env.HOME || '', '.config', 'google-chrome', 'NativeMessagingHosts'),
+];
+let installedFrom = '';
+for (const dir of candidates) {
+  const source = join(dir, manifestName);
+  if (existsSync(source)) {
+    installedFrom = source;
+    break;
+  }
+}
+if (installedFrom) {
+  for (const dir of candidates) {
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, manifestName);
+    if (target !== installedFrom) copyFileSync(installedFrom, target);
+  }
+}
+evidence.hostManifest = {
+  installedFrom,
+  copies: candidates.map((dir) => ({ dir, exists: existsSync(join(dir, manifestName)) })),
+};
+console.log(`host manifest: ${installedFrom || 'not found in any of ' + candidates.join(', ')}`);
+
+const context = await chromium.launchPersistentContext(profile, {
   headless: process.env.GETWORT_E2E_HEADFUL ? false : true,
   args: [
     `--disable-extensions-except=${extensionPath}`,
