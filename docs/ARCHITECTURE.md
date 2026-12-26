@@ -10,15 +10,22 @@ downloading, and a UI that only ever talks to it over local HTTP.**
 └───────────────┬───────────────────────────────────────────────▲───────────────┘
                 │                                               │
 ┌───────────────▼──────────────────  engine/ (Rust)  ────────────┴───────────────┐
-│  api.rs      axum router: REST, SSE, embedded static files                     │
+│  api/        axum router (mod.rs) + one file per responsibility:               │
+│              guard (Host/Origin), auth, pairing, error, prelude,               │
+│              handlers/* (one per feature), static_files (embedded UI)          │
 │  manager.rs  Shared state: downloads, settings, queue, scheduler, events        │
 │  job.rs      one download: probe → segments → workers → fsync → rename          │
 │  probe.rs    1-byte Range probe (size, range support, filename)                 │
 │  ratelimit.rs token bucket (global speed limit)                                 │
-│  store.rs    state.json, written atomically                                     │
+│  store.rs    `Store` trait: atomic, serialised, fallible persistence            │
+│              (JsonStore today; SqliteStore planned)                             │
 │  config.rs   paths, defaults, disk info                                         │
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+The API split and the `Store` contract are Stage 1 (#34); the reasoning, the
+transaction boundary and the SQLite plan are in
+[`docs/architecture/STAGE1-STORE.md`](architecture/STAGE1-STORE.md).
 
 ## 1. Process model
 
