@@ -59,6 +59,18 @@ fn classify(args: &[String]) -> Mode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Said out loud, on stdout's sibling, because a browser owns this process's
+    // stderr and *does* forward it to its own log: "the extension does nothing"
+    // with this line in the log at least says whether the host ran at all, with
+    // what arguments, and where it thinks its data directory is.
+    eprintln!(
+        "getwort-host {} pid={} argv={:?} data_dir={} engine_env={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        args,
+        getwort_engine::config::data_dir().display(),
+        std::env::var("GETWORT_DATA_DIR").ok(),
+    );
     let mode = classify(&args);
 
     let result = match mode {
