@@ -116,6 +116,11 @@ export interface Settings {
   doneDialog?: boolean;
   /** Short code the browser extension trades for the API token. */
   pairingCode: string;
+  /**
+   * Unix ms when the pairing code stops working (0 or absent = no window open).
+   * The engine hands out a ten-minute window and replaces the code on success.
+   */
+  pairingExpiresAt?: number;
   /** Where yt-dlp lives; empty means "on PATH". */
   ytDlpBin: string;
   /** Hugging Face token, for gated repositories. */

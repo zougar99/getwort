@@ -89,6 +89,9 @@ pub struct Shared {
     /// Fingerprint of the per-host lessons already on disk, so `hosts.json` is
     /// only rewritten when a server actually taught us something new.
     pub remembered: Mutex<String>,
+    /// (failed pairing attempts, window start in unix ms) — audit S4: the code
+    /// was 40 bits with no rate limit, so it had to be guessed rather than met.
+    pub pair_attempts: Mutex<(u32, u64)>,
 }
 
 impl Shared {
@@ -96,6 +99,44 @@ impl Shared {
 
     pub fn settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Count one failed pairing attempt; `false` means "too many, answer 429".
+    pub fn note_pair_attempt(&self, now: u64) -> bool {
+        let mut guard = self.pair_attempts.lock().unwrap();
+        let (count, start) = *guard;
+        if start == 0 || now.saturating_sub(start) >= PAIR_WINDOW_MS {
+            *guard = (1, now);
+            return true;
+        }
+        let made = count.saturating_add(1);
+        *guard = (made, start);
+        // The twentieth wrong code is still answered as "wrong"; the next one is
+        // the one that says "stop asking" — a human mistyping is not an attack.
+        made <= PAIR_MAX_ATTEMPTS
+    }
+
+    /// Clear the attempt counter — a successful pair, or a freshly generated code.
+    pub fn clear_pair_attempts(&self) {
+        let mut guard = self.pair_attempts.lock().unwrap();
+        *guard = (0, 0);
+    }
+
+    /// Put a new code in place with a fresh window, and return it.
+    ///
+    /// Called after a successful pair: the code that was just used is dead, so a
+    /// second caller holding it learns nothing.
+    pub fn rotate_pairing_code(&self) -> String {
+        let code = new_pairing_code();
+        let now = now_ms();
+        {
+            let mut settings = self.settings.lock().unwrap();
+            settings.pairing_code = code.clone();
+            settings.pairing_expires_at = pairing_window_end(now);
+        }
+        self.clear_pair_attempts();
+        self.mark_dirty();
+        code
     }
 
     /// Cheap clone of the HTTP client (reqwest clients are `Arc` inside).
@@ -1189,8 +1230,11 @@ impl Shared {
         }
         if let Some(value) = patch.get("pairingCode").and_then(|value| value.as_str()) {
             let code = normalise_pairing_code(value);
-            if code.len() == 8 {
+            if code.len() == 8 && code != settings.pairing_code {
+                // Typing or generating a code in Settings opens a fresh window;
+                // without this the UI would show a code the engine already refuses.
                 settings.pairing_code = code;
+                settings.pairing_expires_at = pairing_window_end(now_ms());
             }
         }
         if let Some(value) = patch.get("askWhereToSave").and_then(|value| value.as_bool()) {
@@ -1961,6 +2005,35 @@ pub fn new_pairing_code() -> String {
         .collect()
 }
 
+/// How long a pairing code stays usable after it is generated.
+///
+/// Ten minutes is long enough to read a code off the desktop and type it into a
+/// browser, and short enough that a code photographed last week is worthless.
+pub const PAIR_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// Wrong codes one window tolerates; the attempt after the twentieth is 429.
+pub const PAIR_MAX_ATTEMPTS: u32 = 20;
+
+/// Is `expires_at` in the past? `0` means "no window was ever opened", which is
+/// treated the same way: a code nobody timetabled cannot be trusted.
+pub fn pairing_expired(expires_at: u64, now: u64) -> bool {
+    expires_at == 0 || now >= expires_at
+}
+
+/// End of a window that starts now.
+pub fn pairing_window_end(now: u64) -> u64 {
+    now.saturating_add(PAIR_WINDOW_MS)
+}
+
+/// May the caller try another code? `count` is how many wrong codes were tried
+/// in the window that began at `window_start`. A stale window resets itself.
+pub fn pairing_attempt_allowed(count: u32, window_start: u64, now: u64) -> bool {
+    if window_start == 0 || now.saturating_sub(window_start) >= PAIR_WINDOW_MS {
+        return true;
+    }
+    count < PAIR_MAX_ATTEMPTS
+}
+
 /// Strip the dashes and spaces a human types along with the code.
 pub fn normalise_pairing_code(raw: &str) -> String {
     raw.chars()
@@ -2259,5 +2332,68 @@ mod autostart_tests {
         assert_eq!(lines[0], "[Desktop Entry]");
         assert!(lines.iter().all(|line| !line.trim().is_empty()));
         assert!(lines.iter().filter(|line| line.contains('=')).count() >= 5);
+    }
+}
+
+/// Audit S4: the pair code is a 40-bit secret, so it gets a lifetime and a
+/// ceiling on guesses. These are the pure decisions behind `/api/pair`.
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn pairing_expires_at_the_boundary() {
+        // No window recorded is not an open window.
+        assert!(pairing_expired(0, NOW));
+        assert!(!pairing_expired(NOW + 1, NOW));
+        assert!(pairing_expired(NOW, NOW));
+        assert!(pairing_expired(NOW - 1, NOW));
+    }
+
+    #[test]
+    fn window_lasts_ten_minutes() {
+        assert_eq!(PAIR_WINDOW_MS, 600_000);
+        assert_eq!(pairing_window_end(NOW), NOW + 600_000);
+        // The code stops working exactly when the window does.
+        assert!(!pairing_expired(pairing_window_end(NOW), NOW));
+        assert!(pairing_expired(pairing_window_end(NOW), NOW + 600_000));
+    }
+
+    #[test]
+    fn guesses_are_capped_inside_one_window() {
+        // `count` is how many wrong codes the caller has already tried: twenty of
+        // them are tolerated, and the twenty-first is the one that is refused.
+        assert!(pairing_attempt_allowed(0, NOW, NOW));
+        assert!(pairing_attempt_allowed(PAIR_MAX_ATTEMPTS - 1, NOW, NOW));
+        assert!(!pairing_attempt_allowed(PAIR_MAX_ATTEMPTS, NOW, NOW));
+        assert!(!pairing_attempt_allowed(u32::MAX, NOW, NOW));
+    }
+
+    #[test]
+    fn a_stale_window_forgets_the_attempts() {
+        assert!(pairing_attempt_allowed(PAIR_MAX_ATTEMPTS, 0, NOW));
+        assert!(pairing_attempt_allowed(
+            PAIR_MAX_ATTEMPTS,
+            NOW - PAIR_WINDOW_MS,
+            NOW
+        ));
+        assert!(pairing_attempt_allowed(
+            u32::MAX,
+            NOW - PAIR_WINDOW_MS - 1,
+            NOW
+        ));
+    }
+
+    #[test]
+    fn a_fresh_code_opens_a_window() {
+        let code = new_pairing_code();
+        // Dashes, spaces and capital letters are what a human types; they must all
+        // normalise to the same eight characters the engine stores.
+        let typed = format!(" {} ", code.to_uppercase());
+        assert_eq!(normalise_pairing_code(&typed), code);
+        assert_eq!(normalise_pairing_code(&code), code);
+        assert!(pairing_expired(0, NOW), "a code with no window is refused");
     }
 }

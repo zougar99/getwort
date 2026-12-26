@@ -821,3 +821,148 @@ async fn mission_control_dna_and_autopilot_follow_a_finished_file() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&target);
 }
+
+/// Audit S4: eight characters is forty bits. Without a lifetime and a ceiling on
+/// guesses, the pair code was a permanent password to the API token.
+#[tokio::test]
+async fn a_pair_code_is_single_use_and_guesses_are_capped() {
+    let root = work_dir("pairing");
+    let server = engine(&root).await;
+    let client = reqwest::Client::new();
+
+    let state: serde_json::Value = client
+        .get(format!("{}/api/state", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = state["settings"]["pairingCode"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(code.len(), 8, "the engine generated an eight-character code");
+    assert!(
+        state["settings"]["pairingExpiresAt"].as_u64().unwrap_or(0) > 0,
+        "the code carries a window from the moment it exists"
+    );
+
+    let health: serde_json::Value = client
+        .get(format!("{}/api/health", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["pairing"], true, "the window is open");
+    assert!(
+        health["pairingExpiresIn"].as_u64().unwrap_or(0) > 0,
+        "health says how long the window has left"
+    );
+
+    let wrong = client
+        .post(format!("{}/api/pair", server.url))
+        .json(&json!({ "code": "ZZZZZZZZ" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 403, "a wrong code is refused");
+
+    let paired = client
+        .post(format!("{}/api/pair", server.url))
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paired.status().as_u16(), 200);
+    let paired: serde_json::Value = paired.json().await.unwrap();
+    let token = paired["token"].as_str().unwrap_or_default().to_string();
+    assert!(!token.is_empty(), "pairing hands back the token");
+
+    // The code that was just spent is replaced, so a second caller holding it —
+    // a shoulder-surfer, a screenshot, a log line — learns nothing.
+    let after: serde_json::Value = client
+        .get(format!("{}/api/state", server.url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rotated = after["settings"]["pairingCode"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert_ne!(rotated, code, "pairing replaces the code");
+    assert_eq!(rotated.len(), 8);
+
+    let replay = client
+        .post(format!("{}/api/pair", server.url))
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 403, "the spent code is dead");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The other half of S4: a machine cannot sit there guessing. Nineteen wrong
+/// codes are answered normally (a human mistyping is not an attack); the next
+/// one is refused for the rest of the window.
+#[tokio::test]
+async fn too_many_wrong_pair_codes_are_refused() {
+    let root = work_dir("pairing-limit");
+    let server = engine(&root).await;
+    let client = reqwest::Client::new();
+    let state: serde_json::Value = client
+        .get(format!("{}/api/state", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = state["settings"]["pairingCode"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    for attempt in 0..20 {
+        let response = client
+            .post(format!("{}/api/pair", server.url))
+            .json(&json!({ "code": "ZZZZZZZZ" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            403,
+            "wrong code #{attempt} is simply wrong"
+        );
+    }
+
+    // The refusal is about guessing, not about the code: the right code waits too.
+    let blocked = client
+        .post(format!("{}/api/pair", server.url))
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status().as_u16(), 429, "the window is exhausted");
+
+    let health: serde_json::Value = client
+        .get(format!("{}/api/health", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["pairing"], true, "the window itself is still open");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

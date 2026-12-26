@@ -112,6 +112,12 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     if settings.pairing_code.trim().is_empty() {
         settings.pairing_code = crate::manager::new_pairing_code();
     }
+    // A code from an older build has no window (audit S4: it never expired). Give
+    // it one now, so a restart makes it usable for ten minutes and then not — the
+    // user can always generate a fresh one under Settings → Browser integration.
+    if settings.pairing_expires_at == 0 {
+        settings.pairing_expires_at = crate::manager::pairing_window_end(crate::util::now_ms());
+    }
     let mut downloads = snapshot.downloads;
     let all_time = snapshot.all_time_downloaded;
 
@@ -166,6 +172,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         started: Instant::now(),
         last_save: Mutex::new(Instant::now()),
         remembered: Mutex::new(String::new()),
+        pair_attempts: Mutex::new((0, 0)),
     });
 
     // Servers remember: bring back the per-host limits learned before the last

@@ -58,6 +58,16 @@ function randomPairingCode(): string {
   return Array.from(bytes, (byte) => PAIR_ALPHABET[byte % PAIR_ALPHABET.length]).join('');
 }
 
+/**
+ * Minutes left on the pairing window, `0` when it has run out, `null` when the
+ * engine never opened one. Rounded up so "1" means "still good".
+ */
+function pairingMinutesLeft(expiresAt: number | undefined, now: number): number | null {
+  if (!expiresAt) return null;
+  const left = expiresAt - now;
+  return left <= 0 ? 0 : Math.ceil(left / 60_000);
+}
+
 function formatAgo(at: number): string {
   const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
   if (seconds < 90) return 'just now';
@@ -245,6 +255,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, [section]);
 
   const turboLeft = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - now) / 60_000)) : 0;
+  const pairMinutes = pairingMinutesLeft(settings.pairingExpiresAt, now);
 
   const saveRules = (next: Rule[]) => {
     setRules(next);
@@ -1736,10 +1747,18 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-note">
                     Type this code into <b>extension options → Pairing</b> once. The extension trades
                     it for the API token, so the token itself never leaves the app unless you paste it.
+                    The code works for ten minutes and is replaced as soon as it is used — pair one
+                    browser, then read the next code if you have a second one.
                   </div>
                   <Row
                     title="Pairing code"
-                    description="Readable out loud over the phone to another machine on your loopback. Regenerating signs every paired browser out."
+                    description={
+                      pairMinutes === null
+                        ? 'No window is open — press New code to get one that works.'
+                        : pairMinutes === 0
+                          ? 'This code has expired. Press New code to open a fresh ten-minute window.'
+                          : `Works for another ${pairMinutes} minute${pairMinutes === 1 ? '' : 's'}. Regenerating signs every paired browser out.`
+                    }
                   >
                     <span className="hint-text mono">{settings.pairingCode || '—'}</span>
                   </Row>

@@ -329,7 +329,11 @@ async fn health(State(shared): State<Arc<Shared>>) -> Json<Value> {
         "tokenRequired": !settings.api_token.trim().is_empty(),
         // Whether POST /api/pair is worth trying. The code itself never leaves the
         // app: an unauthenticated caller could otherwise pair from the LAN.
-        "pairing": !settings.pairing_code.trim().is_empty(),
+        "pairing": !settings.pairing_code.trim().is_empty()
+            && !crate::manager::pairing_expired(settings.pairing_expires_at, crate::util::now_ms()),
+        // Seconds left on the window, 0 when none is open. Additive: an older
+        // client ignores it, the extension uses it to stop guessing.
+        "pairingExpiresIn": pairing_seconds_left(settings.pairing_expires_at, crate::util::now_ms()),
         // Prism's `hello`: the one setting the client cannot guess because the
         // app owns it. Without this the "ask where to save" toggle in the app
         // changed nothing in the extension, which kept its own copy.
@@ -350,12 +354,31 @@ async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Res
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     let offered = crate::manager::normalise_pairing_code(offered);
+    let now = crate::util::now_ms();
+
+    // Guessing is answered before the comparison, not after it: 40 bits with no
+    // limit was the audit's S4, and a 429 says "come back later" without telling
+    // the caller whether the guess was close.
+    if !shared.note_pair_attempt(now) {
+        shared.log("warn", "pairing rejected: too many attempts".to_string());
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many wrong pairing codes. Wait ten minutes, or generate a new code under Settings → Browser integration.",
+        ));
+    }
     if offered.is_empty() {
         return Err(ApiError::bad_request("Send the pairing code"));
     }
 
-    let expected = shared.settings().pairing_code;
-    if offered != crate::manager::normalise_pairing_code(&expected) {
+    let settings = shared.settings();
+    if crate::manager::pairing_expired(settings.pairing_expires_at, now) {
+        shared.log("warn", "pairing rejected: the code expired".to_string());
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "That pairing code has expired. Open Settings → Browser integration in GetWort and generate a new one.",
+        ));
+    }
+    if offered != crate::manager::normalise_pairing_code(&settings.pairing_code) {
         shared.log("warn", "pairing rejected: wrong code".to_string());
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -364,7 +387,7 @@ async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Res
     }
 
     let token = {
-        let current = shared.settings().api_token;
+        let current = settings.api_token.clone();
         if current.trim().is_empty() {
             let fresh = crate::manager::new_api_token();
             shared.update_settings(&json!({ "apiToken": fresh })).api_token
@@ -372,12 +395,25 @@ async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Res
             current
         }
     };
-    shared.log("info", "browser extension paired".to_string());
+    // Single use: the code just spent is replaced, so a second caller holding it
+    // is refused on the next attempt rather than paired twice.
+    shared.rotate_pairing_code();
+    shared.log("info", "browser extension paired; the code was replaced".to_string());
     Ok(Json(json!({
         "ok": true,
         "token": token,
         "version": env!("CARGO_PKG_VERSION"),
+        "pairingExpiresIn": pairing_seconds_left(shared.settings().pairing_expires_at, now),
     })))
+}
+
+/// Whole seconds left on a pairing window, rounded up; 0 when it is closed.
+fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
+    if crate::manager::pairing_expired(expires_at, now) {
+        return 0;
+    }
+    let left = expires_at.saturating_sub(now);
+    (left + 999) / 1000
 }
 
 async fn state(State(shared): State<Arc<Shared>>) -> Json<Value> {

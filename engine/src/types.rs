@@ -331,6 +331,12 @@ pub struct Settings {
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
     pub pairing_code: String,
+    /// Unix ms when `pairing_code` stops working, or 0 when no window is open.
+    ///
+    /// The code used to live forever and was never cleared after a successful
+    /// pair, which made it a permanent password to the API token (audit S4).
+    #[serde(default)]
+    pub pairing_expires_at: u64,
     /// Category → folder, learned by the "remember this folder" checkbox in the
     /// save dialog. Consulted before the auto-sort subfolder.
     #[serde(default)]
@@ -416,6 +422,7 @@ impl Default for Settings {
             watchers: Vec::new(),
             api_token: String::new(),
             pairing_code: String::new(),
+            pairing_expires_at: 0,
             yt_dlp_bin: String::new(),
             category_dirs: HashMap::new(),
             ask_where_to_save: true,
