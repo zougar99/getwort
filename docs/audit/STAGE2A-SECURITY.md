@@ -284,7 +284,7 @@ interact with auth at all.
 | S6 | token accepted in query string | Medium | open |
 | S7 | desktop credential = `window.prompt` + `localStorage` | Medium | **fixed for the desktop** — §7.4; the browser prompt remains as the dev path |
 | S8 | Tauri `csp: null`, no `capabilities/` | Medium | open (runtime audit `BLOCKED`) |
-| S9 | 12 broad permissions; token with no TTL | Medium | open |
+| S9 | 12 broad permissions; token with no TTL | Medium | **token TTL fixed** — §7.6; the permission list is #61 |
 | S10 | LAN plain HTTP, PIN in query | Medium | latent (zero UI call sites), `BLOCKED` until TLS (O-2) |
 | S11 | credentials in plaintext `state.json` | Low/Medium | documented in UI |
 | S12 | native host forwards page-supplied token | Low | by design |
@@ -371,7 +371,33 @@ the window is recreated.
   and three tests over the pure `resolve_token` order in `engine/src/bin/getwort.rs`;
 * verification: run `51983348821` on `3170e03`: `Engine · tests: success`, 8/8 jobs.
 
-### 7.6 Still open after §7
+### 7.6 S9 — the extension token expires and re-pairs loudly · P4 (#50)
+
+* commit `4976c22`;
+* `pairingTokenExpiresAt` is stamped thirty days out on every pairing
+  (`PAIRING_TTL_MS`); a token from an older build, with no expiry, is accepted once
+  and stamped then, so an upgrade does not log every browser out;
+* an expired token is dropped, `unauthorized` is set so the popup and the diagnose
+  page say "pair again", and the next call goes out with no `Authorization` header
+  — the engine's 401 then raises the message the user already knows. Never a
+  silent drop;
+* a refused (401) token is dropped for the same reason;
+* tested: `extension/test/pairing.test.mjs`, 24 cases in a VM with a `chrome`
+  stand-in against a local server that demands a bearer token — asserted on the
+  wire as well as in storage. Now a CI step; the five extension harnesses total
+  145 cases.
+
+### 7.7 The default itself is not flipped — P7 (#53) stays open
+
+Every part of the chain is in place, and the last step is deliberately not taken:
+flipping `api_token` on by default would ship a change whose failure mode — the
+extension silently stops capturing, or the desktop greets its user with a prompt —
+cannot be observed from this environment (no display, no browser, no extension
+install). The acceptance asks for a four-client matrix green, so the issue stays
+open with its remaining items listed. This is a **Blocked** verification, not a
+missing implementation.
+
+### 7.8 Still open after §7
 
 S1 (open by default — the default itself, #53), S2 (Host/Origin validation: written and unit-tested,
 not enabled end-to-end), S5 (constant-time compare), S6 (token in the query string), S8 (`csp: null`,
