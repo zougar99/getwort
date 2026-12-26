@@ -194,6 +194,222 @@ jobs:
           { echo '### Extension build or typecheck failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
+  browser-e2e:
+    name: Browser · Chrome loads the package and talks to the host
+    # Not "does it compile". This launches Chromium with the built package, waits
+    # for the MV3 service worker, and has that page open the native messaging pipe
+    # to a `getwort-host` binary built from this commit, which in turn talks to a
+    # real engine on 127.0.0.1 with a token the browser was never given. The
+    # difference between the proxied 200 and the direct 401 *is* the claim that the
+    # host authenticates.
+    runs-on: ubuntu-latest
+    needs: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace extension
+      - name: Build the programs the browser will actually start
+        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | tee host-build.log
+      - name: Register the host exactly as the installer does
+        run: |
+          ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | tee install.log
+          ./target/release/getwort-host --doctor | tee -a install.log
+          test -f "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
+          grep -q 'elejdlbdkkmokmoppaegakokkejkkgbb' "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
+      - name: Start the engine with a token the browser never sees
+        run: |
+          set -e
+          export GETWORT_DATA_DIR="$RUNNER_TEMP/getwort-data"
+          mkdir -p "$GETWORT_DATA_DIR"
+          GETWORT_PORT=5178 nohup ./target/release/getwort-server > engine.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:5178/api/health > /dev/null; then break; fi
+            sleep 0.5
+          done
+          curl -s http://127.0.0.1:5178/api/health; echo
+          curl -sf -X PATCH -H 'Content-Type: application/json' \
+            -d '{"apiToken":"e2e-token-from-ci"}' http://127.0.0.1:5178/api/settings > /dev/null
+          ls -l "$GETWORT_DATA_DIR/api_token"
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5178/api/state)
+          echo "direct /api/state without a token: HTTP $code"
+          test "$code" = "401"
+      - name: Playwright's Chromium
+        run: |
+          npm install --no-save playwright@1.49.1
+          npx playwright install --with-deps chromium
+      - name: Load the extension in a real browser
+        env:
+          GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
+          GETWORT_ENGINE_PORT: '5178'
+          # A visible window under Xvfb: "headless extension loading works" is not
+          # the same claim as "a browser loads this package", and only one of them
+          # is what a user does.
+          GETWORT_E2E_HEADFUL: '1'
+        run: xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee e2e.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-browser-e2e
+          path: |
+            extension/test/browser/e2e.json
+            extension/test/browser/popup.png
+            e2e.log
+            engine.log
+          if-no-files-found: warn
+      - name: Explain the failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '### Browser end-to-end failed'
+            echo
+            echo '```'
+            tail -c 8000 e2e.log 2>/dev/null || true
+            echo '--- engine ---'
+            tail -c 4000 engine.log 2>/dev/null || true
+            echo '```'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - name: Stop the engine
+        if: always()
+        run: pkill -f getwort-server || true
+
+  windows-runtime:
+    name: Windows · registration, a real download, the token file
+    # The Rust that only Windows compiles, run on Windows: the registry keys the
+    # native host writes, an actual HTTP download the engine performs and hashes,
+    # and the ACL on the token file.
+    runs-on: windows-latest
+    needs: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace extension
+      - name: Build every executable Windows ships
+        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath build.log
+      - name: The host registers itself, in the registry, and says so
+        shell: pwsh
+        run: |
+          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | Tee-Object -FilePath host.log
+          .\target\release\getwort-host.exe --doctor | Tee-Object -FilePath host.log -Append
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" /reg:64
+          if ($LASTEXITCODE -ne 0) { throw 'the Chrome registry key was not written' }
+          reg query "HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host" /reg:64
+          if ($LASTEXITCODE -ne 0) { throw 'the Firefox registry key was not written' }
+          $manifest = Get-Content "$env:APPDATA\GetWort\com.getwort.host.json" -Raw | ConvertFrom-Json
+          if (-not $manifest.allowed_origins -or -not $manifest.allowed_extensions) {
+            throw 'the merged manifest must carry both keys, or one browser family refuses'
+          }
+          if (-not (Test-Path $manifest.path)) { throw "the manifest points at $($manifest.path), which does not exist" }
+      - name: A real download, over HTTP, from the release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'gw'
+          New-Item -ItemType Directory -Force -Path $tmp, "$tmp\www", "$tmp\out", "$tmp\data" | Out-Null
+          # 4 MiB of known bytes: big enough to be a real transfer, small enough to
+          # finish in seconds.
+          $bytes = New-Object byte[] (4MB)
+          (New-Object Random 1234).NextBytes($bytes)
+          $payload = Join-Path $tmp 'www\payload.bin'
+          [IO.File]::WriteAllBytes($payload, $bytes)
+          $expected = (Get-FileHash $payload -Algorithm SHA256).Hash
+          "expected sha256: $expected" | Tee-Object -FilePath download.log
+
+          $server = Start-Process python -ArgumentList '-m','http.server','8901','--bind','127.0.0.1','--directory',"$tmp\www" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+          $env:GETWORT_DATA_DIR = "$tmp\data"
+          $env:GETWORT_PORT = '5190'
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$tmp\engine.log" -RedirectStandardError "$tmp\engine.err"
+
+          $health = $null
+          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+            try { $health = Invoke-RestMethod 'http://127.0.0.1:5190/api/health' } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $health) { Get-Content "$tmp\engine.err" -ErrorAction SilentlyContinue; throw 'the engine never answered /api/health' }
+          "engine up: version $($health.version)" | Tee-Object -FilePath download.log -Append
+
+          $body = @{ urls = @('http://127.0.0.1:8901/payload.bin'); start = $true; dir = "$tmp\out" } | ConvertTo-Json
+          $created = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5190/api/downloads' -ContentType 'application/json' -Body $body
+          "queued: $($created | ConvertTo-Json -Compress)" | Tee-Object -FilePath download.log -Append
+
+          $file = Join-Path $tmp 'out\payload.bin'
+          for ($i = 0; $i -lt 240; $i++) {
+            if (Test-Path $file) {
+              if ((Get-Item $file).Length -eq $bytes.Length) { break }
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not (Test-Path $file)) { throw "the engine never wrote $file" }
+          $actual = (Get-FileHash $file -Algorithm SHA256).Hash
+          "written sha256:  $actual" | Tee-Object -FilePath download.log -Append
+          if ($actual -ne $expected) { throw "the file on disk is not the file that was served" }
+          $downloads = Invoke-RestMethod 'http://127.0.0.1:5190/api/downloads'
+          $downloads | ConvertTo-Json -Depth 4 | Tee-Object -FilePath download.log -Append
+          if (-not ($downloads | ConvertTo-Json -Depth 6 | Select-String -SimpleMatch 'completed')) {
+            throw 'the queue does not report the download as completed'
+          }
+          Stop-Process -Id $engine.Id -Force
+          Stop-Process -Id $server.Id -Force
+      - name: The token file is not readable by other accounts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'gw\data'
+          $env:GETWORT_DATA_DIR = $data
+          $env:GETWORT_PORT = '5191'
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine2.log"
+          $health = $null
+          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+            try { $health = Invoke-RestMethod 'http://127.0.0.1:5191/api/health' } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $health) { throw 'the engine never came back up' }
+          Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5191/api/settings' -ContentType 'application/json' -Body '{"apiToken":"windows-token"}' | Out-Null
+          $token = Join-Path $data 'api_token'
+          if (-not (Test-Path $token)) { throw 'no token file was written' }
+          icacls $token | Tee-Object -FilePath acl.log
+          $acl = Get-Acl $token
+          if (-not $acl.AreAccessRulesProtected) { throw 'the token file still inherits its ACL' }
+          $others = $acl.Access | Where-Object {
+            $_.IdentityReference.Value -notlike "*$env:USERNAME" -and
+            $_.IdentityReference.Value -notlike '*S-1-5-18' # SYSTEM
+          }
+          if ($others) { throw "the token file is readable by: $($others.IdentityReference -join ', ')" }
+          "acl restricted to $($acl.Access.IdentityReference -join ', ')" | Tee-Object -FilePath acl.log -Append
+          $code = try { (Invoke-WebRequest 'http://127.0.0.1:5191/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+          "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath acl.log -Append
+          if ($code -ne 401) { throw "expected 401 without the token, got $code" }
+          Stop-Process -Id $engine.Id -Force
+      - name: Uninstalling removes the keys it wrote
+        shell: pwsh
+        run: |
+          .\target\release\getwort-host.exe --uninstall-native-host | Tee-Object -FilePath uninstall.log
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" /reg:64
+          if ($LASTEXITCODE -eq 0) { throw 'the Chrome key survived the uninstall' }
+          if (Test-Path "$env:APPDATA\GetWort\com.getwort.host.json") { throw 'the merged manifest survived the uninstall' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-windows-runtime
+          path: |
+            download.log
+            acl.log
+            host.log
+            uninstall.log
+            build.log
+          if-no-files-found: warn
+
   ui-smoke:
     name: UI · renders
     runs-on: ubuntu-latest

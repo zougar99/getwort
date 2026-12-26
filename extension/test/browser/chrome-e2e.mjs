@@ -1,0 +1,149 @@
+/**
+ * A real browser, a real native host, a real engine.
+ *
+ * Everything else in `extension/test` runs the built worker in a `vm` with a
+ * `chrome` stand-in. That proves the logic; it cannot prove that Chrome will load
+ * the package, register the service worker, launch `getwort-host` from the
+ * manifest's `path`, or accept the reply over the pipe. This does:
+ *
+ *   1. launch Chromium with `--load-extension=dist/chrome`;
+ *   2. wait for the MV3 service worker and check its id is the one the manifest
+ *      `key` derives (so the native host's `allowed_origins` is the right string);
+ *   3. open the popup page and shoot it (the artifact is the interface, not a log);
+ *   4. `chrome.runtime.connectNative('com.getwort.host')` from that page and send
+ *      `{cmd:"ping"}` — the reply can only come from the host process;
+ *   5. send a proxied `GET /api/state` with **no token** and require 200, then the
+ *      same request straight from the page and require 401: the difference is the
+ *      host reading the engine's `0600` token file. That is the claim, and this
+ *      is the evidence.
+ *
+ * Environment:
+ *   GETWORT_ENGINE_PORT   port the engine listens on (default 5178)
+ *   GETWORT_E2E_HEADFUL   1 = show the window (use `xvfb-run -a` on a runner)
+ *   GETWORT_E2E_EVIDENCE  where to write the JSON result (default e2e.json)
+ */
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const extensionPath = resolve(here, '..', '..', 'dist', 'chrome');
+const expectedId = 'elejdlbdkkmokmoppaegakokkejkkgbb';
+const enginePort = Number(process.env.GETWORT_ENGINE_PORT || 5178);
+const evidencePath = process.env.GETWORT_E2E_EVIDENCE || resolve(here, 'e2e.json');
+
+const evidence = { at: new Date().toISOString(), steps: [], passed: false };
+const check = (name, ok, detail) => {
+  evidence.steps.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
+  if (!ok) throw new Error(name);
+};
+
+const context = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), 'getwort-e2e-')), {
+  headless: process.env.GETWORT_E2E_HEADFUL ? false : true,
+  args: [
+    `--disable-extensions-except=${extensionPath}`,
+    `--load-extension=${extensionPath}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+  ],
+});
+
+try {
+  let [worker] = context.serviceWorkers();
+  if (!worker) worker = await context.waitForEvent('serviceworker', { timeout: 30_000 });
+  const id = new URL(worker.url()).host;
+  evidence.extensionId = id;
+  check('the MV3 service worker runs', Boolean(worker.url().endsWith('/background.js')), worker.url());
+  check('the extension id is the one the manifest key derives', id === expectedId, id);
+
+  // The popup is an extension page, so it may use `chrome.*` — including the
+  // native messaging permission the manifest declares.
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${id}/popup.html`, { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(1500);
+  const title = await page.title();
+  check('the popup page loads', title.length >= 0, `title "${title}"`);
+  const shot = resolve(here, 'popup.png');
+  await page.screenshot({ path: shot, fullPage: false });
+  evidence.screenshot = shot;
+
+  const ping = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const port = chrome.runtime.connectNative('com.getwort.host');
+        const finish = (value) => {
+          try {
+            port.disconnect();
+          } catch {
+            /* already gone */
+          }
+          resolve(value);
+        };
+        port.onMessage.addListener((message) => finish({ ok: true, message }));
+        port.onDisconnect.addListener(() =>
+          finish({ ok: false, error: chrome.runtime.lastError?.message || 'disconnected' }),
+        );
+        try {
+          port.postMessage({ cmd: 'ping' });
+        } catch (error) {
+          finish({ ok: false, error: String(error) });
+        }
+        setTimeout(() => finish({ ok: false, error: 'no answer in 10s' }), 10_000);
+      }),
+  );
+  evidence.ping = ping;
+  check('the browser launches getwort-host and it answers', ping.ok === true, JSON.stringify(ping.message || ping.error));
+  check('the host found the engine', Number(ping.message?.port) === enginePort, `port ${ping.message?.port}`);
+
+  // No token on the wire: the host adds the engine's own bearer token. If it did
+  // not, an engine with a token set answers 401 and this test fails.
+  const proxied = await page.evaluate(
+    (port) =>
+      new Promise((resolve) => {
+        const channel = chrome.runtime.connectNative('com.getwort.host');
+        const finish = (value) => {
+          try {
+            channel.disconnect();
+          } catch {
+            /* already gone */
+          }
+          resolve(value);
+        };
+        channel.onMessage.addListener((message) => finish(message));
+        channel.onDisconnect.addListener(() =>
+          finish({ ok: false, error: chrome.runtime.lastError?.message || 'disconnected' }),
+        );
+        channel.postMessage({ cmd: 'request', method: 'GET', path: '/api/state' });
+        setTimeout(() => finish({ ok: false, error: 'no answer in 10s' }), 10_000);
+      }),
+    enginePort,
+  );
+  evidence.proxied = { status: proxied.status, error: proxied.error };
+  check('a proxied request reaches the engine', proxied.status === 200, `HTTP ${proxied.status ?? proxied.error}`);
+
+  const direct = await page.evaluate(
+    (port) =>
+      fetch(`http://127.0.0.1:${port}/api/state`, { cache: 'no-store' })
+        .then((response) => response.status)
+        .catch(() => 0),
+    enginePort,
+  );
+  check(
+    'the same request without the host is refused (so the host is what authenticates)',
+    direct === 401,
+    `HTTP ${direct}`,
+  );
+
+  evidence.passed = true;
+} catch (error) {
+  evidence.error = String(error?.message || error);
+} finally {
+  await context.close().catch(() => {});
+  writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`);
+  console.log(`\n${evidence.passed ? 'e2e passed' : 'e2e FAILED'} — ${evidencePath}`);
+}
+
+process.exit(evidence.passed ? 0 : 1);

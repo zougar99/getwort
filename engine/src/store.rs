@@ -433,6 +433,39 @@ pub fn write_atomic(data_dir: &Path, name: &str, body: &str) -> Result<(), Store
 /// into `ps e`, into every child process and into crash dumps; a 0600 file next to
 /// `state.json` does not. Owner-only on unix, and created with the mode rather than
 /// chmod-ed afterwards, so there is no window in which it is readable.
+/// Windows: replace the token file's ACL with one entry for this account.
+///
+/// Best effort on purpose. `icacls` is present on every supported Windows; if it
+/// fails the token is still written, and the caller learns nothing new — but a
+/// silent failure would be a lie, so the reason goes to stderr where the app log
+/// already collects it. An elevated process can still take ownership of any file
+/// it likes; that is a property of Windows, not something this can fix.
+#[cfg(not(unix))]
+fn restrict_to_current_user(path: &Path) {
+    let who = std::process::Command::new("whoami").output();
+    let user = who
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    if user.is_empty() {
+        eprintln!("  ! could not ask whoami: the API token file keeps its inherited ACL");
+        return;
+    }
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{user}:F"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        _ => eprintln!("  ! icacls could not restrict {}: {}", path.display(), user),
+    }
+}
+
 pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
     let path = token_path(data_dir);
     let token = token.trim();
@@ -463,6 +496,13 @@ pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         fs::write(&path, body.as_bytes())?;
+        // Windows has no file mode. The file lands in the user's own config
+        // directory, where the inherited ACL is "this user, SYSTEM and
+        // Administrators" — but an ACL is inherited from wherever the directory
+        // really is (a roaming profile, a redirected folder, a CI temp dir), so the
+        // file is not *promised* to be private. Turn inheritance off and grant this
+        // account, which is the Windows spelling of `0600`.
+        restrict_to_current_user(&path);
     }
     Ok(())
 }
