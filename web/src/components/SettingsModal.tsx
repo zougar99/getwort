@@ -12,7 +12,7 @@ import type {
 } from '../types';
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
-import { api } from '../api';
+import { adoptToken, api } from '../api';
 import { AutoPilotCard } from './AutoPilotCard';
 import { SOUND_PACKS, previewCue } from '../sound';
 import { notificationPermission, requestNotificationPermission } from '../notify';
@@ -255,7 +255,8 @@ export function SettingsModal({ settings, system, onClose }: Props) {
       if (!alive) return;
       setCredentials(found);
       setSecretState(found ? 'desktop' : 'browser');
-      if (found) setTokenDraft(found.apiToken);
+      // Deliberately not prefilled: the field is for *replacing* the token, and a
+      // token rendered into an input is a token in a screenshot (audit S7).
     });
     return () => {
       alive = false;
@@ -1391,9 +1392,11 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       <input
                         className="input mono"
                         placeholder={
-                          secretState === 'desktop'
-                            ? 'paste or generate a token'
-                            : 'hidden — open the desktop app to read or change it'
+                          tokenRequired
+                            ? 'a token is set — paste a new one to replace it'
+                            : secretState === 'desktop'
+                              ? 'paste or generate a token'
+                              : 'hidden — open the desktop app to set one'
                         }
                         spellCheck={false}
                         readOnly={secretState === 'browser'}
@@ -1401,10 +1404,11 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                         aria-label="API token"
                         onChange={(event) => setTokenDraft(event.target.value)}
                         onBlur={() => {
-                          // Never send an empty token from a tab that was never
-                          // allowed to read the real one: that would silently
-                          // switch authentication off (audit S3).
-                          if (secretState === 'browser' && tokenDraft.trim() === '') return;
+                          // The field replaces the token, so leaving it empty is not
+                          // an instruction to remove one: that would silently switch
+                          // authentication off (audit S3).
+                          if (tokenDraft.trim() === '') return;
+                          adoptToken(tokenDraft);
                           change({ apiToken: tokenDraft.trim() });
                         }}
                       />
@@ -1423,16 +1427,31 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                             (byte) => byte.toString(16).padStart(2, '0'),
                           ).join('');
                           setTokenDraft(generated);
+                          adoptToken(generated);
                           change({ apiToken: generated });
                         }}
                       >
                         Generate
                       </button>
+                      <button
+                        className="btn btn-sm ghost"
+                        type="button"
+                        disabled={!tokenRequired}
+                        title="Stop requiring a token. The loopback API becomes open again."
+                        onClick={() => {
+                          setTokenDraft('');
+                          adoptToken('');
+                          change({ apiToken: '' });
+                          pushToast('Token removed — the loopback API is open again', 'info');
+                        }}
+                      >
+                        Remove
+                      </button>
                     </div>
                     <small className="hint-text">
                       {secretState === 'browser'
-                        ? 'The token is not sent to browsers any more. Open the GetWort app to read it; a browser can only learn that one is required.'
-                        : 'Stored in state.json in clear text — it is a local-network convenience, not a vault.'}
+                        ? 'The token is not sent to browsers any more, so this page cannot show it. A browser can only learn that one is required; use the GetWort app to set it.'
+                        : 'Shown as a status, never as text: the field above only replaces the token. Stored in state.json in clear text and in a 0600 api_token file for the CLI — a local convenience, not a vault.'}
                     </small>
                   </div>
                   <Row

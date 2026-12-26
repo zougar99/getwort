@@ -54,6 +54,19 @@ function coerce(reply: ShellGlobal | null): Credentials | null {
 }
 
 /**
+ * The credentials the shell injected, read synchronously.
+ *
+ * Synchronous on purpose: the first HTTP request can fire before any `await`
+ * resolves, and the token has to be in the very first header — otherwise the
+ * engine answers 401 and the page would fall back to asking the user for a token
+ * it already has. `null` in a browser, or when a future shell supplies the values
+ * only over IPC (then `desktopCredentials()` is the way).
+ */
+export function shellCredentialsNow(): Credentials | null {
+  return coerce(shellGlobal());
+}
+
+/**
  * True when the page is inside the desktop shell.
  *
  * Kept synchronous so the first render can already say "hidden" instead of

@@ -60,7 +60,7 @@ pub fn save_token(data_dir: &Path, token: &str) -> std::io::Result<()> {
     let body = format!("{token}\n");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create(true)

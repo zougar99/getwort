@@ -1,3 +1,4 @@
+import { isDesktopShell, shellCredentialsNow } from './desktop';
 import type {
   DailyReport,
   Download,
@@ -38,6 +39,19 @@ function mergeSecurity<T extends { settings: Settings; security?: SecuritySummar
 
 const TOKEN_KEY = 'getwort.token';
 
+/**
+ * The token the desktop shell injected, held in memory for the life of the page.
+ *
+ * It is read synchronously at module load, so the very first request already
+ * carries it: the app used to greet its own user with `window.prompt` because the
+ * page had no other way to learn a token the shell knew all along (audit S7).
+ */
+const shellToken = shellCredentialsNow()?.apiToken ?? '';
+
+/** True when this page is the desktop shell, where the token is authoritative. */
+const inShell = isDesktopShell();
+
+/** The token from `localStorage` — the plain-browser path, no longer the primary one. */
 function storedToken(): string {
   try {
     return localStorage.getItem(TOKEN_KEY) ?? '';
@@ -46,8 +60,24 @@ function storedToken(): string {
   }
 }
 
+/** A token the page adopted at runtime — set, rotated or generated in Settings. */
+let adoptedToken = '';
+
+/**
+ * Use `token` for every later request. Called when the user sets or generates a
+ * token in Settings: without it the page would keep presenting the one it started
+ * with and the engine would answer 401 to the request that saved it.
+ */
+export function adoptToken(token: string): void {
+  adoptedToken = token.trim();
+}
+
+function currentToken(): string {
+  return adoptedToken || shellToken || storedToken();
+}
+
 function authHeaders(): Record<string, string> {
-  const token = storedToken();
+  const token = currentToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
@@ -62,7 +92,16 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
   });
 
   if (res.status === 401 && retry) {
-    // Ask once, then retry with the new token.
+    if (inShell) {
+      // The shell injected a token and the engine refused it. Asking the user to
+      // type one would be a worse guess than saying what happened: the usual
+      // cause is an engine whose state.json belongs to another profile or a
+      // portable folder that moved.
+      throw new Error(
+        'The GetWort app could not authenticate to its own engine. Restart the app; if it keeps happening, check that the data folder belongs to this install.',
+      );
+    }
+    // A plain browser tab — the dev path — still asks once and retries.
     const token = window.prompt('This GetWort engine needs its API token:');
     if (token && token.trim()) {
       try {
@@ -371,6 +410,8 @@ export const api = {
 
 /** EventSource cannot set headers, so the token rides in the query string. */
 export function eventsUrl(): string {
-  const token = storedToken();
+  // EventSource cannot set a header, so the token rides in the query. Same order
+  // as every other request: the shell's token, then the one a browser was given.
+  const token = currentToken();
   return token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
 }
