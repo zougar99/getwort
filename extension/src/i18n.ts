@@ -107,7 +107,6 @@ const GETWORT_STRINGS = {
     'Firefox is not letting this extension see pages, so nothing can be captured.':
       'Firefox ما كيخليش هاد الإضافة تشوف الصفحات، علاش ما يمكن نتحكم فحتى حاجة.',
     'Right-click any link → “Download with GetWort”.': 'كليك يمين على أي لينك → «حمّل بـGetWort».',
-    'Run the self-test': 'شغّل الاختبار الذاتي',
 
     // meta
     'Language': 'اللغة',

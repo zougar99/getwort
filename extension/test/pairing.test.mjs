@@ -21,7 +21,9 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, '..', 'background.js'), 'utf8');
+// The built service worker, not the source: this is what a browser runs, and the
+// build is what turns `src/background.ts` plus `src/lib/*` into one script.
+const source = readFileSync(join(here, '..', 'dist', 'chrome', 'background.js'), 'utf8');
 
 const DAY = 24 * 60 * 60 * 1000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

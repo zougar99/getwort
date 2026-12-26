@@ -1,0 +1,19 @@
+{
+  // The whole tree, relaxed — a report, not a gate.
+  //
+  // `src/lib` and the service worker's transport path are strict (`tsconfig.json`).
+  // The pages (`options`, `popup`, `media`, `welcome`, …) are TypeScript that was
+  // moved over from JavaScript: they compile and bundle, and this project counts
+  // what is left to type. A file moves into the strict project when its count is
+  // zero, which is how `background.ts` got there.
+  //
+  //   npm run typecheck:all   → the number, per file
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": false,
+    "noImplicitAny": false,
+    "noUnusedLocals": false,
+    "noImplicitOverride": false
+  },
+  "include": ["src/**/*.ts"]
+}

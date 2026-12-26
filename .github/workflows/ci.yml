@@ -140,56 +140,58 @@ jobs:
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   extension:
-    name: Extension · syntax + lint
+    name: Extension · build + behaviour
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Every script must parse
+          cache: npm
+      - run: npm ci
+      - name: Typecheck the typed core
+        # `src/lib` (protocol, transport, settings) is strict. The pages are
+        # TypeScript that came from JavaScript; `typecheck:all` reports what is
+        # left to type, and a file moves into the strict project when it reaches
+        # zero — `background.ts` already did.
         run: |
-          set -e
-          for file in extension/*.js; do
-            node --check "$file"
-            echo "ok  $file"
-          done
-      - name: The sniffer must behave, not merely parse
-        # `node --check` proves the file parses. This runs the real functions,
-        # extracted from background.js at run time, against 26 cases.
-        run: node extension/test/sniffer.test.mjs 2>&1 | tee -a build.log
-      - name: The capture path must behave
-        # background.js in a VM with a `chrome` stand-in, against a local server
-        # that speaks both the v1.0.2 API and this branch's. 21 cases.
-        run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
+          npm run typecheck --workspace extension 2>&1 | tee build.log
+          npm run typecheck:all --workspace extension 2>&1 | tee -a build.log || true
+          echo "### extension typecheck" >> "$GITHUB_STEP_SUMMARY"
+          grep -c "error TS" build.log | xargs -I{} echo "untyped-page errors remaining: {}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build both archives, then run every behaviour suite
+        # The suites run the *built* service worker, so the build has to be the
+        # thing under test — `test/run.mjs` builds first and refuses to skip it.
+        run: npm test --workspace extension 2>&1 | tee -a build.log
       - name: One version, or no build
         # Cargo.toml is the source; tauri.conf.json, package.json, manifest.json,
         # Cargo.lock and the archive names are checked against it. The artifacts
         # used to ship a desktop labelled 1.6.0 beside an extension labelled 2.2.0.
         run: python3 scripts/check-version.py 2>&1 | tee -a build.log
-      - name: The pairing token must expire, and say so
-        # 24 cases: the 30-day stamp, an expired token dropped with the message the
-        # user already knows, a pre-TTL token adopted once, and re-pairing.
-        run: node extension/test/pairing.test.mjs 2>&1 | tee -a build.log
-      - name: The verdict must name the first broken link
-        # diagnose.js is pure, so this is the real function the popup and the
-        # checks page call - 14 cases, including the order of the causes.
-        run: node extension/test/diagnose.test.mjs 2>&1 | tee -a build.log
-      - name: 1.6.0 must not have lowered compatibility
-        # 24 cases: the 1.3.1 permissions and hosts are still granted, every added
-        # privilege is declared by name, the native host name matches the engine's,
-        # and every /api path the extension calls is still a route.
-        run: node extension/test/compat.test.mjs 2>&1 | tee -a build.log
-      - name: Build both archives
-        run: ./extension/build.sh 2>&1 | tee build.log
+      - name: The same tree must build the same bytes
+        # The archives are written by scripts/zip.mjs, which sorts entries and pins
+        # every timestamp: a published SHA-256 only means something if a rebuild
+        # produces it too. Ten seconds now, or a checksum nobody can reproduce.
+        run: |
+          sha256sum extension/dist/*.zip > /tmp/first.txt
+          npm run build --workspace extension > /dev/null 2>&1
+          sha256sum -c /tmp/first.txt | tee -a build.log
       - name: Lint the Firefox build (manifest + API use)
         run: npx --yes web-ext@8 lint --source-dir extension/dist/firefox 2>&1 | tee -a build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: getwort-extension
+          path: |
+            extension/dist/GetWort-*-chrome.zip
+            extension/dist/GetWort-*-firefox.zip
+            extension/dist/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo '### Extension build or lint failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
+          { echo '### Extension build or typecheck failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   ui-smoke:

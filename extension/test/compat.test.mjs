@@ -97,7 +97,7 @@ eq(
 // --------------------------------------------------------- 2. the native host
 
 const hostInEngine = /pub const HOST_NAME: &str = "([^"]+)"/.exec(read('engine/src/native.rs'))?.[1];
-const hostInExtension = /const NATIVE_HOST = '([^']+)'/.exec(read('extension/background.js'))?.[1];
+const hostInExtension = /NATIVE_HOST = '([^']+)'/.exec(read('extension/src/lib/protocol.ts'))?.[1];
 ok(Boolean(hostInEngine), 'the engine names its native host');
 eq(hostInExtension, hostInEngine, 'extension and engine agree on the native host name');
 
@@ -116,9 +116,16 @@ const routes = new Set(
   [...routeTable.matchAll(/\.route\("([^"]+)"/g)].map((match) => match[1].replace(/:([a-z_]+)/g, ':$1'))
 );
 
-const callers = readdirSync(join(root, 'extension'))
-  .filter((name) => name.endsWith('.js') || name.endsWith('.html'))
-  .map((name) => read(join('extension', name)))
+// Every script and page that can call the engine, wherever the build keeps it:
+// the TypeScript sources under `src/` (which is where a new call would be
+// written) and the HTML pages beside them.
+const sources = (dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? sources(join(dir, entry.name)) : [join(dir, entry.name)]
+  );
+const callers = sources(join(root, 'extension', 'src'))
+  .filter((path) => path.endsWith('.ts') || path.endsWith('.html'))
+  .map((path) => readFileSync(path, 'utf8'))
   .join('\n');
 const called = new Set([...callers.matchAll(/\/api\/[a-zA-Z0-9/_-]+/g)].map((match) => match[0]));
 

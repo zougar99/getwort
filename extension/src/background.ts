@@ -1,86 +1,42 @@
-// GetWort browser bridge — talks to the local engine over HTTP.
-const DEFAULT_PORT = 5178;
+// GetWort browser bridge: the service worker. It owns the hooks (clicks,
+// downloads, media) and nothing about *how* the engine is reached — that is
+// `lib/transport`, shared with the popup, the options page and the diagnose page.
+import { BADGE_COLOR, DEFAULT_PORT, LINK_LIMIT, NATIVE_HOST } from './lib/protocol';
+import {
+  captureHints,
+  classifyDisconnect,
+  discoverPort,
+  engineFetch,
+  engineOnline,
+  apiBase,
+  enginePort,
+  missingCapture,
+  pair,
+  pairedToken,
+  pairingState,
+  probe,
+  setMissingCapture,
+  setNotifier,
+  unpair,
+} from './lib/transport';
+import { createSettingsSnapshot } from './lib/settings';
 
-/** Chrome/Firefox launch this program and speak framed JSON to it (see engine/src/native.rs). */
-const NATIVE_HOST = 'com.getwort.host';
-
-/** Once the host has replied, stop asking: it is either installed or it is not. */
-let nativeUsable = true;
-const BADGE_COLOR = '#8b5cf6';
-const LINK_LIMIT = 50;
-
-const SETTING_DEFAULTS = {
-  port: DEFAULT_PORT,
-  takeover: true,
-  priority: 1,
-  dir: '',
-  interrupt: true,
-  minSizeMb: 0,
-  extensions: '',
-  notify: true,
-  batchLimit: LINK_LIMIT,
-  /** Master switch: stop taking downloads over without changing anything else. */
-  paused: false,
-  /** Hosts the extension leaves alone, one substring per line (`bank.com`). */
-  excludedSites: '',
-  /** Modifier that hands a click back to the browser. */
-  bypassKey: 'alt',
-  /** MIME types the engine should take over, e.g. `application/zip`. */
-  mimeTypes: '',
-  /** Capture only when the bypass key is held (the reverse of the default). */
-  holdToCapture: false,
-  /** Send the session's cookies and the real Referer with the download. */
-  sendSession: true,
-  /** Remember the HLS/DASH/progressive media each tab plays, for the popup. */
-  sniffMedia: true,
-  /**
-   * Hand the link to the app's save dialog instead of queuing it straight away:
-   * folder, name, category, size, MIME type and free space, then Start.
-   */
-  askWhereToSave: true,
-};
+// The host name lives in `lib/protocol`, which `test/compat.test.mjs` reads to
+// prove the extension and the engine agree on one string.
 
 /**
- * The download hooks have to decide in milliseconds — a Chrome download is held
- * for as long as `onDeterminingFilename` says so, and a Firefox one is already
- * being written. So the settings live in memory, refreshed on start and on every
- * change, and the decision itself never awaits.
+ * The settings snapshot: read once at start, refreshed on every change, read
+ * synchronously by the download hooks. See `lib/settings.ts` for why it is one
+ * typed list rather than two hand-written ones.
  */
-let cachedSettings = { ...SETTING_DEFAULTS };
-
-async function loadState() {
-  cachedSettings = await chrome.storage.local.get(SETTING_DEFAULTS);
-}
-
+const settings = createSettingsSnapshot();
+void settings.refresh().catch(() => {});
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  for (const [key, change] of Object.entries(changes)) {
-    if (key in SETTING_DEFAULTS) cachedSettings[key] = change.newValue;
-  }
+  for (const [key, change] of Object.entries(changes)) settings.applyStorageChange(key, change.newValue);
 });
-void loadState().catch(() => {});
 
-async function getSettings() {
-  return chrome.storage.local.get({
-    port: DEFAULT_PORT,
-    takeover: true,
-    priority: 1,
-    dir: '',
-    interrupt: true,
-    minSizeMb: 0,
-    extensions: '',
-    mimeTypes: '',
-    notify: true,
-    batchLimit: LINK_LIMIT,
-    sendSession: true,
-    holdToCapture: false,
-    askWhereToSave: true,
-  });
-}
-
-function apiBase(port) {
-  return `http://127.0.0.1:${port}`;
-}
+setNotifier(notify);
 
 function notify(title, message) {
   if (!chrome.notifications) return;
@@ -93,349 +49,6 @@ function notify(title, message) {
     });
   } catch {
     /* notifications are optional */
-  }
-}
-
-/** The desktop app binds 5178 first and walks up when it is taken. */
-const PORT_WINDOW = 20;
-
-let cachedPort = 0;
-let warnedOffline = false;
-/** What the engine says about capture, which outranks the local copy: the app
- *  owns "ask where to save", the extension only asks the question. */
-let engineCapture = {};
-
-/**
- * A port answering 200 is not enough: another local tool could be listening
- * there. Only an engine that introduces itself as GetWort is adopted.
- */
-async function probe(port) {
-  try {
-    const response = await fetch(`${apiBase(port)}/api/health`, {
-      cache: 'no-store',
-      signal: AbortSignal.timeout(900),
-    });
-    if (!response.ok) return null;
-    const data = await response.json().catch(() => null);
-    if (!data) return null;
-    const ours =
-      data.app === 'getwort' ||
-      // Older engines: no `app`, but they do send this name.
-      (typeof data.name === 'string' && data.name.toLowerCase() === 'getwort');
-    return ours ? data : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Find the engine: the port saved in the options first, then 5178…5197 in
- * parallel. The hit is cached in memory and in storage, so a restart of the app
- * on the same port costs nothing and a restart on a new port is one scan away.
- */
-async function discoverPort({ force = false } = {}) {
-  if (cachedPort && !force) return cachedPort;
-
-  const { port: saved } = await chrome.storage.local.get({ port: DEFAULT_PORT });
-  const candidates = new Set([Number(saved) || DEFAULT_PORT]);
-  for (let offset = 0; offset < PORT_WINDOW; offset += 1) candidates.add(DEFAULT_PORT + offset);
-
-  const ports = [...candidates];
-  const results = await Promise.all(ports.map(async (port) => ({ port, health: await probe(port) })));
-  const hit = results.find((result) => result.health);
-  const found = hit ? hit.port : 0;
-
-  if (found) {
-    cachedPort = found;
-    // A new port may be a new app: forget what the old one could not do.
-    if (force) {
-      engineMissingCapture = false;
-      void chrome.storage.local.set({ engineNoCapture: false });
-    }
-    const patch = { port: found };
-    if (hit && hit.health.version) patch.engineVersion = hit.health.version;
-    // Remember whether the engine wants a token, so the options page can say so
-    // before any call fails.
-    if (hit) patch.tokenRequired = Boolean(hit.health.tokenRequired);
-    if (hit && hit.health.capture && typeof hit.health.capture === 'object') {
-      engineCapture = hit.health.capture;
-    }
-    if (found !== saved || (hit && hit.health.version)) await chrome.storage.local.set(patch);
-  } else {
-    cachedPort = 0;
-  }
-  return found;
-}
-
-/**
- * Why the app is not answering, in words a user can act on.
- *
- * Prism's `classifyDisconnect`. The three failures look identical from the
- * popup — "not connected" — but the fix is different for each: start the app,
- * register the native host, or look at the pairing.
- */
-function classifyDisconnect(message) {
-  const text = String(message || '').toLowerCase();
-  if (!text) return { state: 'unknown', reason: 'no answer yet', hint: 'Open the GetWort app.' };
-  if (text.includes('not installed') || text.includes('not found') || text.includes('forbidden')) {
-    return {
-      state: 'host_missing',
-      reason: 'the native host is not registered',
-      hint: 'Settings → Browser integration → install the helper, then reload the extension.',
-    };
-  }
-  if (text.includes('did not answer') || text.includes('timeout')) {
-    return { state: 'app_down', reason: 'the app did not answer in time', hint: 'Open the GetWort app.' };
-  }
-  if (text.includes('denied') || text.includes('401') || text.includes('token')) {
-    return { state: 'error', reason: 'the app wants a pairing code', hint: 'Options → Pairing.' };
-  }
-  return { state: 'error', reason: text, hint: 'Check the app log.' };
-}
-
-/**
- * `null` = not read yet, `true` = the running app answers 404 on `/api/capture`.
- *
- * The published app (v1.0.2) has no such route: it exposes `/api/downloads` and
- * nothing else for starting one. Without this the extension would ask for a
- * dialog that cannot open and give every download back to the browser.
- */
-let engineMissingCapture = null;
-
-/**
- * How long a paired token is trusted. Thirty days is the ceiling the audit asked
- * for (S9): long enough that a working browser is never nagged, short enough that
- * a token copied out of the profile does not work forever.
- */
-const PAIRING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-/**
- * The paired token, if this browser has one that is still good.
- *
- * `{ token, expiresAt, expired }`. Three cases, and they are deliberately
- * different:
- *
- * - no token → `expired: false`, nothing to say;
- * - a token with no expiry (paired before this build) → accepted once and stamped
- *   with a fresh TTL, so upgrading does not log everybody out;
- * - a token past its expiry → forgotten, `unauthorized: true` set so the popup and
- *   the diagnose page say "pair again", and `expired: true` for the caller.
- *
- * The old behaviour was the fourth case: a token with no lifetime at all.
- */
-async function pairingState() {
-  const stored = await chrome.storage.local.get({ pairingToken: '', pairingTokenExpiresAt: 0 });
-  const token = typeof stored.pairingToken === 'string' ? stored.pairingToken.trim() : '';
-  if (!token) return { token: '', expiresAt: 0, expired: false };
-
-  const expiresAt = Number(stored.pairingTokenExpiresAt) || 0;
-  const now = Date.now();
-  if (expiresAt > now) return { token, expiresAt, expired: false };
-
-  if (expiresAt === 0) {
-    const stamped = now + PAIRING_TTL_MS;
-    await chrome.storage.local.set({ pairingTokenExpiresAt: stamped });
-    return { token, expiresAt: stamped, expired: false };
-  }
-
-  // Expired: drop the token, keep the reason. A capture that quietly did nothing
-  // is the failure mode this whole file exists to avoid.
-  await chrome.storage.local.set({
-    pairingToken: '',
-    pairingTokenExpiresAt: 0,
-    unauthorized: true,
-    lastPairingExpiredAt: now,
-  });
-  return { token: '', expiresAt: 0, expired: true };
-}
-
-/** The bearer token obtained by pairing, if the user paired this browser. */
-async function pairedToken() {
-  return (await pairingState()).token;
-}
-
-/**
- * One request over the browser's native messaging pipe. A fresh port per call
- * keeps this simple (the host is a short-lived child process either way).
- */
-async function nativeRequest(message, timeoutMs = 5000) {
-  if (!chrome.runtime.connectNative) throw new Error('native messaging unavailable');
-  const port = chrome.runtime.connectNative(NATIVE_HOST);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        port.disconnect();
-      } catch {
-        // already gone
-      }
-      fn(value);
-    };
-    const timer = setTimeout(() => finish(reject, new Error('native host did not answer')), timeoutMs);
-    port.onMessage.addListener((reply) => finish(resolve, reply));
-    port.onDisconnect.addListener(() => {
-      const error = chrome.runtime.lastError;
-      const message = error ? error.message : 'native host is not installed';
-      // Kept so the popup can name the fix instead of saying "not connected".
-      void chrome.storage.local.set({ lastConnectError: String(message) }).catch(() => {});
-      finish(reject, new Error(message));
-    });
-    try {
-      port.postMessage(message);
-    } catch (error) {
-      finish(reject, error);
-    }
-  });
-}
-
-/**
- * Try the pipe before the port scan. Returns `null` when the host is missing or
- * the engine is not reachable that way, so the caller can fall back to HTTP.
- */
-async function nativeEngine(path, init) {
-  if (!nativeUsable) return null;
-  const method = String((init && init.method) || 'GET').toUpperCase();
-  if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(method)) return null;
-  let body;
-  if (init && init.body) {
-    try {
-      body = JSON.parse(init.body);
-    } catch {
-      body = init.body;
-    }
-  }
-  let reply;
-  try {
-    // Deliberately no token. The host runs as the user, reads the engine's own
-    // `0600` token file, and adds it to the request it proxies — the browser
-    // never has to be paired, and a stolen profile yields no credential.
-    reply = await nativeRequest({ cmd: 'request', method, path, body });
-  } catch (error) {
-    // No host installed is normal: remember it and never pay the round trip again.
-    nativeUsable = false;
-    await chrome.storage.local.set({ nativeHost: false });
-    return null;
-  }
-  // A host from a build before the token moved into it still insists on one.
-  // Pairing is the only way such a host accepts a call, so retry once with the
-  // token *if this browser happens to have paired* — and never ask for a pairing
-  // code because of a native call.
-  if (reply && reply.status === 401) {
-    const token = await pairedToken();
-    if (token) {
-      try {
-        reply = await nativeRequest({ cmd: 'request', method, path, body, token });
-      } catch {
-        return null;
-      }
-    }
-  }
-  if (!reply) return null;
-  if (reply.ok === false && !reply.status) {
-    // The host exists but the app is not running: fall through to HTTP, whose
-    // error is the one the user already knows how to fix.
-    return null;
-  }
-  await chrome.storage.local.set({ nativeHost: true });
-  if (reply.status === 401) {
-    // A refused token is not worth keeping: leaving it in place means every later
-    // call pays the same round trip to be told the same thing.
-    await chrome.storage.local.set({ unauthorized: true, pairingToken: '', pairingTokenExpiresAt: 0 });
-    throw new Error('This engine needs pairing — open the GetWort options page');
-  }
-  return new Response(JSON.stringify(reply.body ?? {}), {
-    status: reply.status || 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-/** Headers for every engine call: the token rides along when there is one. */
-async function engineHeaders(extra = {}) {
-  const token = await pairedToken();
-  return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
-}
-
-/**
- * Trade the pairing code for an API token. The code is shown in the app under
- * Settings → Browser integration.
- */
-async function pair(code) {
-  const port = await discoverPort({ force: true });
-  if (!port) throw new Error('GetWort engine not found — start the app first');
-  const response = await fetch(`${apiBase(port)}/api/pair`, {
-    method: 'POST',
-    cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code: String(code || '').trim() }),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || 'That pairing code was refused');
-  const token = String(data.token || '').trim();
-  if (!token) throw new Error('The engine did not return a token');
-  await chrome.storage.local.set({
-    pairingToken: token,
-    pairingTokenExpiresAt: Date.now() + PAIRING_TTL_MS,
-    tokenRequired: true,
-  });
-  await chrome.storage.local.set({ port });
-  return token;
-}
-
-async function unpair() {
-  await chrome.storage.local.set({ pairingToken: '', pairingTokenExpiresAt: 0 });
-}
-
-async function engineOnline() {
-  return (await discoverPort()) > 0;
-}
-
-/**
- * Every engine call goes through here: it resolves the port, and when the
- * request fails outright it re-scans once — this is what makes a restarted app
- * on a different port work without the user touching the options page.
- */
-async function engineFetch(config, path, init) {
-  // A native host, when installed, needs no port, no CORS and no scan.
-  const native = await nativeEngine(path, init).catch((error) => {
-    if (String(error.message || '').includes('pairing')) throw error;
-    return null;
-  });
-  if (native) return native;
-
-  let port = (await discoverPort()) || Number(config.port) || DEFAULT_PORT;
-  const request = async (target) => {
-    const headers = await engineHeaders((init && init.headers) || {});
-    const response = await fetch(`${apiBase(target)}${path}`, {
-      cache: 'no-store',
-      ...init,
-      headers,
-    });
-    if (response.status === 401) {
-      // The engine wants a token (or a different one): the options page is where
-      // the pairing code goes, so flag it instead of failing silently.
-      await chrome.storage.local.set({ unauthorized: true });
-      throw new Error('This engine needs pairing — open the GetWort options page');
-    }
-    return response;
-  };
-  try {
-    return await request(port);
-  } catch (first) {
-    const retry = await discoverPort({ force: true });
-    if (!retry) {
-      if (!warnedOffline && config.notify) {
-        warnedOffline = true;
-        notify(
-          'GetWort engine not found',
-          'Start the GetWort app (it listens on 127.0.0.1:5178 and up), then try again.',
-        );
-      }
-      throw new Error('GetWort engine not found on 127.0.0.1 — is the app running?');
-    }
-    return await request(retry);
   }
 }
 
@@ -583,10 +196,10 @@ async function cookieHeader(url, initiator) {
  * value when it has one — it is the truthful one — and the page URL otherwise.
  */
 async function requestHeadersFor(url, referer) {
-  if (!cachedSettings.sendSession) return undefined;
+  if (!settings.current.sendSession) return undefined;
   const remembered = lookupContext(url) || {};
-  const headers = {};
-  for (const [name, value] of Object.entries(remembered)) headers[name] = value;
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(remembered)) headers[name] = String(value);
   // The page that started the download, as the browser names it. Needed before
   // the cookie question, which is the whole reason it matters.
   const referrer = (referer || remembered.Referer || '').trim();
@@ -737,7 +350,7 @@ function totalSizeOf(contentLength, contentRange) {
 }
 
 function sniff(details) {
-  if (!cachedSettings.sniffMedia) return;
+  if (!settings.current.sniffMedia) return;
   if (!details || details.tabId < 0) return;
   const url = details.url || '';
   if (!/^https?:/i.test(url)) return;
@@ -836,14 +449,14 @@ function clean(urls) {
 }
 
 async function addDownloads(urls, overrides = {}) {
-  const config = { ...(await getSettings()), ...overrides };
+  const config = { ...(settings.current), ...overrides };
   const list = clean(urls);
   if (list.length === 0) throw new Error('no http(s) links found');
   const payload = {
     urls: list,
     start: true,
     priority: Number(config.priority) || 1,
-  };
+  } as Record<string, unknown>;
   if (config.dir) payload.dir = config.dir;
   if (list.length === 1) {
     // One link the user chose by hand: the session's cookies come along, so a
@@ -873,7 +486,7 @@ async function addDownloads(urls, overrides = {}) {
 }
 
 async function engineCall(path, options = {}) {
-  const config = await getSettings();
+  const config = settings.current;
   const response = await engineFetch(config, path, options);
   if (!response.ok) throw new Error(`engine said ${response.status}`);
   return response.json();
@@ -901,7 +514,7 @@ async function flashFailure() {
 /** Badge shows how many downloads are running right now. */
 async function refreshBadge() {
   try {
-    const config = await getSettings();
+    const config = settings.current;
     if (!config.takeover) {
       // A badge that says nothing while capture is off is how a working
       // extension looks broken. This one says why, on every tab.
@@ -937,10 +550,10 @@ function collectStreams() {
     seen.add(url);
     found.push(url);
   };
-  for (const element of document.querySelectorAll('video, audio, source')) {
+  for (const element of document.querySelectorAll<HTMLMediaElement>('video, audio, source')) {
     add(element.currentSrc);
     add(element.src);
-    const source = element.querySelector && element.querySelector('source');
+    const source = element.querySelector<HTMLSourceElement>('source');
     if (source) add(source.src);
   }
   try {
@@ -953,12 +566,12 @@ function collectStreams() {
 
 function collectLinks() {
   const found = [];
-  for (const anchor of document.querySelectorAll('a[href]')) {
+  for (const anchor of document.querySelectorAll<HTMLAnchorElement>('a[href]')) {
     const href = anchor.href;
     if (!/^https?:/i.test(href)) continue;
     found.push({ url: href, text: (anchor.textContent || '').trim().slice(0, 120) });
   }
-  for (const media of document.querySelectorAll('video[src], audio[src], source[src], img[src]')) {
+  for (const media of document.querySelectorAll<HTMLMediaElement>('video[src], audio[src], source[src], img[src]')) {
     const src = media.currentSrc || media.src;
     if (src && /^https?:/i.test(src)) found.push({ url: src, text: media.tagName.toLowerCase() });
   }
@@ -983,18 +596,18 @@ function collectByKind(kind) {
     out.push({ url, text: String(text || '').slice(0, 120) });
   };
   if (kind === 'images') {
-    for (const image of document.querySelectorAll('img[src]')) {
+    for (const image of document.querySelectorAll<HTMLImageElement>('img[src]')) {
       push(image.currentSrc || image.src, image.alt || 'image');
     }
-    for (const image of document.querySelectorAll('picture source[srcset], img[srcset]')) {
+    for (const image of document.querySelectorAll<HTMLImageElement>('picture source[srcset], img[srcset]')) {
       const first = (image.getAttribute('srcset') || '').split(',').pop() || '';
       push(first.trim().split(/\s+/)[0], 'image');
     }
   } else if (kind === 'videos') {
-    for (const media of document.querySelectorAll('video, audio, source')) {
+    for (const media of document.querySelectorAll<HTMLMediaElement>('video, audio, source')) {
       push(media.currentSrc || media.src, media.tagName.toLowerCase());
     }
-    for (const frame of document.querySelectorAll('iframe[src]')) {
+    for (const frame of document.querySelectorAll<HTMLIFrameElement>('iframe[src]')) {
       if (/\.(mp4|webm|m3u8|mpd)([?#]|$)/i.test(frame.src)) push(frame.src, 'frame');
     }
   } else if (kind === 'streams') {
@@ -1005,11 +618,11 @@ function collectByKind(kind) {
     } catch {
       /* a locked-down performance API simply yields fewer results */
     }
-    for (const media of document.querySelectorAll('video, audio, source')) {
+    for (const media of document.querySelectorAll<HTMLMediaElement>('video, audio, source')) {
       push(media.currentSrc || media.src, 'stream');
     }
   } else {
-    for (const anchor of document.querySelectorAll('a[href]')) {
+    for (const anchor of document.querySelectorAll<HTMLAnchorElement>('a[href]')) {
       push(anchor.href, (anchor.textContent || '').trim());
     }
   }
@@ -1055,8 +668,8 @@ async function collectInAllFrames(tabId, func, args = []) {
   // extension broke", and the popup says which.
   lastFrameCount = (results || []).length;
   for (const entry of results || []) {
-    for (const item of (entry && entry.result) || []) {
-      const url = typeof item === 'string' ? item : item && item.url;
+    for (const item of ((entry && entry.result) || []) as unknown[]) {
+      const url = typeof item === 'string' ? item : (item as { url?: string } | null)?.url;
       if (!url || seen.has(url)) continue;
       seen.add(url);
       found.push(typeof item === 'string' ? { url, text: '' } : item);
@@ -1066,7 +679,7 @@ async function collectInAllFrames(tabId, func, args = []) {
 }
 
 async function grabKind(tabId, kind, overrides = {}) {
-  const config = await getSettings();
+  const config = settings.current;
   let found = await collectInAllFrames(tabId, collectByKind, [kind]);
   if (kind === 'links' && config.extensions) found = extensionFilter(found, config.extensions);
   if (kind === 'images') {
@@ -1078,7 +691,7 @@ async function grabKind(tabId, kind, overrides = {}) {
 }
 
 async function grabLinks(tabId, overrides = {}) {
-  const config = await getSettings();
+  const config = settings.current;
   const found = await collectInAllFrames(tabId, collectLinks);
   const filtered = extensionFilter(found, config.extensions);
   const urls = filtered.slice(0, Number(config.batchLimit) || LINK_LIMIT).map((entry) => entry.url);
@@ -1274,7 +887,7 @@ function isExcluded(url, list) {
  * between a settings problem and a site the extension cannot see.
  */
 function captureRefusal(url, size, mime, fromClick = false) {
-  const config = cachedSettings;
+  const config = settings.current;
   if (config.paused) return 'capture is paused';
   if (!config.takeover) return 'take-over is off';
   if (config.holdToCapture && !fromClick) return 'needs the bypass key';
@@ -1312,29 +925,29 @@ function captureRules(url, size, mime, fromClick = false) {
  * `fetch` this replaces sent no token at all, so a paired engine refused every
  * capture with a 401 — the capture looked broken while the app was fine.
  */
-async function offerToEngine({ url, filename, referrer }) {
+async function offerToEngine({ url, filename = '', referrer = '' }) {
   // Two ways in, and the app decides which: `/api/capture` creates the row
   // Paused and opens the "where do you want it?" dialog (Prism's behaviour),
   // while `/api/downloads` queues it with the remembered folder and no questions.
   // An app older than this extension has no `/api/capture` and no save dialog:
   // it answers 404. Remembered on the first miss, so the fallback costs one
   // round-trip once and never again — and cleared by `discover`.
-  if (engineMissingCapture === null) {
+  if (missingCapture() === null) {
     const stored = await chrome.storage.local.get({ engineNoCapture: false });
-    engineMissingCapture = Boolean(stored.engineNoCapture);
+    setMissingCapture(Boolean(stored.engineNoCapture));
   }
   const ask =
-    !engineMissingCapture &&
-    (typeof engineCapture.askWhereToSave === 'boolean'
-      ? engineCapture.askWhereToSave
-      : cachedSettings.askWhereToSave !== false);
-  const queued = () => ({
+    !missingCapture() &&
+    (typeof captureHints().askWhereToSave === 'boolean'
+      ? captureHints().askWhereToSave
+      : settings.current.askWhereToSave !== false);
+  const queued = (): Record<string, unknown> => ({
     urls: [url],
     start: true,
-    priority: Number(cachedSettings.priority) || 1,
+    priority: Number(settings.current.priority) || 1,
   });
-  const payload = ask ? { url, start: false } : queued();
-  if (!ask && cachedSettings.dir) payload.dir = cachedSettings.dir;
+  const payload: Record<string, unknown> = ask ? { url, start: false } : queued();
+  if (!ask && settings.current.dir) payload.dir = settings.current.dir;
   if (filename) payload.fileName = filename;
   const headers = await requestHeadersFor(url, referrer);
   // The dialog path used to post `{url, start:false}` and nothing else, so the
@@ -1362,7 +975,7 @@ async function offerToEngine({ url, filename, referrer }) {
   let askedDialog = ask;
   try {
     response = await engineFetch(
-      { port: cachedPort || DEFAULT_PORT, notify: false },
+      { port: enginePort() || DEFAULT_PORT, notify: false },
       ask ? '/api/capture' : '/api/downloads',
       {
         method: 'POST',
@@ -1377,16 +990,16 @@ async function offerToEngine({ url, filename, referrer }) {
     if (ask && response && response.status === 404) {
       // The installed app predates the dialog. Queue it the old way rather than
       // handing the download back to the browser.
-      engineMissingCapture = true;
+      setMissingCapture(true);
       askedDialog = false;
       void chrome.storage.local.set({ engineNoCapture: true });
       // Paused, because the question is about to be asked here instead.
-      const plain = { ...queued(), start: false };
-      if (cachedSettings.dir) plain.dir = cachedSettings.dir;
+      const plain: Record<string, unknown> = { ...queued(), start: false };
+      if (settings.current.dir) plain.dir = settings.current.dir;
       if (filename) plain.fileName = filename;
       if (headers) plain.headers = headers;
       response = await engineFetch(
-        { port: cachedPort || DEFAULT_PORT, notify: false },
+        { port: enginePort() || DEFAULT_PORT, notify: false },
         '/api/downloads',
         {
           method: 'POST',
@@ -1473,10 +1086,10 @@ async function videoEngine(url, mode) {
 const PROBE_TIMEOUT_MS = 900;
 
 async function probeBeforeHandoff(url, headers) {
-  if (cachedSettings.preflight === false) return { verdict: 'unknown' };
+  if (settings.current.preflight === false) return { verdict: 'unknown' };
   try {
     const response = await engineFetch(
-      { port: cachedPort || DEFAULT_PORT, notify: false },
+      { port: enginePort() || DEFAULT_PORT, notify: false },
       '/api/tools/check',
       {
         method: 'POST',
@@ -1552,7 +1165,7 @@ async function handBackToBrowser(url, why) {
   noteCapture(url, `handed back: ${why}`);
   void rememberDecision(url, 'restored', why);
   void flashFailure();
-  if (cachedSettings.notify) {
+  if (settings.current.notify) {
     notify('GetWort', 'The app could not fetch that file — the browser is downloading it instead.');
   }
 }
@@ -1568,7 +1181,7 @@ async function dropBrowserCopy(id) {
       /* already gone */
     }
   }
-  if (cachedSettings.interrupt) {
+  if (settings.current.interrupt) {
     try {
       await chrome.downloads.erase({ id });
     } catch {
@@ -1675,11 +1288,27 @@ async function rememberDecision(url, outcome, reason = '') {
 
 let captureMode = 'none';
 
+/**
+ * The blocking listener, as Firefox actually calls it.
+ *
+ * Firefox's MV3 `webRequestBlocking` accepts a listener that returns a Promise of
+ * a decision, which is the whole point: the app is asked *before* the browser
+ * starts writing. The bundled `@types/chrome` describes Chromium's synchronous
+ * contract only, so the listener is declared here in the shape Firefox documents
+ * rather than pretending the async form does not exist.
+ */
+type FirefoxBlockingListener = (
+  details: chrome.webRequest.WebResponseHeadersDetails & {
+    requestHeaders?: chrome.webRequest.HttpHeader[];
+    originUrl?: string;
+  },
+) => Promise<Record<string, unknown>>;
+
 function initBlockingCapture() {
   if (!IS_FIREFOX || !chrome.webRequest || !chrome.webRequest.onHeadersReceived) return;
   try {
     chrome.webRequest.onHeadersReceived.addListener(
-      (details) =>
+      ((details) =>
         (async () => {
           try {
             if (details.tabId < 0) return {};
@@ -1711,7 +1340,7 @@ function initBlockingCapture() {
             void rememberDecision(details.url, 'error', String(error && error.message));
             return {};
           }
-        })(),
+        })()) as unknown as Parameters<typeof chrome.webRequest.onHeadersReceived.addListener>[0],
       { urls: ['<all_urls>'], types: ['main_frame', 'object', 'other'] },
       ['blocking', 'responseHeaders'],
     );
@@ -1774,9 +1403,9 @@ async function explainSkip(refusal, url) {
 /** The same button, from the notification instead of the popup. */
 async function enableCapture() {
   await chrome.storage.local.set({ takeover: true, paused: false, holdToCapture: false });
-  cachedSettings.takeover = true;
-  cachedSettings.paused = false;
-  cachedSettings.holdToCapture = false;
+  settings.current.takeover = true;
+  settings.current.paused = false;
+  settings.current.holdToCapture = false;
   void refreshBadge();
 }
 
@@ -1916,7 +1545,7 @@ async function onDetermining(item, suggest) {
   noteCapture(url, 'handed off');
   void guardHandoff(verdict.id, url);
   await askNowOrLater(verdict, name || url);
-  if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
+  if (settings.current.notify) notify('GetWort', `Taking over ${url}`);
 }
 
 /**
@@ -1962,7 +1591,7 @@ if (createdHook && !chrome.downloads['onDeterminingFilename']) createdHook.addLi
     noteCapture(url, 'handed off');
     void guardHandoff(verdict.id, url);
     await askNowOrLater(verdict, url);
-    if (cachedSettings.notify) notify('GetWort', `Taking over ${url}`);
+    if (settings.current.notify) notify('GetWort', `Taking over ${url}`);
   });
 });
 
@@ -2010,7 +1639,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const filename = message.filename ? String(message.filename) : undefined;
         // A click is the only path that knows whether the bypass key was held,
         // which is what "capture only with the key" is built on.
-        if (cachedSettings.holdToCapture && !message.bypass) {
+        if (settings.current.holdToCapture && !message.bypass) {
           sendResponse({ accepted: false, reason: 'key' });
           return;
         }
@@ -2039,10 +1668,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ? 'granted — the extension can see pages'
             : 'not granted — nothing can be captured; press Grant site access',
         });
-        let port = cachedPort || (await discoverPort());
+        let port = enginePort() || (await discoverPort());
         let up = false;
         try {
-          up = port ? await probe(port) : false;
+          up = port ? Boolean(await probe(port)) : false;
         } catch {
           up = false;
         }
@@ -2110,7 +1739,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'diagnostics') {
         // One answer, both questions: what the app said, and what this browser
         // is or is not allowing the capture path to do.
-        const port = cachedPort || (await discoverPort());
+        const port = enginePort() || (await discoverPort());
         const [host, saved] = await Promise.all([
           hostAccess(),
           chrome.storage.local.get({ captureMode: captureMode || 'none', lastDecision: null }),
@@ -2118,11 +1747,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({
           ok: true,
           port,
-          capture: engineCapture,
+          capture: captureHints(),
           recent: recentCaptures,
           firefox: IS_FIREFOX,
           hostAccess: host,
-          engine: Boolean(cachedPort),
+          engine: Boolean(enginePort()),
           mode: saved.captureMode,
           lastDecision: saved.lastDecision,
         });
@@ -2205,14 +1834,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // One switch, from the popup, that cannot be mistaken for the pause.
         const patch = { takeover: Boolean(message.value) };
         await chrome.storage.local.set(patch);
-        Object.assign(cachedSettings, patch);
+        Object.assign(settings.current, patch);
         sendResponse({ ok: true, takeover: patch.takeover });
         return;
       }
       if (message.type === 'pause-capture') {
         const value = Boolean(message.value);
         await chrome.storage.local.set({ paused: value });
-        cachedSettings.paused = value;
+        settings.current.paused = value;
         sendResponse({ ok: true, paused: value });
         return;
       }
@@ -2222,7 +1851,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // write is enough.
         const value = Boolean(message.value);
         await chrome.storage.local.set({ holdToCapture: value });
-        cachedSettings.holdToCapture = value;
+        settings.current.holdToCapture = value;
         sendResponse({ ok: true, holdToCapture: value });
         return;
       }
@@ -2246,7 +1875,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.type === 'count-links') {
-        const config = await getSettings();
+        const config = settings.current;
         const found = await collectInAllFrames(Number(message.tabId), collectLinks);
         sendResponse({ ok: true, count: extensionFilter(found, config.extensions).length });
         return;
@@ -2285,7 +1914,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           hint: state === 'connected' ? '' : classifyDisconnect(lastConnectError || 'did not answer').hint,
           // The app cannot open a save dialog: say so instead of letting the
           // user think the toggle is broken.
-          noCapture: Boolean(engineMissingCapture),
+          noCapture: Boolean(missingCapture()),
           // "It just downloaded in the browser" — this is the answer to why.
           lastFailure: lastCaptureFailure,
           lastCapture: recentCaptures[0] || null,
@@ -2293,8 +1922,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // than guessing: is capture switched on, and does this browser give us
           // a download hook at all.
           captureMode: (await chrome.storage.local.get({ captureMode: 'none' })).captureMode,
-          takeover: cachedSettings.takeover !== false,
-          holdToCapture: Boolean(cachedSettings.holdToCapture),
+          takeover: settings.current.takeover !== false,
+          holdToCapture: Boolean(settings.current.holdToCapture),
         });
         return;
       }
@@ -2333,14 +1962,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message.type === 'sync-from-app') {
         // The app knows where it saves files and how it orders the queue; asking
         // it is better than making the user retype both.
-        const settings = await engineCall('/api/settings');
-        const dir = String(settings.downloadDir || settings.download_dir || '');
-        const priority = Number(settings.priority);
-        const patch = {};
+        const appSettings = await engineCall('/api/settings');
+        const dir = String(appSettings.downloadDir || appSettings.download_dir || '');
+        const priority = Number(appSettings.priority);
+        const patch: Record<string, unknown> = {};
         if (dir) patch.dir = dir;
         if (Number.isFinite(priority) && priority >= 0 && priority <= 2) patch.priority = priority;
         // Where the question is asked is the app's decision, not the extension's.
-        if (typeof settings.askWhereToSave === 'boolean') patch.askWhereToSave = settings.askWhereToSave;
+        if (typeof appSettings.askWhereToSave === 'boolean') patch.askWhereToSave = appSettings.askWhereToSave;
         if (Object.keys(patch).length === 0) {
           sendResponse({ ok: false, error: 'the engine sent no folder' });
           return;
