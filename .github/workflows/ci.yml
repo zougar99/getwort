@@ -216,23 +216,38 @@ jobs:
       - name: Build the programs the browser will actually start
         run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | tee host-build.log
       - name: Register the host exactly as the installer does
+        # `install.log` is published either way: the last time this step failed it
+        # said nothing, because the only output went into a log nobody could read.
         run: |
-          set -euo pipefail
-          ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb | tee install.log
-          ./target/release/getwort-host --doctor | tee -a install.log
-          test -f "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
-          grep -q 'elejdlbdkkmokmoppaegakokkejkkgbb' "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
-          # Chromium derives the user-level native messaging directory from its own
-          # product name, and a Chrome-for-Testing build does not necessarily call
-          # itself "chromium". Rather than guess, put the *installed* manifest (the
-          # one the host wrote, never a hand-made copy) where every plausible name
-          # would look, and print what ended up where.
-          for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser; do
-            mkdir -p "$HOME/.config/$product/NativeMessagingHosts"
-            cp "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" \
-               "$HOME/.config/$product/NativeMessagingHosts/com.getwort.host.json"
-          done
-          ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json | tee -a install.log
+          set -o pipefail
+          status=0
+          ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb > install.log 2>&1 || status=$?
+          cat install.log
+          ./target/release/getwort-host --doctor >> install.log 2>&1 || true
+          echo "--- the manifests the host wrote ---" >> install.log
+          ls -l "$HOME"/.config/*/NativeMessagingHosts/ 2>&1 | tee -a install.log || true
+
+          if [ "$status" -eq 0 ]; then
+            # Chromium derives the user-level native messaging directory from its
+            # own product name, and a Chrome-for-Testing build does not necessarily
+            # call itself "chromium". Rather than guess, put the *installed*
+            # manifest - the one the host wrote, never a hand-made copy - where
+            # every plausible name would look.
+            for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser; do
+              target="$HOME/.config/$product/NativeMessagingHosts"
+              mkdir -p "$target"
+              cp "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" \
+                 "$target/com.getwort.host.json" 2>> install.log || true
+            done
+            echo "--- after the product-name copies ---" >> install.log
+            ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json 2>&1 | tee -a install.log || true
+            if ! grep -q 'elejdlbdkkmokmoppaegakokkejkkgbb' "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"; then
+              echo 'the Chromium manifest does not carry the id this build ships' >> install.log
+              status=1
+            fi
+          fi
+          exit "$status"
+
       - name: Start the engine with a token the browser never sees
         run: |
           set -e
@@ -286,6 +301,7 @@ jobs:
             extension/test/browser/e2e.json
             extension/test/browser/popup.png
             e2e.log
+            install.log
             engine.log
           if-no-files-found: warn
       # The artifact needs a download, and blob storage is not reachable from
@@ -300,6 +316,10 @@ jobs:
             echo
             echo '```json'
             cat extension/test/browser/e2e.json 2>/dev/null || echo '{}'
+            echo '```'
+            echo
+            echo '```'
+            cat install.log 2>/dev/null || true
             echo '```'
             echo
             echo '```'
@@ -459,8 +479,13 @@ jobs:
         shell: pwsh
         run: |
           .\target\release\getwort-host.exe --uninstall-native-host | Tee-Object -FilePath uninstall.log
-          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host"
-          if ($LASTEXITCODE -eq 0) { throw 'the Chrome key survived the uninstall' }
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" 2>&1 | Tee-Object -FilePath uninstall.log -Append
+          $found = ($LASTEXITCODE -eq 0)
+          # GitHub ends a pwsh step with `exit $LASTEXITCODE`, so a query that is
+          # *expected* to fail would fail the step after every assertion passed.
+          $global:LASTEXITCODE = 0
+          if ($found) { throw 'the Chrome key survived the uninstall' }
+          'PASS  the Chrome key is gone' | Tee-Object -FilePath uninstall.log -Append
           if (Test-Path "$env:APPDATA\GetWort\com.getwort.host.json") { throw 'the merged manifest survived the uninstall' }
       - name: Publish the evidence on the pull request
         if: always() && github.event_name == 'pull_request'
