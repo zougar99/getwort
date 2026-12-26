@@ -830,6 +830,11 @@ async fn a_pair_code_is_single_use_and_guesses_are_capped() {
     let server = engine(&root).await;
     let client = reqwest::Client::new();
 
+    // Audit S3: the code is not on the wire any more, so the test reads it the way
+    // the desktop shell does — in-process.
+    let code = server.shared.settings().pairing_code;
+    assert_eq!(code.len(), 8, "the engine generated an eight-character code");
+
     let state: serde_json::Value = client
         .get(format!("{}/api/state", server.url))
         .send()
@@ -838,13 +843,18 @@ async fn a_pair_code_is_single_use_and_guesses_are_capped() {
         .json()
         .await
         .unwrap();
-    let code = state["settings"]["pairingCode"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    assert_eq!(code.len(), 8, "the engine generated an eight-character code");
     assert!(
-        state["settings"]["pairingExpiresAt"].as_u64().unwrap_or(0) > 0,
+        state["settings"]["pairingCode"].is_null(),
+        "the pairing code must not travel over HTTP"
+    );
+    assert!(
+        state["settings"]["apiToken"].is_null(),
+        "the API token must not travel over HTTP"
+    );
+    assert_eq!(state["security"]["pairing"], true);
+    assert_eq!(state["security"]["tokenRequired"], false);
+    assert!(
+        server.shared.settings().pairing_expires_at > 0,
         "the code carries a window from the moment it exists"
     );
 
@@ -880,6 +890,23 @@ async fn a_pair_code_is_single_use_and_guesses_are_capped() {
     let paired: serde_json::Value = paired.json().await.unwrap();
     let token = paired["token"].as_str().unwrap_or_default().to_string();
     assert!(!token.is_empty(), "pairing hands back the token");
+
+    // /api/settings is the other door the credentials used to walk out of.
+    let settings: serde_json::Value = client
+        .get(format!("{}/api/settings", server.url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        settings["settings"]["apiToken"].is_null(),
+        "the token stays inside the engine, even for a paired caller"
+    );
+    assert!(settings["settings"]["pairingCode"].is_null());
+    assert_eq!(settings["security"]["tokenRequired"], true, "a token is set now");
 
     // The code that was just spent is replaced, so a second caller holding it —
     // a shoulder-surfer, a screenshot, a log line — learns nothing.
@@ -918,18 +945,7 @@ async fn too_many_wrong_pair_codes_are_refused() {
     let root = work_dir("pairing-limit");
     let server = engine(&root).await;
     let client = reqwest::Client::new();
-    let state: serde_json::Value = client
-        .get(format!("{}/api/state", server.url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let code = state["settings"]["pairingCode"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let code = server.shared.settings().pairing_code;
 
     for attempt in 0..20 {
         let response = client

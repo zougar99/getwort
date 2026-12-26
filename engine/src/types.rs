@@ -2,6 +2,7 @@
 //! can consume them unchanged.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +438,23 @@ impl Default for Settings {
             upload_password: String::new(),
         }
     }
+}
+
+/// Settings as a browser is allowed to see them: everything except the two
+/// credentials.
+///
+/// The keys are **removed**, not blanked (audit S3/C4). A `""` in `apiToken` reads
+/// like "no token is set", which is a different and dangerous statement; the
+/// facts a browser may have live in `security` (`tokenRequired`, `pairing`).
+/// `skip_serializing` on the fields would be wrong for the other direction:
+/// `state.json` has to keep both.
+pub fn settings_for_client(settings: &Settings) -> Value {
+    let mut value = serde_json::to_value(settings).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("apiToken");
+        object.remove("pairingCode");
+    }
+    value
 }
 
 #[derive(Clone, Debug, Serialize)]

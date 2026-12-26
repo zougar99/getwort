@@ -419,10 +419,34 @@ fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
 async fn state(State(shared): State<Arc<Shared>>) -> Json<Value> {
     Json(json!({
         "downloads": shared.list(),
-        "settings": shared.settings(),
+        "settings": redacted_settings(&shared),
+        "security": security_summary(&shared),
         "system": shared.system(),
         "stats": shared.stats(),
     }))
+}
+
+/// The settings a browser may see: the whole struct minus the two credentials.
+///
+/// `skip_serializing` on the fields would break `state.json`, which has to keep
+/// them; emptying them would leave a `""` that reads like "no token set". So the
+/// keys are removed from the response and `security` carries the facts instead
+/// (audit S3, chain C4).
+fn redacted_settings(shared: &Shared) -> Value {
+    crate::types::settings_for_client(&shared.settings())
+}
+
+/// What a browser is allowed to know about the credentials: that they exist, and
+/// how long a pairing window has left — never the values.
+fn security_summary(shared: &Shared) -> Value {
+    let settings = shared.settings();
+    let now = crate::util::now_ms();
+    let has_code = !settings.pairing_code.trim().is_empty();
+    json!({
+        "tokenRequired": !settings.api_token.trim().is_empty(),
+        "pairing": has_code && !crate::manager::pairing_expired(settings.pairing_expires_at, now),
+        "pairingExpiresIn": pairing_seconds_left(settings.pairing_expires_at, now),
+    })
 }
 
 async fn system(State(shared): State<Arc<Shared>>) -> Json<Value> {
@@ -2294,15 +2318,22 @@ async fn bulk_action(
 }
 
 async fn get_settings(State(shared): State<Arc<Shared>>) -> Json<Value> {
-    Json(json!(shared.settings()))
+    Json(json!({
+        "settings": redacted_settings(&shared),
+        "security": security_summary(&shared),
+    }))
 }
 
 async fn patch_settings(
     State(shared): State<Arc<Shared>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let settings = shared.update_settings(&body);
-    Json(json!({ "settings": settings, "system": shared.system() }))
+    let settings = redacted_settings(&shared);
+    Json(json!({
+        "settings": settings,
+        "security": security_summary(&shared),
+        "system": shared.system(),
+    }))
 }
 
 /// Free space behind a folder — the dialog prints it under the size.
@@ -2434,10 +2465,12 @@ async fn events(
     State(shared): State<Arc<Shared>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let receiver = shared.events.subscribe();
+    // The same redaction as /api/state: the event stream is a browser door too.
     let hello = json!({
         "type": "hello",
         "downloads": shared.list(),
-        "settings": shared.settings(),
+        "settings": redacted_settings(&shared),
+        "security": security_summary(&shared),
         "system": shared.system(),
         "stats": shared.stats(),
     })

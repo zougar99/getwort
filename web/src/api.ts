@@ -13,6 +13,7 @@ import type {
   Pipeline,
   PipelineTemplate,
   PilotRun,
+  SecuritySummary,
   Settings,
   Stats,
   StatsReport,
@@ -20,6 +21,20 @@ import type {
   UpdateReport,
   WebhookResult,
 } from './types';
+
+/**
+ * Fold the `security` block the engine sends next to `settings` into the
+ * settings object the UI already threads everywhere. The values themselves are
+ * never on the wire; this is only "is there a token, is a window open".
+ */
+function mergeSecurity<T extends { settings: Settings; security?: SecuritySummary }>(
+  payload: T,
+): T {
+  return {
+    ...payload,
+    settings: { ...payload.settings, security: payload.security ?? payload.settings.security },
+  };
+}
 
 const TOKEN_KEY = 'getwort.token';
 
@@ -179,7 +194,13 @@ export const api = {
     }),
 
   state: () =>
-    request<{ downloads: Download[]; settings: Settings; system: SystemInfo; stats: Stats }>('/api/state'),
+    request<{
+      downloads: Download[];
+      settings: Settings;
+      security?: SecuritySummary;
+      system: SystemInfo;
+      stats: Stats;
+    }>('/api/state').then(mergeSecurity),
 
   // Resolve a video/audio page with yt-dlp, then download it like anything else.
   videoProbe: (url: string) => request<VideoProbe>(`/api/video?url=${encodeURIComponent(url)}`),
@@ -259,13 +280,21 @@ export const api = {
       body: JSON.stringify({ action }),
     }),
 
-  settings: () => request<Settings>('/api/settings'),
+  // The credential *values* are not on the wire any more (audit S3); `security`
+  // says whether they exist, and the desktop shell supplies the values over IPC.
+  settings: () =>
+    request<{ settings: Settings; security?: SecuritySummary }>('/api/settings').then(
+      (payload) => ({ ...payload.settings, security: payload.security }),
+    ),
 
   updateSettings: (patch: Partial<Settings>) =>
-    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+    request<{ settings: Settings; security?: SecuritySummary; system: SystemInfo }>(
+      '/api/settings',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ).then(mergeSecurity),
 
   history: () => request<HistoryReport>('/api/history'),
 

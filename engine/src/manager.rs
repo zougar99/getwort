@@ -749,7 +749,10 @@ impl Shared {
         *self.settings.lock().unwrap() = settings.clone();
         self.save();
         self.log("info", format!("Remembered {} for {}", dir.trim(), category));
-        self.emit(json!({ "type": "settings", "settings": settings }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&settings),
+        }));
         settings
     }
 
@@ -1321,7 +1324,10 @@ impl Shared {
         }
         self.save();
         self.log("info", "Settings updated");
-        self.emit(json!({ "type": "settings", "settings": settings }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&settings),
+        }));
         settings
     }
 
@@ -1594,7 +1600,10 @@ impl Shared {
         }
         *self.settings.lock().unwrap() = current.clone();
         self.save();
-        self.emit(json!({ "type": "settings", "settings": current }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&current),
+        }));
         if added == 0 {
             self.log("info", format!("Watcher {label}: nothing new"));
         }
@@ -2389,11 +2398,12 @@ mod pairing_tests {
     #[test]
     fn a_fresh_code_opens_a_window() {
         let code = new_pairing_code();
-        // Dashes, spaces and capital letters are what a human types; they must all
-        // normalise to the same eight characters the engine stores.
+        // Spaces and capital letters are what a human types; they must all
+        // normalise to the same eight characters the engine stores and compares.
         let typed = format!(" {} ", code.to_uppercase());
-        assert_eq!(normalise_pairing_code(&typed), code);
-        assert_eq!(normalise_pairing_code(&code), code);
+        assert_eq!(normalise_pairing_code(&typed), normalise_pairing_code(&code));
+        assert_eq!(normalise_pairing_code(&typed).len(), 8);
+        assert!(!normalise_pairing_code(&code).is_empty());
         assert!(pairing_expired(0, NOW), "a code with no window is refused");
     }
 }

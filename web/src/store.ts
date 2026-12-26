@@ -3,7 +3,14 @@ import { api, eventsUrl, type AddPayload } from './api';
 import { configureSounds, playCue } from './sound';
 import { formatBytes, formatDuration, formatSpeed } from './format';
 import { appIsInBackground, notifyDesktop } from './notify';
-import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
+import type {
+  Download,
+  SecuritySummary,
+  ServerEvent,
+  Settings,
+  SystemInfo,
+  Toast,
+} from './types';
 
 export interface AppState {
   downloads: Download[];
@@ -158,13 +165,22 @@ function announceRun(): void {
   resetRun();
 }
 
+/**
+ * Attach the credential facts the engine sends beside `settings` to the settings
+ * object the whole UI threads around. The values are never on the wire; this is
+ * only "is a token required, is a pairing window open".
+ */
+function withSecurity(settings: Settings, security?: SecuritySummary): Settings {
+  return security ? { ...settings, security } : settings;
+}
+
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
       const helloDownloads = [...event.downloads].sort((a, b) => b.createdAt - a.createdAt);
       set({
         downloads: helloDownloads,
-        settings: event.settings,
+        settings: withSecurity(event.settings, event.security),
         system: event.system,
         connected: true,
         ready: true,
@@ -222,7 +238,7 @@ function applyEvent(event: ServerEvent): void {
       set({ downloads: state.downloads.filter((d) => d.id !== event.id) });
       break;
     case 'settings':
-      set({ settings: event.settings });
+      set({ settings: withSecurity(event.settings, event.security) });
       break;
     case 'toast':
       pushToast(event.message, event.level);

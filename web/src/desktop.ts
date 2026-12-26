@@ -1,0 +1,86 @@
+/**
+ * The one place that knows whether this page is running inside the GetWort
+ * desktop shell.
+ *
+ * The engine no longer publishes `apiToken` or `pairingCode` over HTTP (audit
+ * S3/C4): any page on the machine — or on the LAN once `allowLan` is on — could
+ * read them off `/api/state`. A plain browser now gets `security.tokenRequired`
+ * and `security.pairing` instead, and the desktop shell hands its own window the
+ * real values in-process, before the page loads (`shell_credentials` in
+ * `src-tauri/src/main.rs`). Nothing secret crosses the network either way.
+ *
+ * A browser tab, including the engine's UI opened by hand at 127.0.0.1:5178, has
+ * no shell object, and the UI has to say "hidden" rather than render a blank box.
+ */
+
+/** What the shell injects, and what `pairing_secrets` would return over IPC. */
+export interface Credentials {
+  /** The API token, or an empty string when the engine does not require one. */
+  apiToken: string;
+  /** The live pairing code, or an empty string when none is set. */
+  pairingCode: string;
+  /** Unix ms when the code stops working; 0 when no window is open. */
+  pairingExpiresAt: number;
+}
+
+type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+interface ShellGlobal extends Partial<Credentials> {
+  shell?: boolean;
+}
+
+function shellGlobal(): ShellGlobal | null {
+  const shell = (window as unknown as { __GETWORT_SHELL__?: ShellGlobal }).__GETWORT_SHELL__;
+  return shell && typeof shell === 'object' ? shell : null;
+}
+
+/** Tauri 2 exposes `window.__TAURI__.core.invoke`; 1.x had `window.__TAURI__.invoke`. */
+function invokeFn(): Invoke | null {
+  const tauri = (window as unknown as {
+    __TAURI__?: { core?: { invoke?: Invoke }; invoke?: Invoke };
+  }).__TAURI__;
+  const invoke = tauri?.core?.invoke ?? tauri?.invoke;
+  return typeof invoke === 'function' ? invoke : null;
+}
+
+function coerce(reply: ShellGlobal | null): Credentials | null {
+  if (!reply) return null;
+  const apiToken = typeof reply.apiToken === 'string' ? reply.apiToken : '';
+  const pairingCode = typeof reply.pairingCode === 'string' ? reply.pairingCode : '';
+  const expires = typeof reply.pairingExpiresAt === 'number' ? reply.pairingExpiresAt : 0;
+  // A shell object that carries no credential at all is still a shell: the engine
+  // may simply have neither set, which is a fact worth rendering ("open").
+  return { apiToken, pairingCode, pairingExpiresAt: Number.isFinite(expires) ? expires : 0 };
+}
+
+/**
+ * True when the page is inside the desktop shell.
+ *
+ * Kept synchronous so the first render can already say "hidden" instead of
+ * flashing an empty field; the values themselves arrive from
+ * `desktopCredentials()`.
+ */
+export function isDesktopShell(): boolean {
+  return shellGlobal() !== null || invokeFn() !== null;
+}
+
+/**
+ * Read the credentials from the shell, or `null` in a browser.
+ *
+ * The initialisation script is the fast path; the Tauri command is the path for a
+ * bundled UI (Stage 4 of the rebuild) and for a future shell that can refresh the
+ * values after a rotation. Failures are reported as `null`: a page that cannot
+ * prove it is the desktop must never be shown a secret.
+ */
+export async function desktopCredentials(): Promise<Credentials | null> {
+  const injected = coerce(shellGlobal());
+  if (injected) return injected;
+
+  const invoke = invokeFn();
+  if (!invoke) return null;
+  try {
+    return coerce((await invoke('pairing_secrets')) as ShellGlobal | null);
+  } catch {
+    return null;
+  }
+}

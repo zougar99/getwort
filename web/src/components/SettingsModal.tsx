@@ -21,6 +21,7 @@ import { Modal } from './Modal';
 import { Row, Switch } from './settings/controls';
 import { SECTIONS, type SectionId } from './settings/sections';
 import { FolderPicker } from './FolderPicker';
+import { desktopCredentials, isDesktopShell, type Credentials } from '../desktop';
 import {
   Check,
   Copy,
@@ -116,6 +117,16 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
   const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
   const [pairCopied, setPairCopied] = useState(false);
+  // The engine redacts both credentials from every HTTP response (audit S3).
+  // Inside the desktop shell the real values arrive over Tauri IPC; in a plain
+  // browser `credentials` stays null and the UI says so instead of showing blank.
+  const [credentials, setCredentials] = useState<Credentials | null>(null);
+  // A code this page generated a moment ago. The shell's copy is a snapshot from
+  // page load and cannot follow a rotation, so the page remembers its own.
+  const [pairOverride, setPairOverride] = useState<string | null>(null);
+  const [secretState, setSecretState] = useState<'loading' | 'desktop' | 'browser'>(
+    isDesktopShell() ? 'loading' : 'browser',
+  );
   const [native, setNative] = useState<NativeStatus | null>(null);
   const [nativeId, setNativeId] = useState('');
   const [nativeBusy, setNativeBusy] = useState(false);
@@ -236,6 +247,22 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, []);
 
   useEffect(() => {
+    // The shell hands the page its credentials once, before the page loads. There
+    // is nothing to poll, and re-reading on every settings change would overwrite
+    // a token the user had just generated with the value the page started with.
+    let alive = true;
+    void desktopCredentials().then((found) => {
+      if (!alive) return;
+      setCredentials(found);
+      setSecretState(found ? 'desktop' : 'browser');
+      if (found) setTokenDraft(found.apiToken);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (section !== 'tools') return;
     let alive = true;
     const load = () => {
@@ -255,7 +282,15 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, [section]);
 
   const turboLeft = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - now) / 60_000)) : 0;
-  const pairMinutes = pairingMinutesLeft(settings.pairingExpiresAt, now);
+  // Inside the desktop shell the real values come from IPC; in a browser they do
+  // not exist at all, and the UI has to say so rather than render an empty box.
+  const tokenRequired = settings.security?.tokenRequired ?? Boolean(settings.apiToken);
+  const pairingOpen = settings.security?.pairing ?? Boolean(settings.pairingCode);
+  const pairCode = pairOverride ?? credentials?.pairingCode ?? settings.pairingCode;
+  const pairMinutes =
+    pairOverride !== null
+      ? pairingMinutesLeft(now + 10 * 60_000, now)
+      : pairingMinutesLeft(credentials?.pairingExpiresAt || settings.pairingExpiresAt, now);
 
   const saveRules = (next: Rule[]) => {
     setRules(next);
@@ -1347,24 +1382,41 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     title="Require a token"
                     description="Every /api call then needs Authorization: Bearer <token>. The UI asks once and remembers it. Leave empty to keep the loopback API open."
                   >
-                    <span className={`hint-text${settings.apiToken ? ' turbo-text' : ''}`}>
-                      {settings.apiToken ? 'enabled' : 'open'}
+                    <span className={`hint-text${tokenRequired ? ' turbo-text' : ''}`}>
+                      {tokenRequired ? 'enabled' : 'open'}
                     </span>
                   </Row>
                   <div className="card-field">
                     <div className="btn-row token-row">
                       <input
                         className="input mono"
-                        placeholder="paste or generate a token"
+                        placeholder={
+                          secretState === 'desktop'
+                            ? 'paste or generate a token'
+                            : 'hidden — open the desktop app to read or change it'
+                        }
                         spellCheck={false}
+                        readOnly={secretState === 'browser'}
                         value={tokenDraft}
                         aria-label="API token"
                         onChange={(event) => setTokenDraft(event.target.value)}
-                        onBlur={() => change({ apiToken: tokenDraft.trim() })}
+                        onBlur={() => {
+                          // Never send an empty token from a tab that was never
+                          // allowed to read the real one: that would silently
+                          // switch authentication off (audit S3).
+                          if (secretState === 'browser' && tokenDraft.trim() === '') return;
+                          change({ apiToken: tokenDraft.trim() });
+                        }}
                       />
                       <button
                         className="btn btn-sm"
                         type="button"
+                        disabled={secretState === 'browser'}
+                        title={
+                          secretState === 'browser'
+                            ? 'Generate it in the desktop app, or paste one you already have'
+                            : undefined
+                        }
                         onClick={() => {
                           const generated = Array.from(
                             crypto.getRandomValues(new Uint8Array(16)),
@@ -1378,8 +1430,9 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       </button>
                     </div>
                     <small className="hint-text">
-                      Stored in state.json in clear text — it is a local-network convenience, not a
-                      vault.
+                      {secretState === 'browser'
+                        ? 'The token is not sent to browsers any more. Open the GetWort app to read it; a browser can only learn that one is required.'
+                        : 'Stored in state.json in clear text — it is a local-network convenience, not a vault.'}
                     </small>
                   </div>
                   <Row
@@ -1753,24 +1806,28 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <Row
                     title="Pairing code"
                     description={
-                      pairMinutes === null
-                        ? 'No window is open — press New code to get one that works.'
-                        : pairMinutes === 0
-                          ? 'This code has expired. Press New code to open a fresh ten-minute window.'
-                          : `Works for another ${pairMinutes} minute${pairMinutes === 1 ? '' : 's'}. Regenerating signs every paired browser out.`
+                      secretState === 'browser'
+                        ? 'Hidden in a plain browser — the engine no longer sends it over HTTP. Open the GetWort app to read it here; you can still type a new one below.'
+                        : pairMinutes === null
+                          ? 'No window is open — press New code to get one that works.'
+                          : pairMinutes === 0
+                            ? 'This code has expired. Press New code to open a fresh ten-minute window.'
+                            : `Works for another ${pairMinutes} minute${pairMinutes === 1 ? '' : 's'}. Regenerating signs every paired browser out.`
                     }
                   >
-                    <span className="hint-text mono">{settings.pairingCode || '—'}</span>
+                    <span className="hint-text mono">
+                      {secretState === 'browser' ? 'hidden' : pairCode || '—'}
+                    </span>
                   </Row>
                   <div className="card-field">
                     <div className="btn-row token-row">
                       <button
                         className="btn btn-sm"
                         type="button"
-                        disabled={!settings.pairingCode}
+                        disabled={!pairCode}
                         onClick={() => {
-                          if (!settings.pairingCode) return;
-                          void navigator.clipboard?.writeText(settings.pairingCode).then(
+                          if (!pairCode) return;
+                          void navigator.clipboard?.writeText(pairCode).then(
                             () => setPairCopied(true),
                             () => setPairCopied(false),
                           );
@@ -1782,15 +1839,20 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       <button
                         className="btn btn-sm ghost"
                         type="button"
-                        onClick={() => change({ pairingCode: randomPairingCode() })}
+                        onClick={() => {
+                          const next = randomPairingCode();
+                          setPairOverride(next);
+                          change({ pairingCode: next });
+                        }}
                       >
                         New code
                       </button>
                     </div>
                     <small className="hint-text">
-                      {settings.apiToken
+                      {tokenRequired
                         ? 'A token is set — the extension must pair (or carry the token) before it can add downloads.'
                         : 'No token set yet: the browser can add downloads without pairing, but pairing still works.'}
+                      {pairingOpen ? '' : ' No pairing window is open right now.'}
                     </small>
                   </div>
                 </div>

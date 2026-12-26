@@ -96,6 +96,50 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// A JavaScript string literal, escaped well enough for the one script we build
+/// here. The values are a hex token and an eight-character code, but the token can
+/// be pasted by hand, so quotes and control characters are handled rather than
+/// assumed away.
+fn js_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // A literal `</script>` or `<` would end the injected block early.
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            other if (other as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", other as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The credentials the page is allowed to know, handed to the window before the
+/// page loads.
+///
+/// The engine stopped answering `/api/state` with the API token and the pairing
+/// code (audit S3/C4): any page on the machine — or on the LAN once `allowLan` is
+/// on — could read them off the HTTP API. The window is our own webview, so the
+/// shell can hand it the values in-process, through an initialisation script that
+/// never touches the network. A plain browser tab gets nothing, which is the
+/// point.
+fn shell_credentials(shared: &getwort_engine::manager::Shared) -> String {
+    let settings = shared.settings();
+    format!(
+        "window.__GETWORT_SHELL__ = Object.freeze({{ apiToken: {}, pairingCode: {}, pairingExpiresAt: {}, shell: true }});",
+        js_string(&settings.api_token),
+        js_string(&settings.pairing_code),
+        settings.pairing_expires_at
+    )
+}
+
 fn main() {
     install_crash_log();
     startup_log(&format!("starting, version {}", env!("CARGO_PKG_VERSION")));
@@ -167,10 +211,16 @@ fn main() {
     let settings_handle = shared.clone();
     let window_url = url.clone();
 
+    // Built once, at window creation: the page cannot ask for a refresh, so the
+    // UI falls back to the values it already generated when the user rotates a
+    // code or a token from inside the app.
+    let shell_script = shell_credentials(&shared);
+
     let app = tauri::Builder::default()
         .setup(move |app| {
             let parsed: tauri::Url = window_url.parse()?;
             let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
+                .initialization_script(&shell_script)
                 .title("GetWort")
                 .inner_size(1320.0, 860.0)
                 .min_inner_size(980.0, 620.0)
