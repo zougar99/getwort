@@ -178,7 +178,14 @@ pub async fn find_or_start(client: &reqwest::Client) -> Option<(u16, Value)> {
     if let Some(found) = find_engine(client).await {
         return Some(found);
     }
+    let launched = app_path();
+    note(&format!(
+        "no engine answered; app_path={:?} published_port={:?}",
+        launched,
+        published_port()
+    ));
     let mut child = launch_app()?;
+    note("launched the app, waiting up to 5 s");
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Some(found) = find_engine(client).await {
@@ -200,6 +207,7 @@ pub async fn find_engine(client: &reqwest::Client) -> Option<(u16, Value)> {
         if let Some(body) = probe_port(client, port).await {
             return Some((port, body));
         }
+        note(&format!("published port {port} did not answer as GetWort"));
     }
     for offset in 0..PORT_COUNT {
         let port = PORT_FIRST + offset;

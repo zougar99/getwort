@@ -290,6 +290,13 @@ jobs:
         run: |
           npm install --no-save playwright@1.49.1
           npx playwright install --with-deps chromium
+      - name: Is the engine still there, right before the browser starts?
+        run: |
+          set -euo pipefail
+          curl -sS -m 5 http://127.0.0.1:5178/api/health | tee -a e2e.log
+          echo
+          find "$HOME" "$RUNNER_TEMP" -name 'native-host.log' 2>/dev/null | tee -a e2e.log
+
       - name: Load the extension in a real browser
         env:
           GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
@@ -354,7 +361,13 @@ jobs:
             cat ping.err 2>/dev/null || true
             echo '```'
             echo '```'
-            cat "$GETWORT_DATA_DIR/native-host.log" 2>/dev/null || echo 'the host never wrote native-host.log'
+            for log in "$GETWORT_DATA_DIR/native-host.log" "$HOME/.config/GetWort/native-host.log"; do
+              echo "--- $log"
+              cat "$log" 2>/dev/null || echo "(missing)"
+            done
+            echo '```'
+            echo '```'
+            tail -c 3000 engine.log 2>/dev/null || true
             echo '```'
             echo
             echo '```'
