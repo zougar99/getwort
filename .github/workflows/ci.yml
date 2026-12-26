@@ -56,6 +56,18 @@ jobs:
             echo '```'
             grep -E '^(test |running |test result:)' build.log | sed 's/ \{2,\}/ /g' | tail -n 300 || echo 'build.log has no test lines'
             echo '```'
+            # A build that never reached the tests leaves no test lines at all.
+            # The tail of the log is then the only useful thing to publish, and
+            # job logs are not always reachable from the reporter's network.
+            if [ "${{ job.status }}" = "failure" ] && [ -s build.log ]; then
+              echo
+              echo '<details><summary>the end of build.log (the failure)</summary>'
+              echo
+              echo '```'
+              tail -c 12000 build.log | tail -n 200
+              echo '```'
+              echo '</details>'
+            fi
           } > summary.md
           bash .github/scripts/upsert-comment.sh getwort-test-summary summary.md
       - uses: actions/upload-artifact@v4
