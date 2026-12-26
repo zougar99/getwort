@@ -1,6 +1,17 @@
 //! Local REST API + the embedded React UI.
+//!
+//! Stage 1 (#34) split this file by responsibility. Authentication lives in
+//! `auth.rs`, pairing in `pairing.rs`; what is left here is the router and the
+//! feature handlers, which are the next slice to move out (the plan is written in
+//! `docs/architecture/STAGE1-STORE.md`). The rule the split follows: a module owns
+//! the state it reads and the errors it returns, and `mod.rs` only wires them
+//! together.
+
+mod auth;
+mod pairing;
 
 use crate::manager::{AddInput, Shared};
+use auth::{pairing_seconds_left, redacted_settings, require_token, security_summary};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, Method, Request, StatusCode, Uri};
@@ -23,7 +34,7 @@ pub static WEB: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../web/dist");
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/pair", post(pair))
+        .route("/api/pair", post(pairing::pair))
         .route("/api/state", get(state))
         .route("/api/system", get(system))
         .route("/api/downloads", get(list_downloads).post(create_download))
@@ -348,74 +359,6 @@ async fn health(State(shared): State<Arc<Shared>>) -> Json<Value> {
 /// The extension finds the engine by scanning ports; this is what proves it is
 /// *our* engine and not something else listening on a loopback port. When no
 /// token exists yet, pairing creates one — from then on the engine expects it.
-async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
-    let offered = body
-        .get("code")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let offered = crate::manager::normalise_pairing_code(offered);
-    let now = crate::util::now_ms();
-
-    // Guessing is answered before the comparison, not after it: 40 bits with no
-    // limit was the audit's S4, and a 429 says "come back later" without telling
-    // the caller whether the guess was close.
-    if !shared.note_pair_attempt(now) {
-        shared.log("warn", "pairing rejected: too many attempts".to_string());
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many wrong pairing codes. Wait ten minutes, or generate a new code under Settings → Browser integration.",
-        ));
-    }
-    if offered.is_empty() {
-        return Err(ApiError::bad_request("Send the pairing code"));
-    }
-
-    let settings = shared.settings();
-    if crate::manager::pairing_expired(settings.pairing_expires_at, now) {
-        shared.log("warn", "pairing rejected: the code expired".to_string());
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "That pairing code has expired. Open Settings → Browser integration in GetWort and generate a new one.",
-        ));
-    }
-    if offered != crate::manager::normalise_pairing_code(&settings.pairing_code) {
-        shared.log("warn", "pairing rejected: wrong code".to_string());
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "That pairing code does not match this engine",
-        ));
-    }
-
-    let token = {
-        let current = settings.api_token.clone();
-        if current.trim().is_empty() {
-            let fresh = crate::manager::new_api_token();
-            shared.update_settings(&json!({ "apiToken": fresh })).api_token
-        } else {
-            current
-        }
-    };
-    // Single use: the code just spent is replaced, so a second caller holding it
-    // is refused on the next attempt rather than paired twice.
-    shared.rotate_pairing_code();
-    shared.log("info", "browser extension paired; the code was replaced".to_string());
-    Ok(Json(json!({
-        "ok": true,
-        "token": token,
-        "version": env!("CARGO_PKG_VERSION"),
-        "pairingExpiresIn": pairing_seconds_left(shared.settings().pairing_expires_at, now),
-    })))
-}
-
-/// Whole seconds left on a pairing window, rounded up; 0 when it is closed.
-fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
-    if crate::manager::pairing_expired(expires_at, now) {
-        return 0;
-    }
-    let left = expires_at.saturating_sub(now);
-    (left + 999) / 1000
-}
-
 async fn state(State(shared): State<Arc<Shared>>) -> Json<Value> {
     Json(json!({
         "downloads": shared.list(),
@@ -424,29 +367,6 @@ async fn state(State(shared): State<Arc<Shared>>) -> Json<Value> {
         "system": shared.system(),
         "stats": shared.stats(),
     }))
-}
-
-/// The settings a browser may see: the whole struct minus the two credentials.
-///
-/// `skip_serializing` on the fields would break `state.json`, which has to keep
-/// them; emptying them would leave a `""` that reads like "no token set". So the
-/// keys are removed from the response and `security` carries the facts instead
-/// (audit S3, chain C4).
-fn redacted_settings(shared: &Shared) -> Value {
-    crate::types::settings_for_client(&shared.settings())
-}
-
-/// What a browser is allowed to know about the credentials: that they exist, and
-/// how long a pairing window has left — never the values.
-fn security_summary(shared: &Shared) -> Value {
-    let settings = shared.settings();
-    let now = crate::util::now_ms();
-    let has_code = !settings.pairing_code.trim().is_empty();
-    json!({
-        "tokenRequired": !settings.api_token.trim().is_empty(),
-        "pairing": has_code && !crate::manager::pairing_expired(settings.pairing_expires_at, now),
-        "pairingExpiresIn": pairing_seconds_left(settings.pairing_expires_at, now),
-    })
 }
 
 async fn system(State(shared): State<Arc<Shared>>) -> Json<Value> {
@@ -489,7 +409,7 @@ async fn clear_history(State(shared): State<Arc<Shared>>) -> Json<Value> {
     {
         let mut history = shared.finished.lock().unwrap();
         history.clear();
-        history.save(&shared.data_dir);
+        let _ = shared.store.save_history(&history);
     }
     Json(json!({ "ok": true }))
 }
@@ -980,7 +900,7 @@ async fn verify_dna(
     }
     {
         let dna = shared.dna.lock().unwrap();
-        dna.save(&shared.data_dir);
+        let _ = shared.store.save_dna(&dna);
     }
     Ok(Json(json!({ "checked": results.len(), "entries": results })))
 }
@@ -1243,53 +1163,6 @@ fn version_is_newer(candidate: &str, current: &str) -> bool {
 async fn check_watchers(State(shared): State<Arc<Shared>>) -> Json<Value> {
     shared.check_watchers_now();
     Json(json!({ "ok": true }))
-}
-
-/// Optional API token. The UI sends it as `Authorization: Bearer …` (or
-/// `?token=` for EventSource, which cannot set headers).
-async fn require_token(
-    State(shared): State<Arc<Shared>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let token = shared.settings().api_token;
-    if token.trim().is_empty() {
-        return next.run(request).await;
-    }
-    let path = request.uri().path().to_string();
-    // Health is how a client discovers the engine, and pairing is how it gets a
-    // token in the first place: both have to stay reachable without one.
-    if !path.starts_with("/api/") || path == "/api/health" || path == "/api/pair" {
-        return next.run(request).await;
-    }
-
-    let header_ok = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .map(|rest| rest.trim() == token.trim())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    let query_ok = request.uri().query().map(|query| {
-        query.split('&').any(|pair| {
-            matches!(
-                pair.split_once('='),
-                Some(("token", value)) if value == token.trim()
-            )
-        })
-    }).unwrap_or(false);
-
-    if header_ok || query_ok {
-        return next.run(request).await;
-    }
-
-    let mut response = Json(json!({ "error": "Missing or wrong API token" })).into_response();
-    *response.status_mut() = StatusCode::UNAUTHORIZED;
-    response
 }
 
 async fn set_turbo(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Json<Value> {

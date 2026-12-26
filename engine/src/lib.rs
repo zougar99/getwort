@@ -106,7 +106,17 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     }
 
     let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
-    let snapshot = store::load(&data_dir);
+    // The one place a backend is chosen. Everything below sees `dyn Store`
+    // (Stage 1, #34): swapping in SQLite is a line here, not a rewrite of the
+    // callers — see `docs/architecture/STAGE1-STORE.md`.
+    let store: Arc<dyn store::Store> = Arc::new(store::JsonStore::new(data_dir.clone()));
+    let snapshot = match store.load() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            log::error!("state could not be read ({error}); starting from an empty profile");
+            store::Snapshot::default()
+        }
+    };
     let mut settings = snapshot.settings;
     // A short code the browser extension can trade for the API token, so the
     // extension never has to guess whether it found *our* engine.
@@ -174,6 +184,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         last_save: Mutex::new(Instant::now()),
         remembered: Mutex::new(String::new()),
         pair_attempts: Mutex::new((0, 0)),
+        store,
     });
 
     // Servers remember: bring back the per-host limits learned before the last

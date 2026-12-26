@@ -687,7 +687,7 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     {
         let mut dna = shared.dna.lock().unwrap();
         dna.record(&finished, now_ms());
-        dna.save(&shared.data_dir);
+        let _ = shared.store.save_dna(&dna);
     }
     crate::pilot::dispatch(shared, &finished);
 

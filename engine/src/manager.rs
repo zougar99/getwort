@@ -3,7 +3,6 @@
 use crate::config;
 use crate::job;
 use crate::ratelimit::SpeedLimiter;
-use crate::store;
 use crate::types::{
     Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
 };
@@ -92,6 +91,10 @@ pub struct Shared {
     /// (failed pairing attempts, window start in unix ms) — audit S4: the code
     /// was 40 bits with no rate limit, so it had to be guessed rather than met.
     pub pair_attempts: Mutex<(u32, u64)>,
+    /// Every persisted document goes through this (Stage 1, #34). `data_dir` stays
+    /// for paths the user sees — downloads, the native host manifest — but nothing
+    /// imports a `store::save_*` function any more.
+    pub store: Arc<dyn crate::store::Store>,
 }
 
 impl Shared {
@@ -190,7 +193,7 @@ impl Shared {
         };
         let mut finished = self.finished.lock().unwrap();
         finished.record(entry);
-        finished.save(&self.data_dir);
+        let _ = self.store.save_history(&finished);
     }
 
     /// POST the configured webhook for `event`, if one is set. Detached: a slow
@@ -399,7 +402,7 @@ impl Shared {
         {
             let mut dna = self.dna.lock().unwrap();
             dna.relocate(id, &dir_string, file_name, &path);
-            dna.save(&self.data_dir);
+            let _ = self.store.save_dna(&dna);
         }
         self.mark_dirty();
         self.emit_download(id, "relocated");
@@ -419,12 +422,14 @@ impl Shared {
         let settings = self.settings();
         let downloads = self.downloads.lock().unwrap().clone();
         let all_time = self.all_time();
-        store::save(&self.data_dir, &settings, &downloads, all_time);
+        // Both writes report why they failed; a save that cannot happen is worth a
+        // log line once, not a swallowed error (`StoreError` carries the path).
+        if let Err(error) = self.store.save_state(&settings, &downloads, all_time) {
+            self.log("error", format!("could not save state: {error}"));
+        }
         // The CLI and the MCP server read the token from here, not from an
         // environment variable that every child process inherits (audit S13).
-        // A failure to write it is not worth a log line on every save: the file is
-        // a convenience, and the env override still works without it.
-        let _ = store::save_token(&self.data_dir, &settings.api_token);
+        let _ = self.store.save_token(&settings.api_token);
         self.save_remembered();
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();
@@ -443,7 +448,7 @@ impl Shared {
         if *written == fingerprint {
             return;
         }
-        crate::hosts::save_remembered(&self.data_dir, &learned);
+        let _ = self.store.save_hosts(&learned);
         *written = fingerprint;
     }
 
