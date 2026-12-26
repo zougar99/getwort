@@ -93,6 +93,18 @@ jobs:
           { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
+  workflows:
+    name: Workflows · every shell block parses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: pip install pyyaml
+        run: python3 -m pip install --quiet pyyaml
+      # A step whose shell cannot parse dies with "exit code 2" and no message,
+      # and the log is not always reachable. This says which step and which line.
+      - name: Parse every run body with bash -n
+        run: python3 scripts/check-workflow-shell.py
+
   web:
     name: UI · typecheck + build
     runs-on: ubuntu-latest
@@ -368,7 +380,7 @@ jobs:
             ls -lh target/release/bundle/*/* 2>/dev/null | head -20 || true
             ls -lh target/release/getwort* 2>/dev/null || true
             echo '```'
-            echo '#### SHA-256 of this runner's artifacts'
+            echo "#### SHA-256 of this runner's artifacts"
             echo '```'
             cat SHA256SUMS.txt 2>/dev/null || echo 'no SHA256SUMS.txt'
             echo '```'
