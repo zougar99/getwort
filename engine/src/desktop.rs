@@ -96,6 +96,58 @@ pub fn shell_init_script(settings: &Settings) -> String {
     )
 }
 
+/// The full script the shell injects: the engine's address, then the credentials.
+///
+/// Both assignments happen before the page's first script, so the UI knows where
+/// the API is and what to authenticate with on its very first request — the app
+/// used to discover one by guessing a port and the other by asking the user
+/// (audit S7).
+///
+/// The engine's address is only emitted when it is a loopback `http` origin. A
+/// shell that somehow computed something else gets an empty string, and the UI
+/// then falls back to same-origin requests rather than to a remote host.
+pub fn bootstrap_script(settings: &Settings, engine_base: &str) -> String {
+    let base = if loopback_http(engine_base) {
+        engine_base.trim().to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        "window.__GETWORT_ENGINE__ = {};\n{}",
+        js_string(&base),
+        shell_init_script(settings)
+    )
+}
+
+/// Is this an `http` origin on the loopback interface?
+fn loopback_http(url: &str) -> bool {
+    match origin_of(url) {
+        Some((scheme, host, _port)) => {
+            scheme == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+        }
+        None => false,
+    }
+}
+
+/// May the **shell's own** window load `target`?
+///
+/// With the interface served from the bundle, the window lives at
+/// `tauri://localhost` (or `http://tauri.localhost` on Windows) and only talks to
+/// the engine over `fetch`. Navigation is therefore allowed to the app itself and
+/// to the engine — both are ours — and to nothing else.
+pub fn shell_navigation_allowed(target: &str, engine_base: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    if let Some((scheme, host, _port)) = origin_of(trimmed) {
+        if (scheme == "tauri" && host == "localhost") || (scheme == "http" && host == "tauri.localhost") {
+            return true;
+        }
+    }
+    navigation_allowed(trimmed, engine_base)
+}
+
 /// `scheme`, `host`, `port` — enough of a URL to compare origins, and nothing
 /// that needs a full parser for the values a webview actually hands us.
 fn origin_of(url: &str) -> Option<(String, String, u16)> {
@@ -267,6 +319,49 @@ mod tests {
         assert!(script.contains("\\u0001"));
         assert!(script.contains("\\n"));
         assert!(!script.contains('\n'), "the script stays one line");
+    }
+
+    #[test]
+    fn the_bootstrap_script_carries_the_engine_address() {
+        let script = bootstrap_script(&settings("tok", "CODE-1"), "http://127.0.0.1:5178");
+        assert!(
+            script.contains("window.__GETWORT_ENGINE__ = \"http://127.0.0.1:5178\";"),
+            "{script}"
+        );
+        assert!(script.contains("window.__GETWORT_SHELL__"));
+    }
+
+    #[test]
+    fn a_non_loopback_engine_address_is_not_handed_to_the_page() {
+        for hostile in [
+            "https://127.0.0.1:5178",
+            "http://evil.example",
+            "http://127.0.0.1:5178@evil.example",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            let script = bootstrap_script(&settings("tok", ""), hostile);
+            assert!(
+                script.contains("window.__GETWORT_ENGINE__ = \"\";"),
+                "{hostile} must not become the engine: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shell_window_may_load_the_bundle_and_nothing_else() {
+        let engine = "http://127.0.0.1:5178";
+        // The app itself: the two spellings Tauri uses on Linux/macOS and Windows.
+        assert!(shell_navigation_allowed("tauri://localhost/index.html", engine));
+        assert!(shell_navigation_allowed("http://tauri.localhost/index.html", engine));
+        assert!(shell_navigation_allowed("about:blank", engine));
+        // The engine's own UI, which is still served for browsers and the CLI.
+        assert!(shell_navigation_allowed("http://127.0.0.1:5178/", engine));
+        // And nothing else, including the near-misses.
+        assert!(!shell_navigation_allowed("https://evil.example/", engine));
+        assert!(!shell_navigation_allowed("http://evil.example/tauri://localhost", engine));
+        assert!(!shell_navigation_allowed("tauri://evil.example/x", engine));
+        assert!(!shell_navigation_allowed("http://127.0.0.1:5179/", engine));
     }
 
     #[test]

@@ -97,3 +97,32 @@ export async function desktopCredentials(): Promise<Credentials | null> {
     return null;
   }
 }
+
+/**
+ * The engine's origin, when the page did not come from the engine.
+ *
+ * The desktop app used to load its interface *from* the engine's HTTP server,
+ * which made "desktop" and "a browser tab on 127.0.0.1" the same thing. The
+ * window now loads the bundle Tauri ships (`tauri://localhost`) and the shell
+ * injects `window.__GETWORT_ENGINE__ = "http://127.0.0.1:<port>"` before the page
+ * runs. Every request is therefore cross-origin in the app, and same-origin
+ * (`''` here) everywhere else — the browser, the Vite dev proxy and the smoke
+ * tests are untouched.
+ *
+ * Only a loopback `http:` origin is accepted. The value comes from our own shell,
+ * so this is not a trust boundary; it is there so that a future bug which points
+ * the app at a remote origin fails at the first request instead of sending the
+ * token to it.
+ */
+export function engineBase(): string {
+  const injected = (window as unknown as { __GETWORT_ENGINE__?: unknown }).__GETWORT_ENGINE__;
+  if (typeof injected !== 'string' || injected.length === 0) return '';
+  try {
+    const url = new URL(injected);
+    const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname);
+    if (url.protocol !== 'http:' || !loopback) return '';
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return '';
+  }
+}

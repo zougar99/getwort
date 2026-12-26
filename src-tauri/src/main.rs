@@ -192,23 +192,26 @@ fn main() {
     // The escaping and the navigation guard are engine functions, not shell code,
     // because the engine's test suite is the one that runs in CI: this file is
     // only compiled there. `docs/architecture/DESKTOP-BRIDGE.md`.
-    let shell_script = getwort_engine::desktop::shell_init_script(&shared.settings());
+    // The window loads the bundle Tauri builds from `web/dist`, not the engine's
+    // HTTP server: "desktop" used to mean "a browser tab pointed at localhost".
+    // The engine's address travels in the script instead.
+    let shell_script = getwort_engine::desktop::bootstrap_script(&shared.settings(), &window_url);
     let navigation_base = window_url.clone();
 
     let app = tauri::Builder::default()
         .manage(ShellState(shared.clone()))
         .invoke_handler(tauri::generate_handler![pairing_secrets])
         .setup(move |app| {
-            let parsed: tauri::Url = window_url.parse()?;
             // The init script is injected into every document this window loads,
-            // so the window must never load anything but the engine. Without this
-            // guard, one navigation to a remote page would hand that page the API
-            // token.
+            // so the window must never load anything but the app and the engine.
+            // Without this guard, one navigation to a remote page would hand that
+            // page the API token.
             let guard_base = navigation_base.clone();
-            let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
+            let main_window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .initialization_script(&shell_script)
                 .on_navigation(move |target| {
-                    let allowed = getwort_engine::desktop::navigation_allowed(
+                    let allowed = getwort_engine::desktop::shell_navigation_allowed(
                         target.as_str(),
                         &guard_base,
                     );

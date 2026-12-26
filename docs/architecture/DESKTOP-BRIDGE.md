@@ -3,6 +3,22 @@
 Date 2026-12-20. Applies to the current shell (`src-tauri/src/main.rs`) and the
 UI's reader (`web/src/desktop.ts`).
 
+## The window no longer loads the engine
+
+Until this change the desktop app was a webview pointed at
+`http://127.0.0.1:<port>`: the "desktop UI" and "a browser tab on loopback" were
+literally the same document, served by the same router. The window now loads the
+bundle Tauri builds from `web/dist` (`WebviewUrl::App("index.html")`), and the
+engine's address travels to the page as `window.__GETWORT_ENGINE__`, which
+`web/src/api.ts` prefixes onto every request. Same-origin is still the default
+elsewhere: a browser, the Vite dev proxy and the smoke tests see `engineBase()`
+return an empty string and nothing changes for them.
+
+The engine keeps serving its own UI over HTTP — a browser tab, the CLI's
+`--open` path and the tests all use it. What changed is who *hosts* the desktop
+interface, which is the difference between a server with a window and an
+application.
+
 ## The shape, and why it is transitional
 
 The engine stopped publishing the API token and the pairing code over HTTP
@@ -46,8 +62,10 @@ display, no browser and no Windows host, so "Tested" means a unit test in CI and
 
 ### 1. Startup with the shell object present
 
-- **Implemented:** `main.rs` builds the script from the live settings and passes
-  it to `WebviewWindowBuilder::initialization_script` before `.build()`.
+- **Implemented:** `main.rs` builds the script from the live settings *and the
+  engine's address* (`desktop::bootstrap_script`) and passes it to
+  `WebviewWindowBuilder::initialization_script` before `.build()`; the window
+  itself loads `WebviewUrl::App("index.html")`, i.e. the bundled UI.
 - **Tested:** the script's content and escaping (`engine/src/desktop.rs` tests):
   the object is `Object.freeze`d, carries `apiToken`, `pairingCode`,
   `pairingExpiresAt`, `shell: true`, and the IPC shape is `camelCase` — the field
@@ -123,11 +141,27 @@ until the app restarts, which is the class of bug this stage exists to remove.
 
 ## What is deliberately not changed
 
-`src-tauri/tauri.conf.json` still has `"csp": null`. A Content-Security-Policy is
-the right long-term belt, but a wrong one produces a blank window — the exact
-failure mode `docs/app-wont-open.md` exists for. Writing a CSP without a display
-to test it against would be guessing; it stays a documented follow-up that needs
-a runtime check.
+The CSP is now set (`src-tauri/tauri.conf.json`), because the window no longer
+loads remote content and the policy can therefore be written without an origin
+list that grows with the internet:
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost
+http://127.0.0.1:* http://localhost:*; object-src 'none'; form-action 'none';
+frame-ancestors 'none'
+```
+
+`style-src 'unsafe-inline'` is there because React writes inline `style=`
+attributes; `connect-src` is loopback plus Tauri's IPC. **This has not been seen
+working in a running window** — no display here — and a CSP that is wrong is a
+blank window, which is why `docs/app-wont-open.md` exists. The next run with a
+desktop gets to confirm it; until then it is Implemented, not verified.
+
+`src-tauri/capabilities/default.json` grants `core:default` to the `main` window
+only. The restriction that matters is smaller than a permission list: no
+filesystem, shell, dialog or HTTP plugin is compiled into the app at all, so the
+UI's only way out is the engine's HTTP API, which the CSP limits to loopback.
 
 ## Evidence
 

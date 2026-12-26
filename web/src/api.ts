@@ -1,4 +1,4 @@
-import { isDesktopShell, shellCredentialsNow } from './desktop';
+import { engineBase, isDesktopShell, shellCredentialsNow } from './desktop';
 import type {
   DailyReport,
   Download,
@@ -82,7 +82,7 @@ function authHeaders(): Record<string, string> {
 }
 
 async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(engineBase() + path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -413,5 +413,8 @@ export function eventsUrl(): string {
   // EventSource cannot set a header, so the token rides in the query. Same order
   // as every other request: the shell's token, then the one a browser was given.
   const token = currentToken();
-  return token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+  const base = engineBase();
+  return token
+    ? `${base}/api/events?token=${encodeURIComponent(token)}`
+    : `${base}/api/events`;
 }
