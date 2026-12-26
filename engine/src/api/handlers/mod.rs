@@ -27,6 +27,7 @@ pub(crate) use events::*;
 pub(crate) use hf::*;
 pub(crate) use history::*;
 pub(crate) use hosts::*;
+#[allow(unused_imports)] // `api/tests.rs` imports the parsers from here
 pub(crate) use ingest::*;
 pub(crate) use lan::*;
 pub(crate) use mission::*;

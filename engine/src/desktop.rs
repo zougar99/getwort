@@ -182,20 +182,47 @@ mod tests {
         settings
     }
 
+    /// Count the quotes that a JS parser would see as delimiters: every `"` that
+    /// is not escaped by a backslash.
+    fn unescaped_quotes(script: &str) -> usize {
+        let mut count = 0;
+        let mut escaped = false;
+        for character in script.chars() {
+            match character {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => {
+                    count += 1;
+                    escaped = false;
+                }
+                _ => escaped = false,
+            }
+        }
+        count
+    }
+
     #[test]
     fn a_token_that_tries_to_break_out_stays_inside_its_literal() {
+        // The payload's text is allowed to appear — inside the string it is inert.
+        // What must not happen is a quote that ends the literal and turns the rest
+        // into code, so the assertion is on the *structure*: four delimiters
+        // (`apiToken` and `pairingCode`), never six.
         let hostile = "\"; window.pwned = 1; //";
         let script = shell_init_script(&settings(hostile, "ABCD-1234"));
-        assert!(
-            !script.contains("window.pwned"),
-            "the payload must not survive unescaped: {script}"
+        assert_eq!(
+            unescaped_quotes(&script),
+            4,
+            "the token may not close its own literal: {script}"
         );
-        assert!(script.contains("\\\""));
+        assert!(script.contains("\\\""), "the quote is escaped: {script}");
         assert_eq!(
             script.matches("apiToken: ").count(),
             1,
             "one assignment, not two"
         );
+        // The escaped form is what a parser sees, so the object still has 5 keys.
+        for key in ["apiToken", "pairingCode", "pairingExpiresAt", "shell"] {
+            assert!(script.contains(key), "{key} survives");
+        }
     }
 
     #[test]
