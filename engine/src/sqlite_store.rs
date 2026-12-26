@@ -564,7 +564,12 @@ mod tests {
                 .execute_batch("PRAGMA user_version = 99")
                 .expect("bump");
         }
-        let error = SqliteStore::open(&dir).expect_err("a newer schema is refused");
+        // Not `expect_err`: the store holds a connection and deliberately does not
+        // implement `Debug` just to make a test message prettier.
+        let error = match SqliteStore::open(&dir) {
+            Ok(_) => panic!("a newer schema must be refused, not opened"),
+            Err(error) => error,
+        };
         let text = error.to_string();
         assert!(text.contains("v99"), "it names the version it found: {text}");
         assert!(text.contains("v1"), "and the one this build knows: {text}");

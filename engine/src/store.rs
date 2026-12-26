@@ -60,6 +60,7 @@ impl std::fmt::Display for StoreError {
                 write!(formatter, "{}: {source}", path.display())
             }
             StoreError::Encode(message) => write!(formatter, "cannot encode: {message}"),
+            StoreError::Backend(message) => write!(formatter, "{message}"),
         }
     }
 }
@@ -68,7 +69,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             StoreError::Io { source, .. } => Some(source),
-            StoreError::Encode(_) => None,
+            StoreError::Encode(_) | StoreError::Backend(_) => None,
         }
     }
 }
