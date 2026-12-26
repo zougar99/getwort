@@ -150,6 +150,11 @@ jobs:
         # background.js in a VM with a `chrome` stand-in, against a local server
         # that speaks both the v1.0.2 API and this branch's. 21 cases.
         run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
+      - name: One version, or no build
+        # Cargo.toml is the source; tauri.conf.json, package.json, manifest.json,
+        # Cargo.lock and the archive names are checked against it. The artifacts
+        # used to ship a desktop labelled 1.6.0 beside an extension labelled 2.2.0.
+        run: python3 scripts/check-version.py 2>&1 | tee -a build.log
       - name: The pairing token must expire, and say so
         # 24 cases: the 30-day stamp, an expired token dropped with the message the
         # user already knows, a pre-TTL token adopted once, and re-pairing.
