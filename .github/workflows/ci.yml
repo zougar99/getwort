@@ -269,14 +269,19 @@ jobs:
         # Chromium launches the host with the caller's origin as an argument. This
         # is the same call, by hand, so a failure here says so in seconds and in a
         # log this project can read - instead of six minutes later as "Native host
-        # has exited" inside a browser.
+        # has exited" inside a browser. The frame is built by python rather than
+        # typed as escapes: the first attempt had a length prefix one byte short
+        # and the host, correctly, called it bad JSON.
         run: |
           set -euo pipefail
-          {
-            printf '\x0d\x00\x00\x00{"cmd":"ping"}'
-            sleep 2
-          } | timeout 20 ./target/release/getwort-host \
-              chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/ > ping.bin 2> ping.err || true
+          python3 - <<'PY' > ping.req
+          import json, struct, sys
+          payload = json.dumps({"cmd": "ping"}).encode()
+          sys.stdout.buffer.write(struct.pack("<I", len(payload)) + payload)
+          PY
+          timeout 20 ./target/release/getwort-host \
+              chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/ \
+              < ping.req > ping.bin 2> ping.err || true
           cat ping.err
           echo "reply: $(tr -d '\0' < ping.bin | head -c 400)"
           grep -q '"port"' ping.bin
