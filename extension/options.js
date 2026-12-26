@@ -138,9 +138,21 @@ async function refreshPairing() {
   const state = await send({ type: 'pairing-state' });
   const paired = Boolean(state && state.paired);
   $('pair-dot').classList.toggle('on', paired);
+  // A pairing now has a lifetime (audit S9), and "paired" alone would be a lie on
+  // the day it lapses: say when it lapses, or that it did.
+  const expiry = Number(state && state.expiresAt) || 0;
+  const daysLeft = expiry ? Math.ceil((expiry - Date.now()) / 86_400_000) : 0;
+  const when =
+    paired && daysLeft > 0
+      ? ` · expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`
+      : paired
+        ? ' · expiring now — pair again'
+        : state && state.expired
+          ? 'not paired — the previous pairing expired, enter a new code'
+          : 'not paired — only needed when the engine has an API token';
   $('pair-status').textContent = paired
-    ? `paired${state.engineVersion ? ` · engine ${state.engineVersion}` : ''}`
-    : 'not paired — only needed when the engine has an API token';
+    ? `paired${state.engineVersion ? ` · engine ${state.engineVersion}` : ''}${when}`
+    : when;
   $('unpair').disabled = !paired;
   const transport = $('transport');
   if (transport) {

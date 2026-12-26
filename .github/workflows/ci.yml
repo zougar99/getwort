@@ -150,6 +150,10 @@ jobs:
         # background.js in a VM with a `chrome` stand-in, against a local server
         # that speaks both the v1.0.2 API and this branch's. 21 cases.
         run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
+      - name: The pairing token must expire, and say so
+        # 24 cases: the 30-day stamp, an expired token dropped with the message the
+        # user already knows, a pre-TTL token adopted once, and re-pairing.
+        run: node extension/test/pairing.test.mjs 2>&1 | tee -a build.log
       - name: The verdict must name the first broken link
         # diagnose.js is pure, so this is the real function the popup and the
         # checks page call - 14 cases, including the order of the causes.

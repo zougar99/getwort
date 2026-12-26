@@ -202,10 +202,56 @@ function classifyDisconnect(message) {
  */
 let engineMissingCapture = null;
 
+/**
+ * How long a paired token is trusted. Thirty days is the ceiling the audit asked
+ * for (S9): long enough that a working browser is never nagged, short enough that
+ * a token copied out of the profile does not work forever.
+ */
+const PAIRING_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The paired token, if this browser has one that is still good.
+ *
+ * `{ token, expiresAt, expired }`. Three cases, and they are deliberately
+ * different:
+ *
+ * - no token → `expired: false`, nothing to say;
+ * - a token with no expiry (paired before this build) → accepted once and stamped
+ *   with a fresh TTL, so upgrading does not log everybody out;
+ * - a token past its expiry → forgotten, `unauthorized: true` set so the popup and
+ *   the diagnose page say "pair again", and `expired: true` for the caller.
+ *
+ * The old behaviour was the fourth case: a token with no lifetime at all.
+ */
+async function pairingState() {
+  const stored = await chrome.storage.local.get({ pairingToken: '', pairingTokenExpiresAt: 0 });
+  const token = typeof stored.pairingToken === 'string' ? stored.pairingToken.trim() : '';
+  if (!token) return { token: '', expiresAt: 0, expired: false };
+
+  const expiresAt = Number(stored.pairingTokenExpiresAt) || 0;
+  const now = Date.now();
+  if (expiresAt > now) return { token, expiresAt, expired: false };
+
+  if (expiresAt === 0) {
+    const stamped = now + PAIRING_TTL_MS;
+    await chrome.storage.local.set({ pairingTokenExpiresAt: stamped });
+    return { token, expiresAt: stamped, expired: false };
+  }
+
+  // Expired: drop the token, keep the reason. A capture that quietly did nothing
+  // is the failure mode this whole file exists to avoid.
+  await chrome.storage.local.set({
+    pairingToken: '',
+    pairingTokenExpiresAt: 0,
+    unauthorized: true,
+    lastPairingExpiredAt: now,
+  });
+  return { token: '', expiresAt: 0, expired: true };
+}
+
 /** The bearer token obtained by pairing, if the user paired this browser. */
 async function pairedToken() {
-  const { pairingToken } = await chrome.storage.local.get({ pairingToken: '' });
-  return typeof pairingToken === 'string' ? pairingToken.trim() : '';
+  return (await pairingState()).token;
 }
 
 /**
@@ -284,7 +330,9 @@ async function nativeEngine(path, init) {
   }
   await chrome.storage.local.set({ nativeHost: true });
   if (reply.status === 401) {
-    await chrome.storage.local.set({ unauthorized: true });
+    // A refused token is not worth keeping: leaving it in place means every later
+    // call pays the same round trip to be told the same thing.
+    await chrome.storage.local.set({ unauthorized: true, pairingToken: '', pairingTokenExpiresAt: 0 });
     throw new Error('This engine needs pairing — open the GetWort options page');
   }
   return new Response(JSON.stringify(reply.body ?? {}), {
@@ -316,13 +364,17 @@ async function pair(code) {
   if (!response.ok) throw new Error(data.error || 'That pairing code was refused');
   const token = String(data.token || '').trim();
   if (!token) throw new Error('The engine did not return a token');
-  await chrome.storage.local.set({ pairingToken: token, tokenRequired: true });
+  await chrome.storage.local.set({
+    pairingToken: token,
+    pairingTokenExpiresAt: Date.now() + PAIRING_TTL_MS,
+    tokenRequired: true,
+  });
   await chrome.storage.local.set({ port });
   return token;
 }
 
 async function unpair() {
-  await chrome.storage.local.set({ pairingToken: '' });
+  await chrome.storage.local.set({ pairingToken: '', pairingTokenExpiresAt: 0 });
 }
 
 async function engineOnline() {
@@ -2252,12 +2304,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message.type === 'pairing-state') {
-        const token = await pairedToken();
+        const state = await pairingState();
         const { engineVersion, nativeHost } = await chrome.storage.local.get({
           engineVersion: '',
           nativeHost: null,
         });
-        sendResponse({ ok: true, paired: Boolean(token), engineVersion, nativeHost });
+        sendResponse({
+          ok: true,
+          paired: Boolean(state.token),
+          expiresAt: state.expiresAt,
+          expired: state.expired,
+          engineVersion,
+          nativeHost,
+        });
         return;
       }
       if (message.type === 'sync-from-app') {
