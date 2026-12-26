@@ -495,7 +495,7 @@ pub fn host_binary() -> Option<PathBuf> {
 }
 
 /// What `--uninstall-native-host` removed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct UninstallReport {
     pub removed: Vec<String>,
     pub failed: Vec<String>,
@@ -1135,6 +1135,11 @@ mod published_port_tests {
             None
         );
     }
+}
+
+#[cfg(test)]
+mod host_binary_tests {
+    use super::*;
 
     #[test]
     fn the_host_binary_is_not_whatever_path_says() {
