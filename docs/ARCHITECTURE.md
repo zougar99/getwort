@@ -664,26 +664,38 @@ sandboxed page may make the API awkward to reach. Browsers solve this themselves
 — an extension may ask the browser to *launch* a program and speak to it over
 stdin/stdout with a 4-byte little-endian length followed by JSON.
 
-`engine/src/native.rs` is that program:
+That program is its own executable, `getwort-host`, in the `host/` crate, and the
+mechanism lives in `engine/src/native.rs` as a library the app and the CLI share:
 
 | Piece | Detail |
 |---|---|
 | `read_frame` / `write_frame` | The framing, with a 1 MiB cap (Chrome's own limit) and a clean EOF when the browser closes the pipe. Tested with hand-built bytes: short frame, truncated header, oversized frame, zero-length frame. |
 | `find_engine` | Probes `127.0.0.1:5178-5197`, 400 ms each, and only accepts an answer whose `/api/health` says `app: "getwort"`. |
-| `handle` | `{cmd:"ping"}` → port + version; `{cmd:"request", method, path, body, token}` → the same JSON the HTTP API would answer. Only `/api/*` paths are proxied, so the host is not a general-purpose proxy, and the caller's bearer token is forwarded as-is. |
-| `run_stdio` | The loop, started by `getwort-server --native-messaging`. |
-| `install` | Writes `com.getwort.host.json` into every Chrome-likes `NativeMessagingHosts` directory on this OS plus Firefox's (`allowed_extensions: ["getwort@local"]`); on Windows it also writes the `HKCU\Software\<Browser>\NativeMessagingHosts\com.getwort.host` key. |
+| `handle` | `{cmd:"ping"}` → port + version; `{cmd:"request", method, path, body, token}` → the same JSON the HTTP API would answer. Only `/api/*` paths are proxied, so the host is not a general-purpose proxy. The caller's token is used when it sends one (a paired browser from an older build); otherwise the host reads the engine's own `0600` token file. |
+| `run_stdio` | The loop. `getwort-host` with no arguments runs it; the server binary no longer has this mode. |
+| `install` | Writes `com.getwort.host.json` into every Chrome-likes `NativeMessagingHosts` directory on this OS plus Firefox's (`allowed_extensions: ["getwort@local"]`); on Windows it also writes one merged manifest under the data directory and the `HKCU\Software\<Browser>\NativeMessagingHosts\com.getwort.host` key. The `path` it writes is `host_binary()` — `GETWORT_HOST_BIN`, else this executable when it *is* the host, else `getwort-host(.exe)` next to it and in the installer's directories; never `PATH`, because a web page must not be able to choose the program. |
+| `uninstall` | Removes those manifests and the registry keys. `--uninstall-native-host` on `getwort-host`, and the options page can ask the engine to do it, so an uninstall does not leave a manifest pointing at a deleted binary. |
+
+The host starts the app when it is not running (`GETWORT_ENGINE_BIN`, then
+`getwort(.exe)` next to the host and in the same installer directories), waits for
+`/api/health` to answer, and keeps that child alive across calls; `--doctor`
+prints the binary it would launch, the manifests it finds, and which port answers.
 
 Chrome derives a native host's allowed origin from the extension **id**, and an
 unpacked extension's id is a hash of its path — so the id cannot be guessed. The
 app asks for it once (*Settings → Browser integration → Native messaging host*,
 `POST /api/native/install {extensionId}`), validates that it looks like an id, and
-reports which manifests exist (`GET /api/native`). The CLI has the same two
-switches: `--install-native-host <id>` and `--native-status`.
+reports which manifests exist (`GET /api/native`). `getwort-host
+--install-native-host [id]`, `--uninstall-native-host` and `--doctor` do the same
+from a terminal, and the installers run the first one so registration is not a
+manual step.
 
 On the extension side `engineFetch()` tries `chrome.runtime.connectNative(HOST)`
 first and falls back to the port scan on the first failure, remembering that
-(`nativeHost: false`) so the pipe is not retried on every request.
+(`nativeHost: false`) so the pipe is not retried on every request. A native call
+carries **no token**: the browser already decided which extension may open the
+pipe (the manifest's `allowed_origins`/`allowed_extensions`), and the host speaks
+for the user who installed it. Pairing remains for the HTTP fallback only.
 
 ## 4. Frontend (`web/`)
 

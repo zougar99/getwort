@@ -1232,6 +1232,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "getwort-host"
+version = "1.6.0"
+dependencies = [
+ "anyhow",
+ "getwort-engine",
+]
+
+[[package]]
 name = "gio"
 version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

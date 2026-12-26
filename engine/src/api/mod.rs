@@ -70,6 +70,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/native", get(native_status))
         .route("/api/native/install", post(native_install))
         .route("/api/native/repair", post(native_repair))
+        .route("/api/native/uninstall", post(native_uninstall))
         .route("/api/update", get(check_update))
         .route("/api/tools/hash", post(tool_hash))
         .route("/api/tools/mux", post(tool_mux))

@@ -245,14 +245,23 @@ jobs:
       - name: cargo tauri build
         shell: bash
         run: cargo tauri build 2>&1 | tee build.log
-      # The native messaging host is not the app: it is `getwort-server
-      # --native-messaging`, i.e. the engine binary. `cargo tauri build` links the
-      # engine as a library and never produces this executable, so without this
-      # step the release has an extension that can talk to a host nobody can
-      # install.
+      # The native messaging host is its own program (`host/`, crate
+      # `getwort-host`). `cargo tauri build` links the engine as a library and
+      # never produces it, so without this step a release would ship an extension
+      # that can talk to a host nobody can install. It is also the binary the
+      # browser launches, which is why it is small and has no server in it.
       - name: Build the native messaging host
         shell: bash
-        run: cargo build --locked --release -p getwort-engine --bin getwort-server 2>&1 | tee native.log
+        run: cargo build --locked --release -p getwort-host 2>&1 | tee native.log
+      # The host has to be able to say what it is before anyone points a browser
+      # at it - a broken build must fail here, not in a user's browser.
+      - name: Ask the host who it is
+        shell: bash
+        run: |
+          BIN=target/release/getwort-host
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --doctor 2>&1 | tee host-doctor.log
+          grep -q "getwort-host" host-doctor.log
       - name: Annotate the failure (a dispatch run has no pull request to comment on)
         if: failure()
         shell: bash
@@ -354,8 +363,8 @@ jobs:
             target/release/bundle/msi/**
             target/release/getwort.exe
             target/release/getwort
-            target/release/getwort-server.exe
-            target/release/getwort-server
+            target/release/getwort-host.exe
+            target/release/getwort-host
           if-no-files-found: warn
       - name: Say what was built, and prove it byte for byte
         shell: bash
@@ -373,7 +382,7 @@ jobs:
                  -o -name '*-setup.exe' -o -name '*.tar.gz' \) > artifacts.txt || true
             find target/release -maxdepth 1 -type f \
               \( -name 'getwort' -o -name 'getwort.exe' \
-                 -o -name 'getwort-server' -o -name 'getwort-server.exe' \) >> artifacts.txt || true
+                 -o -name 'getwort-host' -o -name 'getwort-host.exe' \) >> artifacts.txt || true
             if [ -s artifacts.txt ]; then
               xargs sha256sum < artifacts.txt | tee SHA256SUMS.txt
             else

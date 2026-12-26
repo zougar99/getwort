@@ -309,18 +309,29 @@ async function nativeEngine(path, init) {
   }
   let reply;
   try {
-    reply = await nativeRequest({
-      cmd: 'request',
-      method,
-      path,
-      body,
-      token: await pairedToken(),
-    });
+    // Deliberately no token. The host runs as the user, reads the engine's own
+    // `0600` token file, and adds it to the request it proxies — the browser
+    // never has to be paired, and a stolen profile yields no credential.
+    reply = await nativeRequest({ cmd: 'request', method, path, body });
   } catch (error) {
     // No host installed is normal: remember it and never pay the round trip again.
     nativeUsable = false;
     await chrome.storage.local.set({ nativeHost: false });
     return null;
+  }
+  // A host from a build before the token moved into it still insists on one.
+  // Pairing is the only way such a host accepts a call, so retry once with the
+  // token *if this browser happens to have paired* — and never ask for a pairing
+  // code because of a native call.
+  if (reply && reply.status === 401) {
+    const token = await pairedToken();
+    if (token) {
+      try {
+        reply = await nativeRequest({ cmd: 'request', method, path, body, token });
+      } catch {
+        return null;
+      }
+    }
   }
   if (!reply) return null;
   if (reply.ok === false && !reply.status) {

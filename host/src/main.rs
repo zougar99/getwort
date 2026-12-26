@@ -1,0 +1,112 @@
+//! The native messaging host: what a browser starts when an extension calls
+//! `chrome.runtime.connectNative("com.getwort.host")`.
+//!
+//! It is its own crate and its own executable on purpose. Until now this was a
+//! flag on `getwort-server` (`--native-messaging`), which meant the program the
+//! browser launched was *also* the REST server, the embedded UI host and the CLI
+//! — so a manifest could point at anything, and "the host is installed" and "the
+//! server is installed" were the same claim. Now:
+//!
+//! * the browser launches `getwort-host`, which does one thing: speak the native
+//!   messaging protocol (4-byte little-endian length, then JSON) on stdin/stdout;
+//! * the host finds the running engine (or starts the app), proxies `/api/…` over
+//!   loopback, and supplies the bearer token **itself** from the `0600` token
+//!   file — so an extension needs neither a port nor a pairing code;
+//! * registration is the host's job too: `--install-native-host` writes the
+//!   manifests and the Windows registry keys, `--uninstall-native-host` removes
+//!   them, `--doctor` explains what is broken.
+//!
+//! The protocol code lives in `getwort_engine::native` because the engine's tests
+//! cover it and the desktop app needs the same manifest writer. This binary is
+//! the entry point, not a second implementation.
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next();
+
+    let result = match mode.as_deref() {
+        // What a browser does: launch with the manifest's path, and on Chrome
+        // also the caller's origin as an argument (which we do not need).
+        None | Some("--native-messaging") => getwort_engine::native::run_stdio(),
+        Some("--install-native-host") => {
+            let extension_id = args.next().unwrap_or_default();
+            getwort_engine::native::install(&extension_id).map(|report| {
+                println!("  {} manifest(s) written for {}", report.written.len(), report.host);
+                println!("  host binary {}", report.binary);
+                println!("  Firefox matches the add-on id: {}", report.firefox_id);
+                for path in &report.written {
+                    println!("  · {path}");
+                }
+                for failure in &report.failed {
+                    eprintln!("  ! {failure}");
+                }
+                println!("  restart the browser to pick the host up");
+            })
+        }
+        Some("--uninstall-native-host") => getwort_engine::native::uninstall().map(|report| {
+            println!("  {} manifest(s) removed", report.removed.len());
+            for path in &report.removed {
+                println!("  · {path}");
+            }
+            for failure in &report.failed {
+                eprintln!("  ! {failure}");
+            }
+        }),
+        Some("--doctor") => {
+            print_doctor();
+            Ok(())
+        }
+        Some(other) => {
+            eprintln!(
+                "unknown option {other}\n  getwort-host                       (what the browser launches)\n  getwort-host --install-native-host [id]\n  getwort-host --uninstall-native-host\n  getwort-host --doctor"
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One command, one report, no logs to read: every link in the chain the
+/// extension needs, in the order it breaks.
+fn print_doctor() {
+    let status = getwort_engine::native::status();
+    println!("GetWort host {}", env!("CARGO_PKG_VERSION"));
+    println!("  host        {}", status.host);
+    println!(
+        "  binary      {}",
+        status
+            .binary
+            .as_deref()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| "not found — run the installer or set GETWORT_HOST_BIN".to_string())
+    );
+    println!("  firefox id  {}", status.firefox_id);
+    println!(
+        "  app         {}",
+        status.app.as_deref().unwrap_or("not found — the host cannot start it")
+    );
+    println!(
+        "  listening   {}",
+        status
+            .listening
+            .map(|port| format!("127.0.0.1:{port}"))
+            .unwrap_or_else(|| "nothing — the app is not running".to_string())
+    );
+    println!(
+        "  manifests   {} of {} written",
+        status.installed.len(),
+        status.manifests.len()
+    );
+    for problem in &status.problems {
+        println!("  ! {problem}");
+    }
+}

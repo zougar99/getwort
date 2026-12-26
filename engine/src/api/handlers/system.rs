@@ -300,6 +300,27 @@ pub(crate) async fn native_install(
     }
 }
 
+/// Remove the manifests this app wrote. An uninstaller that leaves them behind
+/// leaves a browser launching a path that no longer exists.
+pub(crate) async fn native_uninstall(
+    State(shared): State<Arc<Shared>>,
+) -> Result<Json<Value>, ApiError> {
+    match crate::native::uninstall() {
+        Ok(report) => {
+            shared.log(
+                "info",
+                format!(
+                    "native messaging host uninstalled ({} removed, {} failed)",
+                    report.removed.len(),
+                    report.failed.len()
+                ),
+            );
+            Ok(Json(json!(report)))
+        }
+        Err(error) => Err(ApiError::bad_request(error.to_string())),
+    }
+}
+
 /// Repair the browser integration from the app: rewrite the manifests this
 /// machine has, fix their id list, and on Windows write the registry keys.
 pub(crate) async fn native_repair() -> Result<Json<Value>, ApiError> {
