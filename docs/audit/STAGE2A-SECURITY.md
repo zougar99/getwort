@@ -278,17 +278,102 @@ interact with auth at all.
 |---|---|---|---|
 | S1 | engine open by default (`api_token` empty) | Critical | open, by design |
 | S2 | no `Host`/`Origin` validation | High | **P1 written, compiled, unit-tested; not yet enabled end-to-end verified** |
-| S3 | `/api/state` returns token + pairing code | High | open |
-| S4 | pairing code permanent / 40-bit / unmetered / returns existing token | High | open |
+| S3 | `/api/state` returns token + pairing code | High | **fixed** — §7.1 |
+| S4 | pairing code permanent / 40-bit / unmetered / returns existing token | High | **fixed** — §7.2 |
 | S5 | non-constant-time compare | Medium | open (exploit `INCONCLUSIVE`) |
 | S6 | token accepted in query string | Medium | open |
-| S7 | desktop credential = `window.prompt` + `localStorage` | Medium | open, blocks mandatory auth |
+| S7 | desktop credential = `window.prompt` + `localStorage` | Medium | **fixed for the desktop** — §7.4; the browser prompt remains as the dev path |
 | S8 | Tauri `csp: null`, no `capabilities/` | Medium | open (runtime audit `BLOCKED`) |
 | S9 | 12 broad permissions; token with no TTL | Medium | open |
 | S10 | LAN plain HTTP, PIN in query | Medium | latent (zero UI call sites), `BLOCKED` until TLS (O-2) |
 | S11 | credentials in plaintext `state.json` | Low/Medium | documented in UI |
 | S12 | native host forwards page-supplied token | Low | by design |
-| S13 | CLI/MCP token via env | Info | open |
+| S13 | CLI/MCP token via env | Info | **fixed** — §7.5; env still wins as the override |
 
-Nothing was fixed in this stage. Fixes are P1–P7 above, and each one lands with a raw run log or
-it does not land.
+Nothing was fixed *in this stage*. Fixes are P1–P7 above, and each one lands with a raw run log or
+it does not land. What has landed since is recorded in §7, with the run that proves it.
+
+---
+
+## 7. What has landed since
+
+Every item below names the commit and the CI run that executed the tests. Runtime verification of
+anything that needs a screen — the desktop webview, the extension in a real browser — is marked
+**Blocked**: this environment has no display and no browser, so nothing about appearance is claimed.
+
+### 7.1 S3 — the credentials stop leaving the engine over HTTP · P2 (#48)
+
+* commits `21bb4e2`, `fb3e8f4`
+* `types::settings_for_client` removes `apiToken` and `pairingCode` from the JSON instead of
+  blanking them — `""` would read as "no token set", which is a different and worse statement;
+* four doors, not one: `/api/state`, `/api/settings` (GET and PATCH response), the SSE `hello`
+  frame, and every `settings` event;
+* what a browser may know is `security: { tokenRequired, pairing, pairingExpiresIn }`;
+* the desktop shell hands its own window the live values **in-process**, through
+  `WebviewWindowBuilder::initialization_script` (`shell_credentials` in `src-tauri/src/main.rs`).
+  A plain browser tab shows "hidden — open the desktop app" and its token field refuses to send an
+  empty value;
+* tested: `engine/tests/engine.rs` asserts both keys are absent from `/api/state` and
+  `/api/settings`, and that `security.tokenRequired` flips to `true` after pairing.
+
+Deviation from the acceptance text, recorded rather than glossed: the issue asked for a Tauri IPC
+command. The window loads `WebviewUrl::External(http://127.0.0.1:port)`, and Tauri 2 gates IPC from
+a remote URL behind a capability `remote.urls` allowlist that cannot be runtime-verified here; a
+silently failing bridge would have left the desktop unable to read its own credentials. An
+initialisation script gives the same guarantee without an ACL, and `web/src/desktop.ts` still tries
+`pairing_secrets` first if a bridge ever exists.
+
+Known limit: the injected values are a snapshot from window creation. A value rotated *inside* the
+app is remembered by the page; a value changed elsewhere while the window is open stays stale until
+the window is recreated.
+
+### 7.2 S4 — the pairing code expires, is single use, and cannot be guessed · P3 (#49)
+
+* commit `e79c71b`; `pairingExpiresAt` in `Settings`, ten minutes (`PAIR_WINDOW_MS`), refreshed when
+  a code is generated or typed in Settings, and set at startup for a code inherited from an older
+  build;
+* `/api/pair` replaces the code on success (`Shared::rotate_pairing_code`), so a spent code pairs
+  nobody;
+* wrong codes are counted per window (`Shared::note_pair_attempt`) and the count is checked **before**
+  the comparison: the twentieth wrong code is `403`, the twenty-first is `429` — the answer never
+  hints whether a guess was close;
+* `/api/health` publishes `pairingExpiresIn` and reports `pairing: false` once the window is shut;
+* tested: 5 unit tests (`manager::pairing_tests`) + 2 HTTP integration tests (single use and replay,
+  and the 429 after twenty).
+
+### 7.3 Verification status for 7.1 and 7.2
+
+| what | status |
+|---|---|
+| engine behaviour | **Tested** — run `51982789657` on `fb3e8f4`: `Engine · tests: success`, 8/8 jobs |
+| the desktop reading its own code | **Implemented**, runtime **Blocked** (no display, no webview) |
+| the "hidden in a browser" path | **Implemented**, browser runtime **Blocked**; the page builds and the render smoke test passes |
+| pairing countdown in Settings | **Implemented**, runtime **Blocked** |
+
+### 7.4 S7 — the desktop authenticates with the token it was given · P5 (#51)
+
+* commit `3170e03`;
+* the shell's token is read synchronously at module load, so the first request already carries it;
+  memory before `localStorage`, and in the shell a `401` explains itself instead of prompting;
+* the settings field is a *replace* field — the current token is shown as a status, never rendered
+  into an input where a screenshot would pick it up; an empty field no longer means "remove the
+  token" (that is a button), so authentication cannot be switched off by accident;
+* `window.prompt` + `localStorage` survive for a plain browser tab only, and are labelled as the dev
+  path.
+
+### 7.5 S13 — the CLI reads the token from a 0600 file · P6 (#52)
+
+* commit `5607e92` (plus the `PermissionsExt` import fixed in `3170e03`);
+* the engine writes `<data dir>/api_token` with mode `0600` — created *with* the mode, not chmod-ed
+  after — whenever the token changes, and removes it when the token is cleared;
+* `GETWORT_TOKEN` still wins; a blank variable falls through to the file instead of shadowing it;
+* tested: `store::tests::the_token_file_round_trips_and_is_owner_only` (round trip, mode, removal)
+  and three tests over the pure `resolve_token` order in `engine/src/bin/getwort.rs`;
+* verification: run `51983348821` on `3170e03`: `Engine · tests: success`, 8/8 jobs.
+
+### 7.6 Still open after §7
+
+S1 (open by default — the default itself, #53), S2 (Host/Origin validation: written and unit-tested,
+not enabled end-to-end), S5 (constant-time compare), S6 (token in the query string), S8 (`csp: null`,
+no `capabilities/`), S9 (extension token with no TTL, #50), S10 (LAN without TLS), S11 (plaintext
+`state.json`), S12 (native host forwards a page-supplied token).

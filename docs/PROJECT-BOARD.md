@@ -2,7 +2,7 @@
 
 **Generated** by `scripts/project-board.py` from the repository's issues. Do not edit by hand: re-run it.
 
-**Repository:** zougar99/getwort · **issues:** 30 (28 open) · **branch:** `arena/8bc443ee-getwort`
+**Repository:** zougar99/getwort · **issues:** 30 (26 open) · **branch:** `arena/8bc443ee-getwort`
 
 > A GitHub Projects v2 board could not be created from this session: every
 > `createProjectV2` call returns `FORBIDDEN: Resource not accessible by integration`
@@ -29,8 +29,6 @@
 | #44 | Stage 11 — Real browser + desktop runtime verification (harness) | open | v2.1 — Prism parity | p:high stage:11-verification verification:blocked |
 | #45 | Stage 12 — Release gate: signing, licences, checksums, one version | open | v2.1 — Prism parity | component:build p:high stage:12-release verification:blocked |
 | #47 | S1 — the engine authenticates nothing until a token is set (umbrella) | open | v1.7 — Security gate (P1-P7) | p:critical stage:10-security verification:implemented |
-| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | open | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
-| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | open | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
 | #50 | P4 — extension token TTL ≤ 30 days + re-pair path | open | v1.7 — Security gate (P1-P7) | component:extension p:high stage:10-security stage:5-extension-backend verification:implemented |
 | #51 | P5 — desktop obtains its token over IPC instead of window.prompt + localStorage | open | v1.7 — Security gate (P1-P7) | component:desktop p:high stage:10-security stage:7-communication verification:implemented |
 | #52 | P6 — CLI / MCP token from a 0600 file, env as the override | open | v1.7 — Security gate (P1-P7) | component:engine p:medium stage:10-security verification:implemented |
@@ -51,6 +49,8 @@
 |---|---|---|---|---|
 | #33 | Stage 0 — comparative audit against Prism (11 documents) | closed | — | component:docs p:high stage:0-audit verification:runtime-verified verification:tested |
 | #46 | P1 — Host/Origin validation (DNS-rebinding gate) | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security verification:tested |
+| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
+| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | closed | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
 
 
 ## Development Roadmap
@@ -85,8 +85,8 @@
 |---|---|---|---|---|
 | #46 | P1 — Host/Origin validation (DNS-rebinding gate) | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security verification:tested |
 | #47 | S1 — the engine authenticates nothing until a token is set (umbrella) | open | v1.7 — Security gate (P1-P7) | p:critical stage:10-security verification:implemented |
-| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | open | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
-| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | open | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
+| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
+| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | closed | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
 | #50 | P4 — extension token TTL ≤ 30 days + re-pair path | open | v1.7 — Security gate (P1-P7) | component:extension p:high stage:10-security stage:5-extension-backend verification:implemented |
 | #51 | P5 — desktop obtains its token over IPC instead of window.prompt + localStorage | open | v1.7 — Security gate (P1-P7) | component:desktop p:high stage:10-security stage:7-communication verification:implemented |
 | #52 | P6 — CLI / MCP token from a 0600 file, env as the override | open | v1.7 — Security gate (P1-P7) | component:engine p:medium stage:10-security verification:implemented |
@@ -114,8 +114,8 @@
 | #42 | Stage 9 — GetWort-only strengths: REST API, MCP, webhooks, HF panel, host caps, pre-flight probe, DNA | open | v2.1 — Prism parity | component:engine p:medium stage:9-improvements verification:implemented |
 | #43 | Stage 10 — Security, performance, reliability sweep | open | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security verification:implemented |
 | #46 | P1 — Host/Origin validation (DNS-rebinding gate) | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security verification:tested |
-| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | open | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
-| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | open | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
+| #48 | P2 — stop returning apiToken / pairingCode from /api/state and /api/settings | closed | v1.7 — Security gate (P1-P7) | component:engine p:critical stage:10-security stage:7-communication verification:implemented |
+| #49 | P3 — pairing code: single use, 10-minute expiry, rate limited | closed | v1.7 — Security gate (P1-P7) | component:engine p:high stage:10-security stage:7-communication verification:implemented |
 | #52 | P6 — CLI / MCP token from a 0600 file, env as the override | open | v1.7 — Security gate (P1-P7) | component:engine p:medium stage:10-security verification:implemented |
 | #55 | Parity gap — FTP downloads (Prism §E11) | open | v2.1 — Prism parity | component:engine p:medium stage:8-parity verification:blocked |
 | #56 | Parity gap — antivirus hook on finished files (Prism §M9) | open | v2.1 — Prism parity | component:desktop component:engine p:medium stage:8-parity verification:blocked |
