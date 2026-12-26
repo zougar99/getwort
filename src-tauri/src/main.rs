@@ -12,6 +12,23 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+/// The window's IPC entry point.
+///
+/// The initialisation script is built once and injected on every load; that is
+/// enough for the first paint, but not after the user rotates the token or the
+/// pairing code from inside the app — the script would keep handing out the old
+/// value. `web/src/desktop.ts` asks for `pairing_secrets` exactly in that case,
+/// and this is the command it asks for. Same struct as the script uses, so the
+/// two shapes cannot drift.
+struct ShellState(std::sync::Arc<getwort_engine::manager::Shared>);
+
+#[tauri::command]
+fn pairing_secrets(
+    state: tauri::State<'_, ShellState>,
+) -> getwort_engine::desktop::ShellCredentials {
+    getwort_engine::desktop::ShellCredentials::from_settings(&state.0.settings())
+}
+
 /// Milliseconds since the epoch, for log lines only.
 fn stamp() -> u128 {
     std::time::SystemTime::now()
@@ -96,50 +113,6 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-/// A JavaScript string literal, escaped well enough for the one script we build
-/// here. The values are a hex token and an eight-character code, but the token can
-/// be pasted by hand, so quotes and control characters are handled rather than
-/// assumed away.
-fn js_string(value: &str) -> String {
-    let mut out = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // A literal `</script>` or `<` would end the injected block early.
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            other if (other as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", other as u32)),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// The credentials the page is allowed to know, handed to the window before the
-/// page loads.
-///
-/// The engine stopped answering `/api/state` with the API token and the pairing
-/// code (audit S3/C4): any page on the machine — or on the LAN once `allowLan` is
-/// on — could read them off the HTTP API. The window is our own webview, so the
-/// shell can hand it the values in-process, through an initialisation script that
-/// never touches the network. A plain browser tab gets nothing, which is the
-/// point.
-fn shell_credentials(shared: &getwort_engine::manager::Shared) -> String {
-    let settings = shared.settings();
-    format!(
-        "window.__GETWORT_SHELL__ = Object.freeze({{ apiToken: {}, pairingCode: {}, pairingExpiresAt: {}, shell: true }});",
-        js_string(&settings.api_token),
-        js_string(&settings.pairing_code),
-        settings.pairing_expires_at
-    )
-}
-
 fn main() {
     install_crash_log();
     startup_log(&format!("starting, version {}", env!("CARGO_PKG_VERSION")));
@@ -214,13 +187,35 @@ fn main() {
     // Built once, at window creation: the page cannot ask for a refresh, so the
     // UI falls back to the values it already generated when the user rotates a
     // code or a token from inside the app.
-    let shell_script = shell_credentials(&shared);
+    //
+    // The escaping and the navigation guard are engine functions, not shell code,
+    // because the engine's test suite is the one that runs in CI: this file is
+    // only compiled there. `docs/architecture/DESKTOP-BRIDGE.md`.
+    let shell_script = getwort_engine::desktop::shell_init_script(&shared.settings());
+    let navigation_base = window_url.clone();
 
     let app = tauri::Builder::default()
+        .manage(ShellState(shared.clone()))
+        .invoke_handler(tauri::generate_handler![pairing_secrets])
         .setup(move |app| {
             let parsed: tauri::Url = window_url.parse()?;
+            // The init script is injected into every document this window loads,
+            // so the window must never load anything but the engine. Without this
+            // guard, one navigation to a remote page would hand that page the API
+            // token.
+            let guard_base = navigation_base.clone();
             let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
                 .initialization_script(&shell_script)
+                .on_navigation(move |target| {
+                    let allowed = getwort_engine::desktop::navigation_allowed(
+                        target.as_str(),
+                        &guard_base,
+                    );
+                    if !allowed {
+                        startup_log(&format!("refused navigation to {target}"));
+                    }
+                    allowed
+                })
                 .title("GetWort")
                 .inner_size(1320.0, 860.0)
                 .min_inner_size(980.0, 620.0)

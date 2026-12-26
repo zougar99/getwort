@@ -11,6 +11,7 @@ pub mod aes;
 pub mod antivirus;
 pub mod api;
 pub mod config;
+pub mod desktop;
 pub mod dash;
 pub mod dna;
 pub mod history;
