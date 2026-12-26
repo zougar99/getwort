@@ -42,7 +42,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | M6 | Torrent | `crates/prism-torrent` (Rust, 1,997) | `torrent.rs` + Node sidecar `sidecar/torrent.mjs` | IMP · **CON?** | GetWort needs Node at runtime for magnets — Prism does not |
 | M7 | LAN transfer | `crates/prism-send` (5,314) | `localsend.rs` (plain HTTP, PIN in query) | IMP · **BLK** (no TLS, zero UI call sites, decision O-2) | Prism ships it; GetWort must not until TLS |
 | M8 | Archive extraction | `archive.rs`, `zipdir.rs` | `pilot.rs` `a_real_zip_extracts_next_to_itself` | IMP · TST | none |
-| M9 | Antivirus scan of finished files | `antivirus.rs` | — | **MISSING** | capability gap (uses OS scanner on Windows) |
+| M9 | Antivirus scan of finished files | `antivirus.rs` | `engine/src/antivirus.rs` | IMP · CON · TST | landed in commit `50f67f1`, run `51988074324`; custom command or OS scanner, verdict on the row, never deletes |
 | M10 | Site extraction (YouTube et al.) | yt-dlp integration + a native YouTube resolver (`crates/prism-core/src/manager/capture.rs:1040-1062,1957`) | — | **MISSING** | GetWort has no extractor at all; `pilot.rs` pipelines are a different thing |
 
 ## 3. app ↔ extension plumbing
