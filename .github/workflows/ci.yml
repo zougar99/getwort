@@ -262,12 +262,22 @@ jobs:
           # the same claim as "a browser loads this package", and only one of them
           # is what a user does.
           GETWORT_E2E_HEADFUL: '1'
-        # `set -o pipefail`, or `tee` decides the exit status and a failing test
-        # reports a green job. That is exactly how this job said "success" once
-        # while the evidence comment said the host was not found.
+        # Everything this step can say goes into e2e.log, including the preflight,
+        # because the job log lives in blob storage this project cannot always
+        # read. `set -o pipefail`, or `tee` decides the exit status and a failing
+        # test reports a green job - which is exactly what happened here once.
         run: |
           set -o pipefail
-          xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee e2e.log
+          {
+            echo "node $(node --version)"
+            echo "xvfb-run: $(command -v xvfb-run || echo MISSING)"
+            node -e "console.log('playwright:', require.resolve('playwright'))" 2>&1 || true
+            echo '--- where a host manifest could be ---'
+            ls -l "$HOME"/.config/*/NativeMessagingHosts/ 2>&1 || true
+            ls -l /etc/opt/chrome/native-messaging-hosts 2>&1 || true
+            echo "--- running ---"
+          } | tee e2e.log
+          xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee -a e2e.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

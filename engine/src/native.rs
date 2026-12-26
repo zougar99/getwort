@@ -519,7 +519,7 @@ pub fn uninstall() -> anyhow::Result<UninstallReport> {
             "Software\\Mozilla\\NativeMessagingHosts",
         ] {
             let status = std::process::Command::new("reg")
-                .args(["delete", &format!("{key}\\{HOST_NAME}"), "/f", "/reg:64"])
+                .args(["delete", &format!("HKCU\\{key}\\{HOST_NAME}"), "/f", "/reg:64"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
@@ -730,7 +730,12 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
             let status = std::process::Command::new("reg")
                 .args([
                     "add",
-                    &format!("{key}\\{HOST_NAME}"),
+                    // The hive is not optional: `reg add Software\...` is an
+                    // invalid key name, and the failure is silent unless the
+                    // status is checked. That is how every Windows machine got
+                    // an extension that could never reach the app, with the
+                    // doctor cheerfully reporting the manifests were written.
+                    &format!("HKCU\\{key}\\{HOST_NAME}"),
                     "/ve",
                     "/t",
                     "REG_SZ",

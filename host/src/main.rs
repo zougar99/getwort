@@ -32,7 +32,7 @@ fn main() -> ExitCode {
         None | Some("--native-messaging") => getwort_engine::native::run_stdio(),
         Some("--install-native-host") => {
             let extension_id = args.next().unwrap_or_default();
-            getwort_engine::native::install(&extension_id).map(|report| {
+            getwort_engine::native::install(&extension_id).and_then(|report| {
                 println!("  {} manifest(s) written for {}", report.written.len(), report.host);
                 println!("  host binary {}", report.binary);
                 println!("  Firefox matches the add-on id: {}", report.firefox_id);
@@ -42,16 +42,33 @@ fn main() -> ExitCode {
                 for failure in &report.failed {
                     eprintln!("  ! {failure}");
                 }
-                println!("  restart the browser to pick the host up");
+                if report.failed.is_empty() {
+                    println!("  restart the browser to pick the host up");
+                    Ok(())
+                } else {
+                    // Half an install is not an install. An exit code of 0 here
+                    // told the installer (and CI) that everything was fine while a
+                    // browser could not reach the host at all.
+                    Err(anyhow::anyhow!(
+                        "{} of {} steps failed — the host is only registered for the browsers listed above",
+                        report.failed.len(),
+                        report.written.len() + report.failed.len()
+                    ))
+                }
             })
         }
-        Some("--uninstall-native-host") => getwort_engine::native::uninstall().map(|report| {
+        Some("--uninstall-native-host") => getwort_engine::native::uninstall().and_then(|report| {
             println!("  {} manifest(s) removed", report.removed.len());
             for path in &report.removed {
                 println!("  · {path}");
             }
             for failure in &report.failed {
                 eprintln!("  ! {failure}");
+            }
+            if report.failed.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("{} step(s) failed", report.failed.len()))
             }
         }),
         Some("--doctor") => {
