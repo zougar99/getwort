@@ -22,16 +22,48 @@
 
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let mode = args.next();
+/// What this process was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    /// Speak the native messaging protocol on stdin/stdout.
+    Stdio,
+    Install(String),
+    Uninstall,
+    Doctor,
+    /// Nothing we understand: print the usage and fail.
+    Unknown(String),
+}
 
-    let result = match mode.as_deref() {
-        // What a browser does: launch with the manifest's path, and on Chrome
-        // also the caller's origin as an argument (which we do not need).
-        None | Some("--native-messaging") => getwort_engine::native::run_stdio(),
-        Some("--install-native-host") => {
-            let extension_id = args.next().unwrap_or_default();
+/// Decide from the argument list alone, because a browser decides it for us.
+///
+/// A browser does not launch the host with no arguments. Chromium passes the
+/// caller's origin — `chrome-extension://<id>/` — and Firefox passes the manifest
+/// path followed by a window handle. Both are positional, and treating one as a
+/// typo made the host print its usage and exit 2: the browser then reports
+/// "Native host has exited", which is exactly what the first real browser run
+/// said. Anything that is not one of our own `--switches` means "run the pipe".
+fn classify(args: &[String]) -> Mode {
+    let Some(first) = args.first() else {
+        return Mode::Stdio;
+    };
+    match first.as_str() {
+        "--install-native-host" => Mode::Install(args.get(1).cloned().unwrap_or_default()),
+        "--uninstall-native-host" => Mode::Uninstall,
+        "--doctor" => Mode::Doctor,
+        "--native-messaging" => Mode::Stdio,
+        // The browser's own calling convention, and anything else positional.
+        other if !other.starts_with("--") => Mode::Stdio,
+        other => Mode::Unknown(other.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = classify(&args);
+
+    let result = match mode {
+        Mode::Stdio => getwort_engine::native::run_stdio(),
+        Mode::Install(extension_id) => {
             getwort_engine::native::install(&extension_id).and_then(|report| {
                 println!("  {} manifest(s) written for {}", report.written.len(), report.host);
                 println!("  host binary {}", report.binary);
@@ -57,7 +89,7 @@ fn main() -> ExitCode {
                 }
             })
         }
-        Some("--uninstall-native-host") => getwort_engine::native::uninstall().and_then(|report| {
+        Mode::Uninstall => getwort_engine::native::uninstall().and_then(|report| {
             println!("  {} manifest(s) removed", report.removed.len());
             for path in &report.removed {
                 println!("  · {path}");
@@ -71,11 +103,11 @@ fn main() -> ExitCode {
                 Err(anyhow::anyhow!("{} step(s) failed", report.failed.len()))
             }
         }),
-        Some("--doctor") => {
+        Mode::Doctor => {
             print_doctor();
             Ok(())
         }
-        Some(other) => {
+        Mode::Unknown(other) => {
             eprintln!(
                 "unknown option {other}\n  getwort-host                       (what the browser launches)\n  getwort-host --install-native-host [id]\n  getwort-host --uninstall-native-host\n  getwort-host --doctor"
             );
@@ -125,5 +157,54 @@ fn print_doctor() {
     );
     for problem in &status.problems {
         println!("  ! {problem}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn a_browser_launches_the_host_with_arguments() {
+        // The bug this pins: Chromium passes the caller's origin, Firefox passes a
+        // manifest path. Both were read as a typo, so the host printed its usage
+        // and exited 2 - and the browser said "Native host has exited" before a
+        // single frame was exchanged. A real browser run found it; this keeps it
+        // found.
+        assert_eq!(
+            classify(&args(&["chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/"])),
+            Mode::Stdio
+        );
+        assert_eq!(
+            classify(&args(&[
+                "/home/user/.mozilla/native-messaging-hosts/com.getwort.host.json",
+                "12582912"
+            ])),
+            Mode::Stdio
+        );
+        assert_eq!(classify(&[]), Mode::Stdio);
+    }
+
+    #[test]
+    fn our_own_switches_still_mean_what_they_say() {
+        assert_eq!(classify(&args(&["--native-messaging"])), Mode::Stdio);
+        assert_eq!(classify(&args(&["--doctor"])), Mode::Doctor);
+        assert_eq!(classify(&args(&["--uninstall-native-host"])), Mode::Uninstall);
+        assert_eq!(
+            classify(&args(&["--install-native-host", "abcdefghijklmnopabcdefghijklmnop"])),
+            Mode::Install("abcdefghijklmnopabcdefghijklmnop".to_string())
+        );
+        assert_eq!(
+            classify(&args(&["--install-native-host"])),
+            Mode::Install(String::new())
+        );
+        assert_eq!(
+            classify(&args(&["--wat"])),
+            Mode::Unknown("--wat".to_string())
+        );
     }
 }

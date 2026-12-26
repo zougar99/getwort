@@ -27,7 +27,7 @@ jobs:
           workspaces: engine
       - name: cargo test
         shell: bash
-        run: cargo test --locked -p getwort-engine --all-targets 2>&1 | tee build.log
+        run: cargo test --locked -p getwort-engine -p getwort-host --all-targets 2>&1 | tee build.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -265,6 +265,22 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5178/api/state)
           echo "direct /api/state without a token: HTTP $code"
           test "$code" = "401"
+      - name: The host answers when run the way a browser runs it
+        # Chromium launches the host with the caller's origin as an argument. This
+        # is the same call, by hand, so a failure here says so in seconds and in a
+        # log this project can read - instead of six minutes later as "Native host
+        # has exited" inside a browser.
+        run: |
+          set -euo pipefail
+          {
+            printf '\x0d\x00\x00\x00{"cmd":"ping"}'
+            sleep 2
+          } | timeout 20 ./target/release/getwort-host \
+              chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/ > ping.bin 2> ping.err || true
+          cat ping.err
+          echo "reply: $(tr -d '\0' < ping.bin | head -c 400)"
+          grep -q '"port"' ping.bin
+
       - name: Playwright's Chromium
         run: |
           npm install --no-save playwright@1.49.1
@@ -302,6 +318,8 @@ jobs:
             extension/test/browser/popup.png
             e2e.log
             install.log
+            ping.bin
+            ping.err
             engine.log
           if-no-files-found: warn
       # The artifact needs a download, and blob storage is not reachable from
@@ -320,6 +338,10 @@ jobs:
             echo
             echo '```'
             cat install.log 2>/dev/null || true
+            echo '```'
+            echo '```'
+            echo "host reply, by hand: $(tr -d '\0' < ping.bin 2>/dev/null | head -c 400)"
+            cat ping.err 2>/dev/null || true
             echo '```'
             echo
             echo '```'
