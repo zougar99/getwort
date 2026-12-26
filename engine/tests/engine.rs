@@ -995,7 +995,7 @@ async fn too_many_wrong_pair_codes_are_refused() {
 async fn a_finished_file_is_scanned_and_its_verdict_kept() {
     let root = work_dir("antivirus");
     let server = engine(&root).await;
-    let source = spawn_source(payload(4096), true).await;
+    let source = spawn_source(payload(200_000), true).await;
 
     // Stub scanners as real scripts: the same code path a ClamAV or Defender
     // command takes, with no shell quoting hidden inside a settings string.
@@ -1015,14 +1015,16 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
     server.shared.update_settings(&json!({
         "scanOnComplete": true,
         "scanCommand": scanner("clean.sh", "echo scanned; exit 0"),
-        "downloadDir": root.join("files").to_string_lossy(),
     }));
 
     let record = add_download(&server.shared, source.clone(), &root, 4, None);
-    assert!(
-        wait_for(&server.shared, &record.id, Status::Completed).await,
-        "the download should finish"
-    );
+    if !wait_for(&server.shared, &record.id, Status::Completed).await {
+        let row = server.shared.get(&record.id).expect("row");
+        panic!(
+            "the download should finish: {:?} error={:?} {}/{} bytes",
+            row.status, row.error, row.downloaded, row.size
+        );
+    }
     assert!(
         wait_until(|| server.shared.get(&record.id).and_then(|d| d.scan).is_some()).await,
         "the scanner should have run"
