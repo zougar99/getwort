@@ -65,7 +65,7 @@ pub(super) async fn require_token(
 
 
 /// Whole seconds left on a pairing window, rounded up; 0 when it is closed.
-pub(super) fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
+pub(crate) fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
     if crate::manager::pairing_expired(expires_at, now) {
         return 0;
     }
@@ -79,13 +79,13 @@ pub(super) fn pairing_seconds_left(expires_at: u64, now: u64) -> u64 {
 /// them; emptying them would leave a `""` that reads like "no token set". So the
 /// keys are removed from the response and `security` carries the facts instead
 /// (audit S3, chain C4).
-pub(super) fn redacted_settings(shared: &Shared) -> Value {
+pub(crate) fn redacted_settings(shared: &Shared) -> Value {
     crate::types::settings_for_client(&shared.settings())
 }
 
 /// What a browser is allowed to know about the credentials: that they exist, and
 /// how long a pairing window has left — never the values.
-pub(super) fn security_summary(shared: &Shared) -> Value {
+pub(crate) fn security_summary(shared: &Shared) -> Value {
     let settings = shared.settings();
     let now = crate::util::now_ms();
     let has_code = !settings.pairing_code.trim().is_empty();
