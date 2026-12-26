@@ -919,12 +919,17 @@ async fn a_pair_code_is_single_use_and_guesses_are_capped() {
         .json()
         .await
         .unwrap();
-    let rotated = after["settings"]["pairingCode"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    assert_eq!(
+        after["security"]["pairing"], true,
+        "a fresh window opens with the new code"
+    );
+    let rotated = server.shared.settings().pairing_code;
     assert_ne!(rotated, code, "pairing replaces the code");
     assert_eq!(rotated.len(), 8);
+    assert!(
+        after["settings"]["pairingCode"].is_null(),
+        "the rotation is not announced over HTTP either"
+    );
 
     let replay = client
         .post(format!("{}/api/pair", server.url))

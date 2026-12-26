@@ -2328,6 +2328,7 @@ async fn patch_settings(
     State(shared): State<Arc<Shared>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
+    shared.update_settings(&body);
     let settings = redacted_settings(&shared);
     Json(json!({
         "settings": settings,
