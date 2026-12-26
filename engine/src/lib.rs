@@ -168,8 +168,8 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         peaks: Mutex::new(HashMap::new()),
         watchers_checked_at: AtomicU64::new(0),
         hosts: crate::hosts::HostLimits::new(settings.max_per_host),
-        finished: Mutex::new(crate::history::load(&data_dir)),
-        dna: Mutex::new(crate::dna::load(&data_dir)),
+        finished: Mutex::new(store.load_history()),
+        dna: Mutex::new(store.load_dna()),
         pilot_runs: Mutex::new(VecDeque::new()),
         inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
@@ -197,7 +197,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         crate::manager::apply_autostart(settings.launch_at_login);
     }
 
-    let remembered = crate::hosts::load_remembered(&data_dir);
+    let remembered = shared.store.load_hosts();
     if !remembered.is_empty() {
         let mut restored = 0;
         for (host, limit, age) in &remembered {

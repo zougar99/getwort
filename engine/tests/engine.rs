@@ -1087,3 +1087,181 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ------------------------------------- Stage 1 (#34): the split's boundaries
+
+/// The route table is now one function in one file, and this is the test that
+/// says the move did not lose a route. Every static path the UI and the
+/// extension call must still be registered: a handler that answers "bad
+/// request" is fine, a 404 or a 405 means the route vanished with the split.
+#[tokio::test]
+async fn every_route_in_the_table_is_still_registered() {
+    let root = work_dir("routes");
+    let server = engine(&root).await;
+    let client = reqwest::Client::new();
+
+    let routes: &[(&str, &str)] = &[
+        ("GET", "/api/health"),
+        ("GET", "/api/state"),
+        ("GET", "/api/system"),
+        ("GET", "/api/downloads"),
+        ("GET", "/api/downloads/export"),
+        ("GET", "/api/stats"),
+        ("GET", "/api/stats/daily"),
+        ("GET", "/api/logs"),
+        ("GET", "/api/history"),
+        ("GET", "/api/hosts"),
+        ("GET", "/api/hf"),
+        ("GET", "/api/video"),
+        ("GET", "/api/mission"),
+        ("GET", "/api/dna"),
+        ("GET", "/api/pipelines"),
+        ("GET", "/api/pipelines/runs"),
+        ("GET", "/api/native"),
+        ("GET", "/api/update"),
+        ("GET", "/api/lan"),
+        ("GET", "/api/torrent"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/browse"),
+        ("GET", "/api/space"),
+        ("POST", "/api/downloads/import"),
+        ("POST", "/api/downloads/actions"),
+        ("POST", "/api/pair"),
+        ("POST", "/api/capture"),
+        ("POST", "/api/open"),
+        ("POST", "/api/turbo"),
+        ("POST", "/api/watchers/check"),
+    ];
+
+    for (method, path) in routes {
+        let response = match *method {
+            "GET" => client.get(format!("{}{path}", server.url)).send().await,
+            _ => client.post(format!("{}{path}", server.url)).send().await,
+        }
+        .unwrap_or_else(|error| panic!("{method} {path} failed to send: {error}"));
+        let status = response.status().as_u16();
+        assert_ne!(status, 404, "{method} {path} is no longer routed");
+        assert_ne!(status, 405, "{method} {path} lost its method");
+    }
+
+    // The control: an unrouted path is still a 404, so the assertion above is
+    // not simply "nothing ever returns 404".
+    let unknown = client
+        .get(format!("{}/api/definitely-not-a-route", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status().as_u16(), 404);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The Host/Origin gate is the outermost layer, so it has to refuse before
+/// routing, CORS or the token check — including for a route that would have
+/// answered 200. This is the HTTP-level twin of the pure decision-table test in
+/// `api/guard.rs`.
+#[tokio::test]
+async fn a_foreign_host_header_never_reaches_a_handler() {
+    let root = work_dir("host-gate");
+    let server = engine(&root).await;
+    let client = reqwest::Client::new();
+
+    let forged = client
+        .get(format!("{}/api/health", server.url))
+        .header(header::HOST, "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        forged.status().as_u16(),
+        403,
+        "a foreign Host header must be refused before routing"
+    );
+    let body = forged.text().await.unwrap();
+    assert!(
+        !body.contains("\"ok\""),
+        "a refused response carries no handler output: {body}"
+    );
+
+    let foreign_origin = client
+        .get(format!("{}/api/health", server.url))
+        .header(header::ORIGIN, "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign_origin.status().as_u16(),
+        403,
+        "a foreign Origin is refused as well"
+    );
+
+    // The same request without either header still works, so the gate is a
+    // gate and not a wall.
+    let normal = client
+        .get(format!("{}/api/health", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(normal.status().as_u16(), 200);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Persistence boundary: the download list the manager holds is written through
+/// `Store` and read back by a *second* engine on the same data directory. This
+/// is the restart the contract test cannot do, because it has no manager.
+#[tokio::test]
+async fn the_download_list_survives_a_restart() {
+    let root = work_dir("restart");
+    let first = engine(&root).await;
+
+    let record = add_with(
+        &first.shared,
+        "http://127.0.0.1:9/never-fetched.bin".to_string(),
+        Vec::new(),
+        &root,
+        4,
+        None,
+        None,
+        false, // paused: nothing here may touch the network
+    );
+    assert_eq!(record.status, Status::Paused);
+    first.shared.save();
+
+    let second = engine(&root).await;
+    let restored = second
+        .shared
+        .get(&record.id)
+        .expect("the paused download is still there after a restart");
+    assert_eq!(restored.url, "http://127.0.0.1:9/never-fetched.bin");
+    assert_eq!(
+        restored.status,
+        Status::Paused,
+        "a paused download comes back paused, not running"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Recoverable state: a `state.json` that cannot be parsed is kept aside and the
+/// engine starts empty instead of refusing to start. The unit test proves the
+/// store quarantines; this proves the *startup path* uses it.
+#[tokio::test]
+async fn a_broken_state_file_does_not_stop_the_engine() {
+    let root = work_dir("broken-state");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("state.json"), b"{ this is not json").unwrap();
+
+    let server = engine(&root).await;
+    assert!(server.shared.list().is_empty(), "it starts empty");
+
+    let kept = std::fs::read_dir(&data)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .any(|name| name.starts_with("state.json.broken-"));
+    assert!(kept, "the unreadable file is kept, not overwritten");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

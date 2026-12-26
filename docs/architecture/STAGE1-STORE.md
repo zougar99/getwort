@@ -39,6 +39,9 @@ feature; the API surface before and after is byte-for-byte compatible
 pub trait Store: Send + Sync {
     fn root(&self) -> &Path;
     fn load(&self) -> Result<Snapshot, StoreError>;
+    fn load_history(&self) -> crate::history::History;
+    fn load_dna(&self) -> crate::dna::Dna;
+    fn load_hosts(&self) -> Vec<(String, usize, std::time::Duration)>;
     fn save_state(&self, settings: &Settings, downloads: &[Download], all_time: u64) -> Result<(), StoreError>;
     fn save_history(&self, history: &crate::history::History) -> Result<(), StoreError>;
     fn save_dna(&self, dna: &crate::dna::Dna) -> Result<(), StoreError>;
@@ -47,6 +50,12 @@ pub trait Store: Send + Sync {
     fn read_token(&self) -> Option<String>;
 }
 ```
+
+Reads of the auxiliary files (`history.json`, `dna.json`, `hosts.json`) are
+infallible on purpose: a log that cannot be read is an empty log, and a lost
+history must never stop a download from starting. `load()` — the one read the
+engine cannot do without — returns `Result`, and startup says so in the log
+(`state could not be read (...); starting from an empty profile`).
 
 The trait is deliberately **narrow and coarse**: one call per document, whole
 documents in, whole documents out. It is not a repository of per-row CRUD,
@@ -76,6 +85,7 @@ serialised" without matching on message text.
 | **Recoverable** | write to `name.tmp`, flush, `rename` over the target, then sync the directory; a file that will not parse is kept as `state.json.broken-<ms>` instead of being overwritten | `store.rs` quarantine test, contract test |
 | **Serialised** | every write takes one process-wide `Mutex<()>` write gate on the store instance | 8 threads × 10 saves concurrency test |
 | **Explicit** | every method returns `Result`; the manager logs `could not save state: {error}` and keeps the in-memory state | `StoreError` Display test |
+| **One boundary** | history, DNA and host lessons are read *and* written through the trait; `lib.rs` no longer calls `history::load` / `dna::load` / `hosts::load_remembered` directly | startup integration test, contract test |
 | **Not a secret leak** | the token file is written `0600`; `save_token("")` removes the file rather than writing a blank one | owner-only mode test |
 
 ### One backend, chosen in one line
@@ -220,7 +230,8 @@ Concrete, with IDs, so the claims can be checked rather than believed.
 | Check | Command | Result |
 | --- | --- | --- |
 | Engine unit + integration tests | `cargo test` (CI, `Engine · tests`) | 156 unit + 16 integration, run `51988074324` green |
-| Store tests | included above, `store.rs` | 7 tests (contract × 2 backends, concurrency, mode, quarantine) |
+| Store tests | included above, `store.rs` | 7 tests (contract × 2 backends — state, history, DNA, hosts, token — concurrency, mode, quarantine) |
+| Split boundaries | `engine/tests/engine.rs` | route table still registered, foreign `Host`/`Origin` refused before routing, download list survives a restart, a broken `state.json` does not stop startup |
 | API regression after the split | same suite | run `51996686981` green, all jobs success |
 | UI | `npx tsc -b --noEmit && npm run build && node test/smoke.mjs` | 18 passed, 0 failed |
 | Extension harnesses | `node extension/test/*.test.mjs` | 145 passed, 0 failed |

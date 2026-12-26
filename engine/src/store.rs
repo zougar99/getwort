@@ -93,6 +93,19 @@ pub trait Store: Send + Sync {
     /// cannot be parsed is quarantined and reported as a first run.
     fn load(&self) -> Result<Snapshot, StoreError>;
 
+    /// Finished-download history. Reads are infallible on purpose: a lost log
+    /// must not stop downloads, so a missing or unreadable file is an empty
+    /// history rather than an error. Writes still report failure — the caller
+    /// may want to know the log was not kept.
+    fn load_history(&self) -> crate::history::History;
+
+    /// DNA profiles: saved defaults for a site or a file type. Same read rule.
+    fn load_dna(&self) -> crate::dna::Dna;
+
+    /// Per-host socket lessons, with how long ago each was learned. The age is
+    /// part of the value because `hosts.json` stores an absolute timestamp.
+    fn load_hosts(&self) -> Vec<(String, usize, std::time::Duration)>;
+
     /// The download list, the settings and the lifetime byte counter — one file,
     /// one atomic replace.
     fn save_state(
@@ -152,6 +165,18 @@ impl Store for JsonStore {
     ) -> Result<(), StoreError> {
         let _gate = self.write_gate.lock().unwrap();
         save_state_in(&self.root, settings, downloads, all_time)
+    }
+
+    fn load_history(&self) -> crate::history::History {
+        crate::history::load(&self.root)
+    }
+
+    fn load_dna(&self) -> crate::dna::Dna {
+        crate::dna::load(&self.root)
+    }
+
+    fn load_hosts(&self) -> Vec<(String, usize, std::time::Duration)> {
+        crate::hosts::load_remembered(&self.root)
     }
 
     fn save_history(&self, history: &crate::history::History) -> Result<(), StoreError> {
@@ -229,6 +254,23 @@ impl Store for MemoryStore {
     ) -> Result<(), StoreError> {
         *self.state.lock().unwrap() = Some((settings.clone(), downloads.to_vec(), all_time));
         Ok(())
+    }
+
+    fn load_history(&self) -> crate::history::History {
+        self.history.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    fn load_dna(&self) -> crate::dna::Dna {
+        self.dna.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    fn load_hosts(&self) -> Vec<(String, usize, std::time::Duration)> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(host, limit)| (host.clone(), *limit, std::time::Duration::ZERO))
+            .collect()
     }
 
     fn save_history(&self, history: &crate::history::History) -> Result<(), StoreError> {
@@ -484,12 +526,36 @@ mod tests {
             verified: None,
         });
         store.save_history(&history).expect("history saves");
+        let read_back = store.load_history();
+        assert_eq!(read_back.entries.len(), 1, "history round-trips");
+        assert_eq!(read_back.entries[0].file_name, "a.bin");
 
-        let dna = crate::dna::Dna::default();
+        let mut dna = crate::dna::Dna::default();
+        dna.entries.push(crate::dna::DnaEntry {
+            id: "d1".to_string(),
+            file_name: "a.bin".to_string(),
+            dir: "/tmp".to_string(),
+            path: "/tmp/a.bin".to_string(),
+            url: "https://example.com/a.bin".to_string(),
+            host: "example.com".to_string(),
+            size: 10,
+            sha256: None,
+            state: crate::dna::DnaState::Unknown,
+            checked_at: None,
+            recorded_at: 1,
+            versions: 0,
+            expected: None,
+        });
         store.save_dna(&dna).expect("dna saves");
+        assert_eq!(store.load_dna().entries.len(), 1, "dna round-trips");
+
         store
             .save_hosts(&[("example.com".to_string(), 6)])
             .expect("hosts save");
+        let hosts = store.load_hosts();
+        assert_eq!(hosts.len(), 1, "hosts round-trip");
+        assert_eq!(hosts[0].0, "example.com");
+        assert_eq!(hosts[0].1, 6);
     }
 
     #[test]
