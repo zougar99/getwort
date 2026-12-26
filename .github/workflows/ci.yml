@@ -39,7 +39,11 @@ jobs:
       # read, so the one thing that proves the tests actually ran - their names -
       # is published where anyone can read it: a single comment, edited in place.
       - name: Publish the test summary on the pull request
-        if: always() && github.event_name == 'pull_request'
+        # Also on a dispatch: a run with no pull_request event still has a pull
+        # request behind its branch, and a run whose log nobody can read (log
+        # storage is not always reachable from every network) has to put the
+        # evidence somewhere a human can open - a comment.
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -47,17 +51,13 @@ jobs:
             echo '<!-- getwort-test-summary -->'
             echo '### Engine · test summary'
             echo
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} · commit ${{ github.sha }}"
+            echo
             echo '```'
             grep -E '^(test |running |test result:)' build.log | sed 's/ \{2,\}/ /g' | tail -n 300 || echo 'build.log has no test lines'
             echo '```'
           } > summary.md
-          id=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate \
-                --jq '.[] | select(.body | contains("getwort-test-summary")) | .id' | head -n1)
-          if [ -n "$id" ]; then
-            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/$id" -F body=@summary.md >/dev/null
-          else
-            gh api --method POST "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" -F body=@summary.md >/dev/null
-          fi
+          bash .github/scripts/upsert-comment.sh getwort-test-summary summary.md
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -345,3 +345,28 @@ jobs:
           name: getwort-${{ runner.os }}-checksums
           path: SHA256SUMS.txt
           if-no-files-found: warn
+      # The artifact blob store is where downloads live; this puts the same
+      # hashes where they can be *read* - a comment - so a person can check a
+      # file they downloaded without opening a run they may not have access to.
+      - name: Publish the checksums on the pull request
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '<!-- getwort-build-checksums-${{ runner.os }} -->'
+            echo '### Installers (${{ runner.os }}) · what was built'
+            echo
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} · commit ${{ github.sha }}"
+            echo
+            echo '```'
+            ls -lh target/release/bundle/*/* 2>/dev/null | head -20 || true
+            ls -lh target/release/getwort* 2>/dev/null || true
+            echo '```'
+            echo '#### SHA-256 of this runner's artifacts'
+            echo '```'
+            cat SHA256SUMS.txt 2>/dev/null || echo 'no SHA256SUMS.txt'
+            echo '```'
+          } > checksums.md
+          bash .github/scripts/upsert-comment.sh "getwort-build-checksums-${{ runner.os }}" checksums.md
