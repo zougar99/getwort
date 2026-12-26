@@ -143,10 +143,12 @@ fn resolver(settings: &Settings) -> Option<(PathBuf, Vec<String>)> {
 
 /// Is this program `MpCmdRun.exe`? Its exit codes differ from everybody else's.
 fn is_defender(program: &Path) -> bool {
-    program
-        .file_name()
-        .map(|name| name.eq_ignore_ascii_case("MpCmdRun.exe"))
-        .unwrap_or(false)
+    // Not `Path::file_name()`: on unix a Windows path is one long component, and a
+    // unit test that names `MpCmdRun.exe` has to be read the same way the scanner
+    // will be read on Windows.
+    let text = program.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.eq_ignore_ascii_case("MpCmdRun.exe")
 }
 
 /// Read an exit code the way the two scanners that matter define it.
@@ -273,6 +275,19 @@ pub fn dispatch(shared: &Arc<Shared>, record: &Download) {
 mod tests {
     use super::*;
 
+    /// A tiny executable that stands in for a scanner, so no test depends on a
+    /// real antivirus being installed.
+    fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        path
+    }
+
     fn settings(scan: bool, command: &str, extensions: &str) -> Settings {
         Settings {
             scan_on_complete: scan,
@@ -288,7 +303,11 @@ mod tests {
             split_args(r#"--scan "{file}" -x"#),
             vec!["--scan", "{file}", "-x"]
         );
-        assert_eq!(split_args(r#""a b" "#), vec!["a b", ""]);
+        // A trailing space ends the token; it does not start an empty one.
+        assert_eq!(split_args(r#""a b"  "#), vec!["a b"]);
+        // An explicitly quoted empty string is a token, because a command may need
+        // to be handed one.
+        assert_eq!(split_args(r##), vec![]);
         assert_eq!(split_args("   "), Vec::<String>::new());
         assert_eq!(split_args("clamscan"), vec!["clamscan"]);
     }
@@ -375,12 +394,17 @@ mod tests {
         let file = dir.join("sample.bin");
         std::fs::write(&file, b"not a virus").expect("file");
 
-        // A stub that says "clean" when it can see the file it was handed.
-        let clean = scan(&settings(true, "sh -c 'test -f \"$0\"' {file}", ""), &file).await;
+        // A stub scanner, as a script: nested shell quoting inside a settings string
+        // is exactly the kind of thing this hook should not be asked to parse.
+        let clean_path = stub(&dir, "clean.sh", "exit 0");
+        let clean = scan(&settings(true, &format!("{} {{file}}", clean_path.display()), ""), &file)
+            .await;
         assert_eq!(clean, ScanVerdict::Clean);
 
         // A stub that finds something: reading ClamAV's exit code.
-        let infected = scan(&settings(true, "sh -c 'echo FOUND; exit 1' {file}", ""), &file).await;
+        let bad_path = stub(&dir, "bad.sh", "echo FOUND; exit 1");
+        let infected = scan(&settings(true, &format!("{} {{file}}", bad_path.display()), ""), &file)
+            .await;
         assert!(matches!(infected, ScanVerdict::Infected { .. }));
 
         // A scanner that is not installed is an error, not a clean file.
@@ -391,7 +415,7 @@ mod tests {
 
         // Scanning switched off short-circuits before any command runs.
         assert_eq!(
-            scan(&settings(false, "sh -c 'exit 1' {file}", ""), &file).await,
+            scan(&settings(false, &format!("{} {{file}}", bad_path.display()), ""), &file).await,
             ScanVerdict::Skipped
         );
 

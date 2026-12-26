@@ -997,11 +997,24 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
     let server = engine(&root).await;
     let source = spawn_source(payload(4096), true).await;
 
-    // A stub scanner: `sh -c 'exit N'` with the file appended, so the same code
-    // path a real ClamAV or Defender command takes is exercised.
+    // Stub scanners as real scripts: the same code path a ClamAV or Defender
+    // command takes, with no shell quoting hidden inside a settings string.
+    let scripts = root.join("scanners");
+    std::fs::create_dir_all(&scripts).expect("scanner dir");
+    let scanner = |name: &str, body: &str| -> String {
+        let path = scripts.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        format!("{} {{file}}", path.display())
+    };
+
     server.shared.update_settings(&json!({
         "scanOnComplete": true,
-        "scanCommand": "sh -c 'echo scanned $0; exit 0'",
+        "scanCommand": scanner("clean.sh", "echo scanned; exit 0"),
         "downloadDir": root.join("files").to_string_lossy(),
     }));
 
@@ -1027,7 +1040,7 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
 
     // Now a scanner that finds something: exit 1 is ClamAV's "infected".
     server.shared.update_settings(&json!({
-        "scanCommand": "sh -c 'echo FOUND; exit 1'",
+        "scanCommand": scanner("bad.sh", "echo FOUND; exit 1"),
     }));
     let second = add_download(&server.shared, source.clone(), &root, 4, None);
     assert!(wait_for(&server.shared, &second.id, Status::Completed).await);
