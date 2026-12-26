@@ -1017,7 +1017,7 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
         "scanCommand": scanner("clean.sh", "echo scanned; exit 0"),
     }));
 
-    let record = add_download(&server.shared, source.clone(), &root, 4, None);
+    let record = add_download(&server.shared, format!("{source}/file.bin"), &root, 4, None);
     if !wait_for(&server.shared, &record.id, Status::Completed).await {
         let row = server.shared.get(&record.id).expect("row");
         panic!(
@@ -1044,7 +1044,7 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
     server.shared.update_settings(&json!({
         "scanCommand": scanner("bad.sh", "echo FOUND; exit 1"),
     }));
-    let second = add_download(&server.shared, source.clone(), &root, 4, None);
+    let second = add_download(&server.shared, format!("{source}/file.bin"), &root, 4, None);
     assert!(wait_for(&server.shared, &second.id, Status::Completed).await);
     assert!(
         wait_until(|| server.shared.get(&second.id).and_then(|d| d.scan).is_some()).await,
@@ -1071,7 +1071,7 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
     server.shared.update_settings(&json!({
         "scanCommand": "no-such-scanner-anywhere --scan",
     }));
-    let third = add_download(&server.shared, source, &root, 4, None);
+    let third = add_download(&server.shared, format!("{source}/file.bin"), &root, 4, None);
     assert!(wait_for(&server.shared, &third.id, Status::Completed).await);
     assert!(
         wait_until(|| server.shared.get(&third.id).and_then(|d| d.scan).is_some()).await,
