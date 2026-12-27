@@ -246,6 +246,37 @@ jobs:
               status=1
             fi
           fi
+          # What did we actually write? Printed once, because a manifest that says
+          # one thing and a browser that runs another is impossible to argue with.
+          cat "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" | tee -a install.log
+
+          # And which program does the browser really execute? The manifest points
+          # at a wrapper that records its own argv and environment, then `exec`s the
+          # host. Identical behaviour, and the log answers the one question that
+          # four runs could not: is this manifest the one being read at all?
+          cat > /tmp/getwort-host-wrapper.sh <<'WRAPPER'
+          #!/bin/bash
+          {
+            echo "wrapper pid=$$ at=$(date -Is)"
+            echo "  argv: $*"
+            echo "  GETWORT_DATA_DIR=${GETWORT_DATA_DIR-<unset>} HOME=$HOME"
+            echo "  exec: /home/runner/work/getwort/getwort/target/release/getwort-host"
+          } >> /tmp/host-wrapper.log 2>&1
+          exec /home/runner/work/getwort/getwort/target/release/getwort-host "$@"
+          WRAPPER
+          chmod +x /tmp/getwort-host-wrapper.sh
+          if [ "$status" -eq 0 ]; then
+            python3 - <<'REWRITE'
+          import glob, json, os
+          for path in glob.glob(os.path.expanduser('~/.config/*/NativeMessagingHosts/com.getwort.host.json')):
+              with open(path) as handle:
+                  manifest = json.load(handle)
+              manifest['path'] = '/tmp/getwort-host-wrapper.sh'
+              with open(path, 'w') as handle:
+                  json.dump(manifest, handle)
+              print('rewrote', path)
+          REWRITE
+          fi
           exit "$status"
 
       - name: Start the engine with a token the browser never sees
@@ -296,6 +327,12 @@ jobs:
           curl -sS -m 5 http://127.0.0.1:5178/api/health | tee -a e2e.log
           echo
           find "$HOME" "$RUNNER_TEMP" -name 'native-host.log' 2>/dev/null | tee -a e2e.log
+
+      - name: Did the browser execute the manifest's path at all?
+        if: always()
+        run: |
+          echo '--- what the browser executed ---'
+          cat /tmp/host-wrapper.log 2>/dev/null || echo 'the browser never ran the manifest path'
 
       - name: Load the extension in a real browser
         env:
@@ -361,6 +398,8 @@ jobs:
             cat ping.err 2>/dev/null || true
             echo '```'
             echo '```'
+            echo '--- what the browser executed ---'
+            cat /tmp/host-wrapper.log 2>/dev/null || echo 'the browser never ran the manifest path'
             for log in "$GETWORT_DATA_DIR/native-host.log" "$HOME/.config/GetWort/native-host.log"; do
               echo "--- $log"
               cat "$log" 2>/dev/null || echo "(missing)"
