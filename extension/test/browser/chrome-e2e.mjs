@@ -18,6 +18,8 @@
  *      is the evidence.
  *
  * Environment:
+ *   GETWORT_E2E_CHANNEL   Playwright channel to launch with (`chrome` = the
+ *                         installed Google Chrome; empty = bundled Chromium)
  *   GETWORT_ENGINE_PORT   port the engine listens on (default 5178)
  *   GETWORT_E2E_HEADFUL   1 = show the window (use `xvfb-run -a` on a runner)
  *   GETWORT_E2E_EVIDENCE  where to write the JSON result (default e2e.json)
@@ -41,6 +43,7 @@ const check = (name, ok, detail) => {
   if (!ok) throw new Error(name);
 };
 
+const channel = process.env.GETWORT_E2E_CHANNEL || undefined;
 const profile = mkdtempSync(join(tmpdir(), 'getwort-e2e-'));
 const manifestName = 'com.getwort.host.json';
 
@@ -52,11 +55,18 @@ const manifestName = 'com.getwort.host.json';
  * so the test does not depend on which convention this Chromium build uses. It
  * copies the *installed* file: a hand-written manifest here would test nothing.
  */
-const candidates = [
-  join(profile, 'NativeMessagingHosts'),
-  join(process.env.HOME || '', '.config', 'chromium', 'NativeMessagingHosts'),
-  join(process.env.HOME || '', '.config', 'google-chrome', 'NativeMessagingHosts'),
-];
+// On Linux a browser resolves the per-user manifest inside its profile, so the
+// installed one is copied there. Windows finds hosts through the registry, which
+// `getwort-host --install-native-host` already wrote, so there is nothing to copy:
+// pretending otherwise would hide a broken registration behind a copy.
+const candidates =
+  process.platform === 'linux'
+    ? [
+        join(profile, 'NativeMessagingHosts'),
+        join(process.env.HOME || '', '.config', 'chromium', 'NativeMessagingHosts'),
+        join(process.env.HOME || '', '.config', 'google-chrome', 'NativeMessagingHosts'),
+      ]
+    : [];
 let installedFrom = '';
 for (const dir of candidates) {
   const source = join(dir, manifestName);
@@ -72,6 +82,7 @@ if (installedFrom) {
     if (target !== installedFrom) copyFileSync(installedFrom, target);
   }
 }
+evidence.channel = channel || 'bundled chromium';
 evidence.hostManifest = {
   installedFrom,
   copies: candidates.map((dir) => ({ dir, exists: existsSync(join(dir, manifestName)) })),
@@ -79,6 +90,7 @@ evidence.hostManifest = {
 console.log(`host manifest: ${installedFrom || 'not found in any of ' + candidates.join(', ')}`);
 
 const context = await chromium.launchPersistentContext(profile, {
+  channel,
   headless: process.env.GETWORT_E2E_HEADFUL ? false : true,
   args: [
     `--disable-extensions-except=${extensionPath}`,

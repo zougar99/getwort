@@ -194,15 +194,23 @@ jobs:
           { echo '### Extension build or typecheck failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
-  browser-e2e:
-    name: Browser · Chrome loads the package and talks to the host
-    # Not "does it compile". This launches Chromium with the built package, waits
-    # for the MV3 service worker, and has that page open the native messaging pipe
-    # to a `getwort-host` binary built from this commit, which in turn talks to a
-    # real engine on 127.0.0.1 with a token the browser was never given. The
-    # difference between the proxied 200 and the direct 401 *is* the claim that the
-    # host authenticates.
-    runs-on: ubuntu-latest
+  windows-browser:
+    name: Browser · real Chrome loads the package and talks to the host
+    # Not "does it compile". A real Chrome, installed on the runner, loads the
+    # package this commit built, waits for the MV3 service worker, screenshots the
+    # popup, and opens the native messaging pipe to a `getwort-host` built from the
+    # same commit - which in turn talks to a real engine on loopback with a token
+    # the browser was never given. The distance between the proxied 200 and the
+    # direct 401 *is* the claim that the host authenticates.
+    #
+    # Windows, not Linux, and for a reason that cost a day: a Chromium started with
+    # `--user-data-dir` resolves native hosts inside that profile on Linux, and no
+    # placement of the manifest made the Playwright build execute it, while Firefox
+    # and Chrome on a normal desktop find `~/.config/<product>/NativeMessagingHosts`
+    # perfectly well. Windows finds hosts through the registry, which is the path
+    # this job's sibling proves by querying it, and Google Chrome is installed on
+    # the runner.
+    runs-on: windows-latest
     needs: extension
     steps:
       - uses: actions/checkout@v4
@@ -214,150 +222,75 @@ jobs:
       - run: npm ci
       - run: npm run build --workspace extension
       - name: Build the programs the browser will actually start
-        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | tee host-build.log
+        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath host-build.log
       - name: Register the host exactly as the installer does
-        # `install.log` is published either way: the first failing version of this
-        # step said nothing, because its only output went into a log nobody read.
+        shell: pwsh
         run: |
-          set -o pipefail
-          status=0
-          ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb > install.log 2>&1 || status=$?
-          cat install.log
-          ./target/release/getwort-host --doctor >> install.log 2>&1 || true
-          if [ "$status" -ne 0 ]; then exit "$status"; fi
-
-          HOST=/home/runner/work/getwort/getwort/target/release/getwort-host
-          MANIFEST="$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
-          echo "--- the manifest the host wrote ---" | tee -a install.log
-          cat "$MANIFEST" | tee -a install.log
-
-          # Which program does the browser really execute, and with what? The
-          # manifest points at a two-line wrapper that records its argv and
-          # environment and then `exec`s the host: identical behaviour, and the log
-          # answers "did the browser read this manifest at all" - which four runs
-          # could not.
-          cat > /tmp/getwort-host-wrapper.sh <<'WRAPPER'
-          #!/bin/bash
-          {
-            echo "wrapper pid=$$ at=$(date -Is)"
-            echo "  argv: $*"
-            echo "  GETWORT_DATA_DIR=${GETWORT_DATA_DIR-<unset>} HOME=$HOME"
-          } >> /tmp/host-wrapper.log 2>&1
-          exec /home/runner/work/getwort/getwort/target/release/getwort-host "$@"
-          WRAPPER
-          chmod +x /tmp/getwort-host-wrapper.sh
-
-          python3 - "$MANIFEST" <<'REWRITE'
-          import json, sys
-          with open(sys.argv[1]) as handle:
-              manifest = json.load(handle)
-          manifest['path'] = '/tmp/getwort-host-wrapper.sh'
-          with open('/tmp/manifest-with-wrapper.json', 'w') as handle:
-              json.dump(manifest, handle)
-          print('path:', manifest['path'])
-          REWRITE
-
-          # Every place a Chromium build might look. The user-level directories are
-          # named after the browser's own product string, which a Chrome-for-Testing
-          # build does not necessarily share; the system-wide ones need root, and
-          # GitHub's runners have it. Copying the *installed* manifest - never a
-          # hand-written one - is the point.
-          for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser microsoft-edge BraveSoftware/Brave-Browser; do
-            target="$HOME/.config/$product/NativeMessagingHosts"
-            mkdir -p "$target"
-            cp /tmp/manifest-with-wrapper.json "$target/com.getwort.host.json"
-          done
-          for system in /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts /etc/opt/edge/native-messaging-hosts; do
-            sudo mkdir -p "$system"
-            sudo cp /tmp/manifest-with-wrapper.json "$system/com.getwort.host.json"
-          done
-          echo "--- every manifest on this machine ---" | tee -a install.log
-          ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json 2>&1 | tee -a install.log
-          sudo ls -l /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts 2>&1 | tee -a install.log
-
+          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb *>&1 | Tee-Object -FilePath install.log
+          $manifest = Get-Content "$env:APPDATA\GetWort\com.getwort.host.json" -Raw
+          $manifest | Tee-Object -FilePath install.log -Append
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" *>&1 | Tee-Object -FilePath install.log -Append
+          if ($LASTEXITCODE -ne 0) { throw 'the host is not registered for Chrome' }
       - name: Start the engine with a token the browser never sees
+        shell: pwsh
         run: |
-          set -e
-          export GETWORT_DATA_DIR="$RUNNER_TEMP/getwort-data"
-          mkdir -p "$GETWORT_DATA_DIR"
-          GETWORT_PORT=5178 nohup ./target/release/getwort-server > engine.log 2>&1 &
-          for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:5178/api/health > /dev/null; then break; fi
-            sleep 0.5
-          done
-          curl -s http://127.0.0.1:5178/api/health; echo
-          curl -sf -X PATCH -H 'Content-Type: application/json' \
-            -d '{"apiToken":"e2e-token-from-ci"}' http://127.0.0.1:5178/api/settings > /dev/null
-          ls -l "$GETWORT_DATA_DIR/api_token"
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5178/api/state)
-          echo "direct /api/state without a token: HTTP $code"
-          test "$code" = "401"
+          $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:GETWORT_DATA_DIR = $data
+          $env:GETWORT_PORT = '5178'
+          Start-Process '.\target\release\getwort-server.exe' -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err" | Out-Null
+          $health = $null
+          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+            try { $health = Invoke-RestMethod 'http://127.0.0.1:5178/api/health' } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $health) { throw 'the engine never answered /api/health' }
+          Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5178/api/settings' -ContentType 'application/json' -Body '{"apiToken":"e2e-token-from-ci"}' | Out-Null
+          if (-not (Test-Path "$data\api_token")) { throw 'no token file was written' }
+          $code = try { (Invoke-WebRequest 'http://127.0.0.1:5178/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+          "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath install.log -Append
+          if ($code -ne 401) { throw "expected 401 without the token, got $code" }
+          # The host reads the same directory the engine wrote the token to.
+          "GETWORT_DATA_DIR=$data" | Out-File -FilePath "$env:GITHUB_ENV" -Append -Encoding utf8
       - name: The host answers when run the way a browser runs it
-        # Chromium launches the host with the caller's origin as an argument. This
-        # is the same call, by hand, so a failure here says so in seconds and in a
-        # log this project can read - instead of six minutes later as "Native host
-        # has exited" inside a browser. The frame is built by python rather than
-        # typed as escapes: the first attempt had a length prefix one byte short
-        # and the host, correctly, called it bad JSON.
+        shell: pwsh
         run: |
-          set -euo pipefail
-          python3 - <<'PY' > ping.req
-          import json, struct, sys
-          payload = json.dumps({"cmd": "ping"}).encode()
-          sys.stdout.buffer.write(struct.pack("<I", len(payload)) + payload)
-          PY
-          timeout 20 ./target/release/getwort-host \
-              chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/ \
-              < ping.req > ping.bin 2> ping.err || true
-          cat ping.err
-          echo "reply: $(tr -d '\0' < ping.bin | head -c 400)"
-          grep -q '"port"' ping.bin
-
-      - name: Playwright's Chromium
+          python -c "import json,struct,sys; p=json.dumps({'cmd':'ping'}).encode(); sys.stdout.buffer.write(struct.pack('<I', len(p)) + p)" > ping.req
+          $reply = Get-Content ping.req -Raw | & .\target\release\getwort-host.exe 'chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/'
+          $reply | Tee-Object -FilePath ping.log
+          if ($reply -notmatch '"port"') { throw 'the host did not answer a ping' }
+      - name: Playwright, driving the installed Chrome
+        shell: pwsh
         run: |
           npm install --no-save playwright@1.49.1
-          npx playwright install --with-deps chromium
-      - name: Is the engine still there, right before the browser starts?
-        run: |
-          set -euo pipefail
-          curl -sS -m 5 http://127.0.0.1:5178/api/health | tee -a e2e.log
-          echo
-          find "$HOME" "$RUNNER_TEMP" -name 'native-host.log' 2>/dev/null | tee -a e2e.log
-
-      - name: Did the browser execute the manifest's path at all?
-        if: always()
-        run: |
-          echo '--- what the browser executed ---'
-          cat /tmp/host-wrapper.log 2>/dev/null || echo 'the browser never ran the manifest path'
-
-      - name: Load the extension in a real browser
+          npx playwright install chromium
+      - name: Load the extension in the real Chrome
+        shell: pwsh
         env:
-          GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
           GETWORT_ENGINE_PORT: '5178'
-          # Chromium writes what it thinks of the host to its own stderr, which
-          # Playwright only forwards with this on. It is how "Native host has
-          # exited" gets a reason attached.
-          DEBUG: pw:browser
-          # A visible window under Xvfb: "headless extension loading works" is not
-          # the same claim as "a browser loads this package", and only one of them
-          # is what a user does.
-          GETWORT_E2E_HEADFUL: '1'
-        # Everything this step can say goes into e2e.log, including the preflight,
-        # because the job log lives in blob storage this project cannot always
-        # read. `set -o pipefail`, or `tee` decides the exit status and a failing
-        # test reports a green job - which is exactly what happened here once.
+          # `channel: chrome` is the Google Chrome on the runner, not the bundled
+          # Chromium: the registry registration, the profile and the launch path are
+          # the ones a Windows user has.
+          GETWORT_E2E_CHANNEL: 'chrome'
         run: |
-          set -o pipefail
-          {
-            echo "node $(node --version)"
-            echo "xvfb-run: $(command -v xvfb-run || echo MISSING)"
-            node -e "console.log('playwright:', require.resolve('playwright'))" 2>&1 || true
-            echo '--- where a host manifest could be ---'
-            ls -l "$HOME"/.config/*/NativeMessagingHosts/ 2>&1 || true
-            ls -l /etc/opt/chrome/native-messaging-hosts 2>&1 || true
-            echo "--- running ---"
-          } | tee e2e.log
-          xvfb-run -a node extension/test/browser/chrome-e2e.mjs 2>&1 | tee -a e2e.log
+          node extension/test/browser/chrome-e2e.mjs *>&1 | Tee-Object -FilePath e2e.log
+          exit $LASTEXITCODE
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Browser end-to-end — real Chrome, the built package, the real host' | Out-File -FilePath evidence.md -Encoding utf8
+          foreach ($file in 'extension/test/browser/e2e.json','e2e.log','install.log','ping.log','host-build.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file -Tail 120 | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -367,67 +300,12 @@ jobs:
             extension/test/browser/popup.png
             e2e.log
             install.log
-            ping.bin
-            ping.err
-            engine.log
+            ping.log
           if-no-files-found: warn
-      # The artifact needs a download, and blob storage is not reachable from
-      # everywhere. A comment is: same evidence, readable in a browser.
-      - name: Publish the evidence on the pull request
-        if: always() && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GETWORT_DATA_DIR: ${{ runner.temp }}/getwort-data
-        run: |
-          {
-            echo '### Browser end-to-end — the built package, a real Chromium, the real host'
-            echo
-            echo '```json'
-            cat extension/test/browser/e2e.json 2>/dev/null || echo '{}'
-            echo '```'
-            echo
-            echo '```'
-            cat install.log 2>/dev/null || true
-            echo '```'
-            echo '```'
-            echo "host reply, by hand: $(tr -d '\0' < ping.bin 2>/dev/null | head -c 400)"
-            cat ping.err 2>/dev/null || true
-            echo '```'
-            echo '```'
-            echo '--- what the browser executed ---'
-            cat /tmp/host-wrapper.log 2>/dev/null || echo 'the browser never ran the manifest path'
-            for log in "$GETWORT_DATA_DIR/native-host.log" "$HOME/.config/GetWort/native-host.log"; do
-              echo "--- $log"
-              cat "$log" 2>/dev/null || echo "(missing)"
-            done
-            echo '```'
-            echo '```'
-            tail -c 3000 engine.log 2>/dev/null || true
-            echo '```'
-            echo
-            echo '```'
-            tail -c 4000 e2e.log 2>/dev/null || true
-            echo '```'
-          } > evidence.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
-      - name: Explain the failure on the pull request
-        if: failure() && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          {
-            echo '### Browser end-to-end failed'
-            echo
-            echo '```'
-            tail -c 8000 e2e.log 2>/dev/null || true
-            echo '--- engine ---'
-            tail -c 4000 engine.log 2>/dev/null || true
-            echo '```'
-          } > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - name: Stop the engine
         if: always()
-        run: pkill -f getwort-server || true
+        shell: pwsh
+        run: Get-Process getwort-server -ErrorAction SilentlyContinue | Stop-Process -Force
 
   windows-runtime:
     name: Windows · registration, a real download, the token file
