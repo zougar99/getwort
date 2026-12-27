@@ -210,12 +210,14 @@ jobs:
     # `getwort-host --install-native-host` writes.
     #
     # Windows, not Linux, and for a reason that cost a day: a Chromium started with
-    # `--user-data-dir` resolves native hosts inside that profile on Linux, and no
-    # placement of the manifest made the Playwright build execute it, while Firefox
-    # and Chrome on a normal desktop find `~/.config/<product>/NativeMessagingHosts`
-    # perfectly well. Windows finds hosts through the registry, which is the path
-    # this job's sibling proves by querying it, and Google Chrome is installed on
-    # the runner.
+    # `--user-data-dir` resolves native hosts inside that profile on Linux, and with
+    # the manifest in six product directories *and* three system-wide ones *and* the
+    # profile itself, the Playwright build still reported "Native host has exited"
+    # without ever executing the manifest's `path` - a wrapper that logs its own argv
+    # never ran, while the extension's error did change from "not found" to "has
+    # exited", so something was read and it was not our file. Windows finds hosts
+    # through the registry, which is a path this branch proves by querying it three
+    # times: install here, runtime next door, uninstall after.
     runs-on: windows-latest
     needs: extension
     steps:

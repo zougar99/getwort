@@ -750,7 +750,8 @@ pages are held to `tsconfig.all.json`, which reports how many typing gaps remain
 (202 today, from 251) — a ratchet, per file, printed by CI on every run.
 
 The build is what is tested: `extension/test/run.mjs` builds first, then runs six
-suites (sniffer, capture, pairing, diagnose, i18n, compat — 24 cases), three of
+suites (sniffer 26, capture 57, pairing 24, diagnose 25, i18n 13, compat 24 — 169
+assertions, 0 failed), three of
 them against `dist/chrome/background.js` in a `vm` with a `chrome` stand-in. That
 proves the logic and not the packaging.
 

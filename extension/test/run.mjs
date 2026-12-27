@@ -24,14 +24,24 @@ if (!process.argv.includes('--no-build')) {
 
 const suites = ['sniffer', 'capture', 'pairing', 'diagnose', 'i18n', 'compat'];
 let failed = 0;
+// The assertions are counted here, not in each suite: a suite that printed its own
+// total ("24 passed") while the run as a whole made 169 assertions is how a
+// misquote gets into a pull request. Every `PASS` and `ok` line is one assertion.
+let assertions = 0;
 for (const suite of suites) {
   console.log(`\n=== ${suite} ===`);
   const run = spawnSync(process.execPath, [join(here, `${suite}.test.mjs`)], {
     cwd: root,
-    stdio: 'inherit',
+    encoding: 'utf8',
   });
-  if (run.status !== 0) failed += 1;
+  const output = `${run.stdout || ''}${run.stderr || ''}`;
+  process.stdout.write(output);
+  const passed = output.match(/^(?:PASS|ok) /gm) || [];
+  const broken = output.match(/^(?:FAIL|not ok) /gm) || [];
+  assertions += passed.length;
+  console.log(`${suite}: ${passed.length} assertions, ${broken.length} failed`);
+  if (run.status !== 0 || broken.length > 0) failed += 1;
 }
 
-console.log(`\n${suites.length - failed}/${suites.length} suites passed`);
+console.log(`\n${suites.length - failed}/${suites.length} suites, ${assertions} assertions, failed: ${failed}`);
 process.exit(failed === 0 ? 0 : 1);
