@@ -105,7 +105,34 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | Distribution | installer-registers-host, updater, 7 targets | 7 targets, host installed by CLI, no updater | gap is in *installation*, not in *building* |
 | GetWort-only strengths | — | local REST API, MCP, webhook, HF panel, learned per-host caps, `probe.rs` pre-flight | worth keeping; none of them exist in Prism |
 
-**Count:** 56 capabilities compared. GetWort is missing 7 outright (E11 FTP, M9 antivirus, M10 site extraction,
-D3 window state, D4 global shortcut, D13 announcements, X9 e2e) and has 4 that are implemented but
-not connected or blocked (M3 mux, M7 LAN, D5 update install, P2 host install-by-installer). The
-rest are present on both sides with different internals.
+**Count, as of the audit:** 56 capabilities compared. GetWort was missing 7 outright (E11 FTP, M9
+antivirus, M10 site extraction, D3 window state, D4 global shortcut, D13 announcements, X9 e2e) and
+had 4 that were implemented but not connected or blocked (M3 mux, M7 LAN, D5 update install, P2 host
+install-by-installer). The rest are present on both sides with different internals. **Two of the
+seven have since landed** — see the update at the end of this file; the code and its evidence are the
+record, not this paragraph.
+
+---
+
+## Update — 2026-12-27, after the audit
+
+Written down rather than silently edited, because a matrix that quietly changes is a matrix nobody
+can cite.
+
+| # | was | now, and where it is proven |
+| --- | --- | --- |
+| E11 FTP | MISSING | **still missing.** The blocker is unchanged: `ftp://user:pass@…` would put credentials into `state.json`, `/api/state`, the export and the logs |
+| M9 antivirus | MISSING | **IMP · CON · TST** — `50f67f1`, run `51988074324` |
+| M10 site extraction | MISSING | **still missing** (no extractor; `pilot.rs` pipelines are a different thing) |
+| D3 window state | MISSING | **still missing** |
+| D4 global shortcut | MISSING | **still missing** |
+| D13 announcements | MISSING | **still missing** |
+| X9 e2e harness | MISSING | **present, on two levels**: a real browser loads the built extension, starts the MV3 worker and talks to a real `getwort-host` (`Browser · a real browser loads the package and talks to the host`, run `52039730794`, 7 assertions); and the desktop's own bundle is mounted twice in jsdom — over IPC and against a shell that fails (`web/test/ipc.mjs`, 10 assertions) |
+| P1 native host | inside the server binary | `host/` is its own crate and `getwort-host` binary |
+| P2 host install | CLI only | CLI **and** an in-app repair route (`/api/native/{install,repair,uninstall}`, the "Browser integration" settings panel); the installer hook is still missing — that is the step a user can still miss |
+| P4 token | injected into the page for every request | **requests carry no token**: `api_request` → `getwort_engine::desktop::proxied_request` adds it in process. The **event stream still does** — `EventSource` cannot send a header, so `/api/events` appends `?token=` and the shell still injects one. Half done, and said so in `docs/architecture/DESKTOP-BRIDGE.md` |
+| M3 mux | IMP · not wired | **unchanged**: still zero call sites in `web/src` |
+| M7 LAN | IMP · BLK | **unchanged** (no TLS) |
+
+So the shortfall is now **5 outright missing** (E11, M10, D3, D4, D13), 4 partially done (M3, M7, D5,
+P2) and one capability that is done for requests and half done for the event stream (P4).

@@ -112,8 +112,13 @@ pub fn bootstrap_script(settings: &Settings, engine_base: &str) -> String {
     } else {
         String::new()
     };
+    // `__GETWORT_IPC__` tells the page the shell has the `api_request` command, so
+    // every `/api/...` call goes through IPC and the page never needs a token. The
+    // flag is written here, next to the command's home, rather than in the bundle:
+    // a bundle that assumed the command existed would white-screen in a shell that
+    // did not have it.
     format!(
-        "window.__GETWORT_ENGINE__ = {};\n{}",
+        "window.__GETWORT_ENGINE__ = {};\nwindow.__GETWORT_IPC__ = true;\n{}",
         js_string(&base),
         shell_init_script(settings)
     )
@@ -220,6 +225,123 @@ pub fn navigation_allowed(target: &str, engine_base: &str) -> bool {
     // `::1` likewise. A different *port* was already refused above.
     let loopback = |name: &str| matches!(name, "localhost" | "127.0.0.1" | "::1");
     loopback(&host) && loopback(&wanted.1)
+}
+
+// ------------------------------------------------------- the page's own requests
+//
+// The window used to reach its engine over HTTP, with the token injected into the
+// document so the engine would answer. That is one credential too many in one
+// place: the token had to be guarded against navigation because it lived in a page.
+// The shell now answers the page's `/api/...` calls itself ([`proxied_request`],
+// called from the Tauri `api_request` command) and adds the token in process, so
+// the page holds none.
+//
+// What this module owns is the *policy* of that pipe, and the policy is small on
+// purpose: loopback origins only, four methods, and a path that is a path. A shell
+// command that forwarded whatever it was given would be a proxy for any page that
+// could reach the IPC surface.
+
+/// What the window gets back from [`proxied_request`].
+///
+/// Shaped like the `Response` fields the page reads (`status`, `text()`), so
+/// `web/src/api.ts` keeps one error path for both transports.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ApiReply {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Send one of the window's requests to the engine, in process.
+///
+/// `base` is the origin the shell started the engine on; `token` is the engine's
+/// own bearer token, read from the settings the shell owns and never handed to the
+/// page. The engine's answer is returned verbatim — including a `401`, which is a
+/// fact the caller must be able to see rather than an error to hide.
+pub async fn proxied_request(
+    base: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<ApiReply, String> {
+    let origin = engine_origin(base)?;
+    let method = allowed_method(method)?;
+    check_path(path)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|error| format!("could not build an HTTP client: {error}"))?;
+
+    let url: reqwest::Url = format!("{origin}{path}")
+        .parse()
+        .map_err(|error| format!("refused path {path:?}: {error}"))?;
+    let mut request = client.request(method, url);
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        if !body.is_empty() {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string());
+        }
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("the engine did not answer: {error}"))?;
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("the engine's answer could not be read: {error}"))?;
+    Ok(ApiReply { status, body })
+}
+
+/// The origin this shell may proxy to: its own engine, on loopback, over `http`.
+fn engine_origin(base: &str) -> Result<String, String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if !loopback_http(trimmed) {
+        return Err(format!(
+            "the shell proxies only to its own loopback engine, not {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The four methods the interface uses. A proxy that forwarded any verb would let a
+/// page that reached the IPC surface send an `OPTIONS` or a `CONNECT` to the engine.
+fn allowed_method(method: &str) -> Result<reqwest::Method, String> {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "GET" => Ok(reqwest::Method::GET),
+        "POST" => Ok(reqwest::Method::POST),
+        "PATCH" => Ok(reqwest::Method::PATCH),
+        "DELETE" => Ok(reqwest::Method::DELETE),
+        other => Err(format!("the window may not send {other}")),
+    }
+}
+
+/// A path, not a URL: no scheme, no authority, no traversal, no header injection.
+fn check_path(path: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("refused path {path:?}: {why}"));
+    if path.is_empty() {
+        return bad("it is empty");
+    }
+    if !path.starts_with('/') {
+        return bad("it does not start with /");
+    }
+    if path.starts_with("//") || path.contains("://") {
+        return bad("it carries an authority");
+    }
+    if path.contains("..") {
+        return bad("it walks up the path");
+    }
+    if path.chars().any(|character| character.is_control() || character == ' ') {
+        return bad("it carries a control character or a space");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -412,5 +534,148 @@ mod tests {
         );
         assert_eq!(origin_of("nonsense"), None);
         assert_eq!(origin_of("http:///nohost"), None);
+    }
+
+    // ------------------------------------------------- the page's requests, end to end
+    //
+    // A real axum server on a real loopback port, and the same call the Tauri
+    // command makes. What this proves: the token the shell holds is the one that
+    // arrives, a wrong one is refused by the *engine* (401, not an exception the
+    // page cannot show), and the three refusals happen before a socket is opened.
+
+    /// A stub engine that answers 200 only to `authorization == expected`.
+    async fn stub_engine(expected: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new().route(
+            "/api/state",
+            get(move |headers: axum::http::HeaderMap| async move {
+                let seen = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if seen == expected {
+                    (
+                        axum::http::StatusCode::OK,
+                        format!("{{\"ok\":true,\"seen\":\"{seen}\"}}"),
+                    )
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, String::from("{}"))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("could not bind a loopback port for the stub engine");
+        let address = listener.local_addr().expect("no local address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn the_shell_sends_the_token_the_page_never_held() {
+        let (base, server) = stub_engine("Bearer shell-owned").await;
+        let reply = proxied_request(&base, "shell-owned", "GET", "/api/state", None)
+            .await
+            .expect("the stub engine is up");
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert!(
+            reply.body.contains("Bearer shell-owned"),
+            "the engine did not see the shell's token: {}",
+            reply.body
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stale_token_is_refused_by_the_engine_not_by_the_shell() {
+        let (base, server) = stub_engine("Bearer shell-owned").await;
+        let reply = proxied_request(&base, "stale", "GET", "/api/state", None)
+            .await
+            .expect("a 401 is an answer, not an error");
+        assert_eq!(reply.status, 401);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_token_means_no_authorization_header() {
+        let (base, server) = stub_engine("").await;
+        let reply = proxied_request(&base, "", "GET", "/api/state", None)
+            .await
+            .expect("the stub engine is up");
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_path_has_to_be_a_path() {
+        for bad in [
+            "http://evil.example/api/state",
+            "//evil.example/api/state",
+            "/api/../etc/passwd",
+            "api/state",
+            "/api/state\r\nHost: evil.example",
+            "/api/state att",
+            "",
+        ] {
+            let refused = proxied_request("http://127.0.0.1:9", "", "GET", bad, None).await;
+            let error = refused.expect_err(&format!("{bad:?} was forwarded"));
+            assert!(
+                error.contains("path"),
+                "{bad:?} was refused for the wrong reason: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_four_methods_the_interface_uses() {
+        for good in ["GET", "post", "Patch", "DELETE"] {
+            let sent = proxied_request("http://127.0.0.1:9", "", good, "/api/state", None).await;
+            let error = sent.expect_err("nothing is listening on port 9");
+            assert!(
+                !error.contains("may not send"),
+                "{good} was refused as a method: {error}"
+            );
+        }
+        for bad in ["OPTIONS", "TRACE", "CONNECT", "", "get /api/state"] {
+            let refused = proxied_request("http://127.0.0.1:9", "", bad, "/api/state", None).await;
+            let error = refused.expect_err("a refused method cannot be sent");
+            assert!(
+                error.contains("may not send"),
+                "{bad:?} was not refused as a method: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_origin_has_to_be_the_engines_own_loopback() {
+        for bad in [
+            "https://127.0.0.1:5178",
+            "http://10.0.0.5:5178",
+            "http://evil.example",
+            "not a url",
+            "",
+        ] {
+            let refused = proxied_request(bad, "", "GET", "/api/state", None).await;
+            let error = refused.expect_err(&format!("{bad:?} was proxied to"));
+            assert!(
+                error.contains("loopback"),
+                "{bad:?} was refused for the wrong reason: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shells_script_tells_the_page_which_transport_to_use() {
+        // The flag and the command ship together: `web/src/api.ts` uses IPC only
+        // when this is true, so a shell without `api_request` keeps the old path.
+        let script = bootstrap_script(&settings("token", "code"), "http://127.0.0.1:5178");
+        assert!(script.contains("window.__GETWORT_IPC__ = true"));
+        assert!(script.contains("window.__GETWORT_ENGINE__ = \"http://127.0.0.1:5178\""));
     }
 }

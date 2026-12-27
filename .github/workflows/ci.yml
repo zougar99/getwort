@@ -538,7 +538,18 @@ jobs:
       # server that speaks the engine's JSON shapes: it proves the app draws
       # itself and that all twelve settings sections render, not that Rust runs.
       - name: Mount the built bundle and open every settings section
-        run: node web/test/smoke.mjs
+        run: npm test --workspace web 2>&1 | tee ui.log
+      - name: Publish the evidence on the pull request
+        # `ipc.mjs` is the other half of the same claim: the *desktop* path makes no
+        # HTTP request and passes no token, and a shell that fails makes the page
+        # fall back instead of white-screening.
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          { echo '### UI · the bundle, mounted twice'; echo; echo '```'; cat ui.log 2>/dev/null; echo '```'; } > evidence.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
 
   release:
     name: Installers (${{ matrix.os }})

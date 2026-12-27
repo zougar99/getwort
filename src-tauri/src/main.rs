@@ -22,11 +22,43 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 /// two shapes cannot drift.
 struct ShellState(std::sync::Arc<getwort_engine::manager::Shared>);
 
+/// The origin this shell started the engine on.
+///
+/// The page used to learn it from an injected global and then `fetch` it itself,
+/// with the token in the header. It is kept here because the shell — not the page —
+/// is what sends the request now.
+struct EngineOrigin(String);
+
 #[tauri::command]
 fn pairing_secrets(
     state: tauri::State<'_, ShellState>,
 ) -> getwort_engine::desktop::ShellCredentials {
     getwort_engine::desktop::ShellCredentials::from_settings(&state.0.settings())
+}
+
+/// One request from the window, sent to the engine in process.
+///
+/// This is the whole of the desktop's API transport when `__GETWORT_IPC__` is set:
+/// the page asks for `/api/state`, the shell adds the engine's own token (which the
+/// page has never seen) and returns `{status, body}`. The policy — loopback only,
+/// four methods, a path that is a path — lives in
+/// `getwort_engine::desktop::proxied_request`, where the engine's test suite can
+/// reach it; this function is the four lines of glue that Tauri requires.
+///
+/// An `Err` here is the shell failing, not the engine answering. The page treats it
+/// as such (`web/src/api.ts`: status 0 means "fall back to HTTP"), so a shell
+/// command that panics cannot white-screen the app.
+#[tauri::command]
+async fn api_request(
+    state: tauri::State<'_, ShellState>,
+    origin: tauri::State<'_, EngineOrigin>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<getwort_engine::desktop::ApiReply, String> {
+    let token = state.0.settings().api_token;
+    getwort_engine::desktop::proxied_request(&origin.0, &token, &method, &path, body.as_deref())
+        .await
 }
 
 /// Milliseconds since the epoch, for log lines only.
@@ -200,7 +232,8 @@ fn main() {
 
     let app = tauri::Builder::default()
         .manage(ShellState(shared.clone()))
-        .invoke_handler(tauri::generate_handler![pairing_secrets])
+        .manage(EngineOrigin(url.clone()))
+        .invoke_handler(tauri::generate_handler![pairing_secrets, api_request])
         .setup(move |app| {
             // The init script is injected into every document this window loads,
             // so the window must never load anything but the app and the engine.

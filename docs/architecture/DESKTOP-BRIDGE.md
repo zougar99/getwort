@@ -172,3 +172,45 @@ UI's only way out is the engine's HTTP API, which the CSP limits to loopback.
 | the shell wires both | `src-tauri/src/main.rs` (`initialization_script`, `on_navigation`, `pairing_secrets`, `manage`) |
 | the UI tolerates absence | `web/src/desktop.ts`, web smoke tests |
 | runtime behaviour | **Blocked** — no display in this environment |
+
+## The API transport: `api_request`, and what is still HTTP
+
+The bridge used to carry a token *into* a page so the page could authenticate its
+own `fetch` calls. That is one credential in one document too many, and it is why
+the navigation guard exists. The transport moved instead:
+
+1. the shell injects `window.__GETWORT_IPC__ = true` next to the engine origin
+   (`bootstrap_script` in `engine/src/desktop.rs`);
+2. `web/src/api.ts` then sends every `/api/...` call through
+   `invoke('api_request', { method, path, body })` and builds **no headers at all**;
+3. the command (`src-tauri/src/main.rs`) hands that to
+   `getwort_engine::desktop::proxied_request`, which resolves the origin, adds the
+   engine's own token from the settings the shell owns, and returns
+   `{ status, body }` — a 401 stays a 401, because it is a fact the page has to show;
+4. the policy lives in the engine, where tests can reach it: loopback origins only,
+   `GET`/`POST`/`PATCH`/`DELETE` only, and a path that is a path — no scheme, no
+   authority, no `..`, no control characters.
+
+**Status 0 is the shell's own failure.** If `api_request` throws or the global has
+vanished, `web/src/ipc.ts` answers status 0, `api.ts` sets a session flag and falls
+back to HTTP — once, not once per request. That is what keeps a half-deployed shell
+from white-screening the app, and `web/test/ipc.mjs` runs both phases: over IPC (the
+fixture server must see nothing but the event stream, and no token may appear in
+the arguments) and against a shell that throws (the app must still draw its data,
+over HTTP).
+
+**Still HTTP, still carrying the token: the event stream.** `EventSource` cannot
+send a header, so `/api/events` appends `?token=` and the shell keeps injecting the
+token for it. Finishing that means the shell subscribing to the engine's events and
+re-emitting them as Tauri events the page subscribes to — a defined next step, not
+something this change claims. Until then the token is out of every *request* but
+still in the document.
+
+| Claim | Where |
+| --- | --- |
+| the page makes no HTTP request on the desktop path, and passes no token | `web/test/ipc.mjs` (7 assertions, run by `UI · renders`) |
+| a shell that throws falls back instead of white-screening | same file (3 assertions) |
+| the token the shell holds is the one that arrives; a stale one is 401 | `engine/src/desktop.rs` tests, `the_shell_sends_the_token_the_page_never_held` |
+| three refusals happen before a socket is opened | same file, `the_path_has_to_be_a_path`, `only_the_four_methods_the_interface_uses`, `the_origin_has_to_be_the_engines_own_loopback` |
+| the shell compiles and wires the command | `src-tauri/src/main.rs` (`api_request`, `generate_handler!`, `manage(EngineOrigin)`) — **compiled by CI, never run here** |
+| a real window using it | **Blocked** — no display in this environment |

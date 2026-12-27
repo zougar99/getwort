@@ -1,4 +1,5 @@
 import { engineBase, isDesktopShell, shellCredentialsNow } from './desktop';
+import { ipcAvailable, ipcRequest, type IpcMethod } from './ipc';
 import type {
   DailyReport,
   Download,
@@ -81,8 +82,37 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  const res = await fetch(engineBase() + path, {
+/**
+ * Where a request goes: through the shell when it advertises the command, and over
+ * loopback HTTP otherwise.
+ *
+ * The IPC branch deliberately builds no headers at all — the shell holds the token
+ * and adds it in process, so a request stops carrying a credential the page could
+ * leak. The HTTP branch is the browser tab, the Vite dev server and the smoke
+ * tests, unchanged. The event stream is still HTTP and still uses the injected
+ * token (`EventSource` cannot send a header); `docs/architecture/DESKTOP-BRIDGE.md`
+ * records that as the remaining half.
+ */
+/**
+ * Set once when the shell fails to proxy a request, and never cleared for the life
+ * of the page: a shell that cannot answer the first request will not answer the
+ * twentieth, and a per-request retry would double every call in a broken app.
+ */
+let ipcBroken = false;
+
+async function send(path: string, init?: RequestInit) {
+  if (ipcAvailable() && !ipcBroken) {
+    const method = (init?.method ?? 'GET').toUpperCase() as IpcMethod;
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    const reply = await ipcRequest(method, path, body);
+    // Status 0 is the shell's own failure (it vanished, or the command threw).
+    // Any other status is the engine's answer and is returned as it stands, so a
+    // 401 stays a 401 and keeps the error the user should read.
+    if (reply.status !== 0) return reply;
+    ipcBroken = true;
+    console.warn('[getwort] the desktop shell could not proxy a request; using HTTP instead');
+  }
+  return fetch(engineBase() + path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -90,6 +120,10 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
       ...(init?.headers ?? {}),
     },
   });
+}
+
+async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
+  const res = await send(path, init);
 
   if (res.status === 401 && retry) {
     if (inShell) {
