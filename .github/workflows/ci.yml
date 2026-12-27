@@ -252,12 +252,11 @@ jobs:
           # The host reads the same directory the engine wrote the token to.
           "GETWORT_DATA_DIR=$data" | Out-File -FilePath "$env:GITHUB_ENV" -Append -Encoding utf8
       - name: The host answers when run the way a browser runs it
-        shell: pwsh
-        run: |
-          python -c "import json,struct,sys; p=json.dumps({'cmd':'ping'}).encode(); sys.stdout.buffer.write(struct.pack('<I', len(p)) + p)" > ping.req
-          $reply = Get-Content ping.req -Raw | & .\target\release\getwort-host.exe 'chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/'
-          $reply | Tee-Object -FilePath ping.log
-          if ($reply -notmatch '"port"') { throw 'the host did not answer a ping' }
+        # Binary framing through a PowerShell pipeline is a trap (it is a text
+        # pipeline and appends a newline), so the frame is written by node, which
+        # also asserts on the reply. This is the step that says whether the host can
+        # start at all.
+        run: node extension/test/browser/host-ping.mjs 2>&1 | Tee-Object -FilePath ping.log
       - name: Playwright, driving the installed Chrome
         shell: pwsh
         run: |
