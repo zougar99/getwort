@@ -144,15 +144,16 @@ async function native(page, payload) {
   );
 }
 
-/** `GET /api/state` through the host, parsed. */
+/**
+ * `GET /api/state` through the host, parsed.
+ *
+ * The host hands `body` back already parsed when the engine answered JSON, so both
+ * shapes have to be accepted — the first version of this only took a string and
+ * every poll returned `null`, which looked exactly like a download that never moved.
+ */
 async function state(page) {
   const reply = await native(page, { cmd: 'request', method: 'GET', path: '/api/state' });
-  if (!reply || typeof reply.body !== 'string') return null;
-  try {
-    return JSON.parse(reply.body);
-  } catch {
-    return null;
-  }
+  return asObject(reply?.body);
 }
 
 /** The host answers `body` parsed when it can, as a string when it cannot. */
@@ -218,7 +219,7 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     check('the engine returned an id for it', typeof id === 'string' && id.length > 0, String(id));
 
     // 2 — it completes, on its own.
-    const done = await waitFor(page, (entry) => entry.id === id && entry.status !== 'downloading' && entry.status !== 'queued', 120_000, 'completion');
+    const done = await waitFor(page, (entry) => entry.id === id && !['downloading', 'queued'].includes(entry.status), 120_000, 'completion');
     evidence.completed = done?.__timeout ? done : { id: done.id, status: done.status, size: done.size, downloaded: done.downloaded, verified: done.verified };
     check('the download completed', done?.status === 'completed', `${done?.status ?? 'timeout'} ${done?.error ?? done?.__last ?? ''}`);
 
