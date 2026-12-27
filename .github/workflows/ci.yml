@@ -219,7 +219,9 @@ jobs:
             echo
             echo 'Firefox lint (`web-ext lint`):'
             echo '```'
-            grep -iE 'validation summary|^ *[0-9]+ (errors?|warnings?|notices?)' build.log | tail -6 || echo '(no lint output)'
+            grep -iE -A3 'validation summary' build.log | tail -5 || echo '(no lint output)'
+            echo
+            grep 'untyped-page errors remaining' build.log | tail -1 || true
             echo '```'
           } > evidence.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
