@@ -745,8 +745,8 @@ fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
         "the new copy, whole: not the old bytes with the new tail stitched on"
     );
 
-    let stale = fixture
-        .hits()
+    let hits = fixture.hits();
+    let stale = hits
         .iter()
         .find(|hit| hit.status == 200 && hit.if_range.as_deref() == Some(ETAG_V1));
     assert!(
