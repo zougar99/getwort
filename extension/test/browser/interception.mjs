@@ -26,7 +26,7 @@ import { createServer } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { state, waitFor } from './download-workflow.mjs';
+import { engineState as state, waitForRow as waitFor } from './download-workflow.mjs';
 
 const TAKE_SIZE = 384 * 1024;
 const COOKIE_NAME = 'getwort-session';
