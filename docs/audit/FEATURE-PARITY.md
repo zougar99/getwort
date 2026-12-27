@@ -134,6 +134,10 @@ can cite.
 | M3 mux | IMP · not wired | **unchanged**: still zero call sites in `web/src` |
 | M7 LAN | IMP · BLK | **unchanged** (no TLS) |
 
+**The browser workflow is runtime-verified too** (run `52054227724`, `Browser · a real browser loads the package and talks to the host`, 22 assertions): from an extension page, through `connectNative`, an add with a SHA-256 lands a 3 MiB file on disk, the engine reports `verified: true`, the test hashes the same file with `node:crypto`, a wrong checksum fails with "Checksum mismatch — expected … got …", a second identical link is refused once `duplicateCheck` is on, and pause → resume → cancel work on a transfer that is genuinely moving. That run also found a real bug: the host quoted a body the caller had already serialised, so every such add was a `400` with `"[object Object]"` for an explanation.
+
+What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, and the "hand it back to the browser when GetWort fails" path.
+
 **The desktop itself is now runtime-verified** (run `52047291575`, `Desktop · the real window, driven`): the Tauri shell starts on a Windows runner, its WebView2 is driven over CDP, the bundle renders, `__GETWORT_IPC__` is true, the document holds no token, a download added through the shell's transport answers 200, the interface updates from an event, and the file lands on disk. What remains runtime-unverified about the desktop is the tray menu, notification banners and high-DPI layout.
 
 So the shortfall is now **5 outright missing** (E11, M10, D3, D4, D13), 4 partially done (M3, M7, D5,
