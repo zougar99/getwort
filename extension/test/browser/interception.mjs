@@ -179,7 +179,9 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
   // `chrome.downloads` live: an extension *page* only gets `chrome.runtime` in the
   // world Playwright evaluates in, so the first version of this test read `null`
   // from both APIs and two assertions passed by measuring nothing.
-  const api = worker && !worker.isClosed() ? worker : null;
+  // No `isClosed()`: Playwright's handle for a worker is not the worker, and asking
+  // it whether it is closed threw a TypeError before a single assertion ran.
+  const api = worker || null;
   evidence.interceptionContext = api ? 'the MV3 service worker' : 'no worker: page fallback';
   const fixture = await startFixture();
   evidence.interception = { base: fixture.base, bytes: TAKE_SIZE };
