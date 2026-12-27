@@ -26,7 +26,7 @@ import { createServer } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { engineState as state, waitForRow as waitFor } from './download-workflow.mjs';
+import { engineState as state, native, waitForRow as waitFor } from './download-workflow.mjs';
 
 const TAKE_SIZE = 384 * 1024;
 const COOKIE_NAME = 'getwort-session';
@@ -131,8 +131,8 @@ async function startFixture() {
  * its own: the job hangs for as long as the runner allows instead of failing with
  * a reason. The first run of this file did exactly that.
  */
-async function browserDownloads(page, needle) {
-  return page.evaluate(
+async function browserDownloads(target, needle) {
+  return target.evaluate(
     (text) =>
       new Promise((resolve) => {
         const finish = (value) => resolve(value);
@@ -153,8 +153,8 @@ async function browserDownloads(page, needle) {
   );
 }
 
-async function lastDecision(page) {
-  return page.evaluate(
+async function lastDecision(target) {
+  return target.evaluate(
     () =>
       new Promise((resolve) => {
         const finish = (value) => resolve(value);
@@ -174,7 +174,13 @@ async function lastDecision(page) {
  * extension learns it from `/api/health` at startup — a setting changed afterwards
  * would test the extension's caching, not the hand-over.
  */
-export async function runInterceptionWorkflow({ context, page, dir, check, evidence }) {
+export async function runInterceptionWorkflow({ context, worker, page, dir, check, evidence }) {
+  // The service worker, not the popup page, is where `chrome.storage` and
+  // `chrome.downloads` live: an extension *page* only gets `chrome.runtime` in the
+  // world Playwright evaluates in, so the first version of this test read `null`
+  // from both APIs and two assertions passed by measuring nothing.
+  const api = worker && !worker.isClosed() ? worker : null;
+  evidence.interceptionContext = api ? 'the MV3 service worker' : 'no worker: page fallback';
   const fixture = await startFixture();
   evidence.interception = { base: fixture.base, bytes: TAKE_SIZE };
   const results = [];
@@ -237,7 +243,8 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
     // 2 — the browser's own copy was cancelled, which is the half a log line cannot
     // show: `dropBrowserCopy` cancels and then erases the item, so "absent" and
     // "interrupted" are both evidence and "complete" is the failure.
-    const copies = await browserDownloads(page, '/file.bin');
+    record("the test can read the browser's own records", Boolean(api), evidence.interceptionContext);
+    const copies = await browserDownloads(api ?? page, '/file.bin');
     const states = copies.map((item) => `${item.state}${item.error ? `(${item.error})` : ''}`);
     record(
       'the browser kept no copy of a file it handed over',
@@ -246,7 +253,7 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
     );
     record('no fallback copy had to be cancelled by the test', browserCopies.length === 0, JSON.stringify(browserCopies));
 
-    const decision = await lastDecision(page);
+    const decision = await lastDecision(api ?? page);
     evidence.interception.decision = decision;
     record(
       'the extension recorded the hand-over',
@@ -290,7 +297,7 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
     const before = (await state(page))?.downloads?.length ?? 0;
     await tab.evaluate(() => document.getElementById('handback').click());
     const browserCopy = await waitUntil(async () => {
-      const items = await browserDownloads(page, '/gone.bin');
+      const items = await browserDownloads(api ?? page, '/gone.bin');
       return items.some((item) => item.state === 'complete') ? items : null;
     }, 60_000);
     evidence.interception.handback = (browserCopy || []).map((item) => ({ state: item.state, bytes: item.bytesReceived, error: item.error }));
@@ -303,7 +310,7 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
     const after = (await state(page))?.downloads?.length ?? 0;
     record('and the engine did not take a row for it', after === before, `${before} → ${after} downloads`);
 
-    const handbackDecision = await lastDecision(page);
+    const handbackDecision = await lastDecision(api ?? page);
     evidence.interception.handbackDecision = handbackDecision;
     record(
       'the extension said why it left the download alone',
@@ -313,12 +320,37 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
 
     await tab.close().catch(() => {});
   } finally {
+    // What the fixture saw, in full: a missing request is as much evidence as a
+    // wrong one, and the next failure should not need another eleven-minute run
+    // to discover that nobody fetched a URL at all.
+    evidence.interception.fixtureLog = fixture.requests.map((entry) => ({
+      path: entry.path,
+      method: entry.method,
+      status: entry.status ?? null,
+      fromEngine: /getwort/i.test(entry.userAgent),
+      referer: entry.referer,
+      cookie: entry.cookie,
+      bytes: entry.bytes,
+    }));
+    try {
+      evidence.interception.engineLogs = await nativeLogs(page);
+    } catch {
+      evidence.interception.engineLogs = null;
+    }
     await fixture.close().catch(() => {});
   }
 
   if (failed.length) {
     throw new Error(failed.join('; '));
   }
+}
+
+/** The engine's own recent log lines, through the host. */
+async function nativeLogs(page) {
+  const reply = await native(page, { cmd: 'request', method: 'GET', path: '/api/logs' });
+  const body = reply?.body;
+  const text = typeof body === 'string' ? body : JSON.stringify(body ?? null);
+  return text.slice(-2500);
 }
 
 async function waitUntil(check, timeoutMs) {

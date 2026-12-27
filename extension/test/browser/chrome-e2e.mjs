@@ -249,7 +249,7 @@ try {
     // Bounded, because a promise that never settles is not a test: the first run of
     // this workflow hung the job for as long as the runner allowed.
     await Promise.race([
-      runInterceptionWorkflow({ context, page, dir: downloadDir, check, evidence }),
+      runInterceptionWorkflow({ context, worker, page, dir: downloadDir, check, evidence }),
       new Promise((_, fail) => setTimeout(() => fail(new Error('the interception workflow did not finish in 8 minutes')), 480_000)),
     ]);
   }

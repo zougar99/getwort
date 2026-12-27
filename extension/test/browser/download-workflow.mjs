@@ -264,7 +264,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 // The helpers the interception workflow needs are the ones this file already has:
 // one host pipe, one state poller, one definition of "wait for the engine".
-export { state as engineState, waitFor as waitForRow };
+export { native, state as engineState, waitFor as waitForRow };
 
 /**
  * Run the workflow. `check(name, ok, detail)` throws on failure, so the first
