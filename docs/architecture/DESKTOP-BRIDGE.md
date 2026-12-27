@@ -171,7 +171,7 @@ UI's only way out is the engine's HTTP API, which the CSP limits to loopback.
 | navigation decision table | same file, `every_other_page_is_refused`, `the_window_may_load_only_the_engine` |
 | the shell wires both | `src-tauri/src/main.rs` (`initialization_script`, `on_navigation`, `pairing_secrets`, `manage`) |
 | the UI tolerates absence | `web/src/desktop.ts`, web smoke tests |
-| runtime behaviour | **Blocked** — no display in this environment |
+| runtime behaviour | `Desktop · the real window, driven` — the window, the transport, the events and the file, driven over WebView2's DevTools protocol in CI |
 
 ## The API transport: `api_request`, and what is still HTTP
 
@@ -228,5 +228,6 @@ better than leaking.
 | a frame reaches the shell as the browser would have seen it, and a keep-alive is not an event | same file, `the_shell_is_handed_the_same_frames_a_browser_would_see`, `a_keep_alive_is_not_an_event` |
 | the token the shell holds is the one that arrives; a stale one is 401 | `engine/src/desktop.rs` tests, `the_shell_sends_the_token_the_page_never_held` |
 | three refusals happen before a socket is opened | same file, `the_path_has_to_be_a_path`, `only_the_four_methods_the_interface_uses`, `the_origin_has_to_be_the_engines_own_loopback` |
-| the shell compiles and wires the command | `src-tauri/src/main.rs` (`api_request`, `generate_handler!`, `manage(EngineOrigin)`) — **compiled by CI, never run here** |
-| a real window using it | **Blocked** — no display in this environment |
+| the shell compiles and wires the command | `src-tauri/src/main.rs` (`api_request`, `generate_handler!`, `manage(EngineOrigin)`) |
+| **a real window using it** | `Desktop · the real window, driven` (run `52047291575`): the window loads the bundle, `window.__GETWORT_IPC__` is true, `window.__GETWORT_SHELL__` has keys `pairingCode, pairingExpiresAt, shell` and **no `apiToken`**, a download added through `api_request` answers 200, the row appears **because an event arrived**, and the file is on disk — 7 assertions, plus `desktop-window.png`, `desktop-after.png` and a screenshot of the desktop |
+| the tray menu, a notification banner, high DPI | **still Blocked** — the CDP window is a window; the tray is not |

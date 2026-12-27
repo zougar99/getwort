@@ -134,5 +134,7 @@ can cite.
 | M3 mux | IMP · not wired | **unchanged**: still zero call sites in `web/src` |
 | M7 LAN | IMP · BLK | **unchanged** (no TLS) |
 
+**The desktop itself is now runtime-verified** (run `52047291575`, `Desktop · the real window, driven`): the Tauri shell starts on a Windows runner, its WebView2 is driven over CDP, the bundle renders, `__GETWORT_IPC__` is true, the document holds no token, a download added through the shell's transport answers 200, the interface updates from an event, and the file lands on disk. What remains runtime-unverified about the desktop is the tray menu, notification banners and high-DPI layout.
+
 So the shortfall is now **5 outright missing** (E11, M10, D3, D4, D13), 4 partially done (M3, M7, D5,
 P2) and one capability that is done for requests and half done for the event stream (P4).
