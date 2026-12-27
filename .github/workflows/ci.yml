@@ -231,48 +231,52 @@ jobs:
           $manifest | Tee-Object -FilePath install.log -Append
           reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" *>&1 | Tee-Object -FilePath install.log -Append
           if ($LASTEXITCODE -ne 0) { throw 'the host is not registered for Chrome' }
-      - name: Start the engine with a token the browser never sees
-        shell: pwsh
-        run: |
-          $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
-          New-Item -ItemType Directory -Force -Path $data | Out-Null
-          $env:GETWORT_DATA_DIR = $data
-          $env:GETWORT_PORT = '5178'
-          Start-Process '.\target\release\getwort-server.exe' -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err" | Out-Null
-          $health = $null
-          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
-            try { $health = Invoke-RestMethod 'http://127.0.0.1:5178/api/health' } catch { Start-Sleep -Milliseconds 500 }
-          }
-          if (-not $health) { throw 'the engine never answered /api/health' }
-          Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5178/api/settings' -ContentType 'application/json' -Body '{"apiToken":"e2e-token-from-ci"}' | Out-Null
-          if (-not (Test-Path "$data\api_token")) { throw 'no token file was written' }
-          $code = try { (Invoke-WebRequest 'http://127.0.0.1:5178/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
-          "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath install.log -Append
-          if ($code -ne 401) { throw "expected 401 without the token, got $code" }
-          # The host reads the same directory the engine wrote the token to.
-          "GETWORT_DATA_DIR=$data" | Out-File -FilePath "$env:GITHUB_ENV" -Append -Encoding utf8
-      - name: The host answers when run the way a browser runs it
-        # Binary framing through a PowerShell pipeline is a trap (it is a text
-        # pipeline and appends a newline), so the frame is written by node, which
-        # also asserts on the reply. This is the step that says whether the host can
-        # start at all.
-        run: node extension/test/browser/host-ping.mjs 2>&1 | Tee-Object -FilePath ping.log
       - name: Playwright, driving the installed Chrome
         shell: pwsh
         run: |
           npm install --no-save playwright@1.49.1
           npx playwright install chromium
-      - name: Load the extension in the real Chrome
+      # Everything that needs the engine alive is one step. On Windows a process
+      # started with `Start-Process` in one step is gone when that step ends - the
+      # by-hand ping spent 15 s timing out against nothing, which is what the first
+      # version of this job did.
+      - name: Engine up, host pinged by hand, then the real Chrome
         shell: pwsh
         env:
           GETWORT_ENGINE_PORT: '5178'
-          # `channel: chrome` is the Google Chrome on the runner, not the bundled
-          # Chromium: the registry registration, the profile and the launch path are
-          # the ones a Windows user has.
           GETWORT_E2E_CHANNEL: 'chrome'
         run: |
-          node extension/test/browser/chrome-e2e.mjs *>&1 | Tee-Object -FilePath e2e.log
-          exit $LASTEXITCODE
+          $ErrorActionPreference = 'Continue'
+          $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $env:GETWORT_DATA_DIR = $data
+          $env:GETWORT_PORT = '5178'
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err"
+          try {
+            $health = $null
+            for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+              try { $health = Invoke-RestMethod 'http://127.0.0.1:5178/api/health' } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $health) { throw 'the engine never answered /api/health' }
+            "engine up: $($health | ConvertTo-Json -Compress)" | Tee-Object -FilePath runtime.log
+            Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5178/api/settings' -ContentType 'application/json' -Body '{"apiToken":"e2e-token-from-ci"}' | Out-Null
+            if (-not (Test-Path "$data\api_token")) { throw 'no token file was written' }
+            $code = try { (Invoke-WebRequest 'http://127.0.0.1:5178/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+            "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath runtime.log -Append
+            if ($code -ne 401) { throw "expected 401 without the token, got $code" }
+
+            "--- the host, by hand, with a browser's argv ---" | Tee-Object -FilePath runtime.log -Append
+            node extension/test/browser/host-ping.mjs 2>&1 | Tee-Object -FilePath ping.log
+            if ($LASTEXITCODE -ne 0) { throw 'the host did not answer a ping' }
+
+            "--- the extension in the real Chrome ---" | Tee-Object -FilePath runtime.log -Append
+            node extension/test/browser/chrome-e2e.mjs 2>&1 | Tee-Object -FilePath e2e.log
+            $status = $LASTEXITCODE
+            "e2e exit: $status" | Tee-Object -FilePath runtime.log -Append
+            exit $status
+          } finally {
+            Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
+          }
       - name: Publish the evidence on the pull request
         if: always() && github.event_name == 'pull_request'
         shell: pwsh
@@ -280,7 +284,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           '### Browser end-to-end — real Chrome, the built package, the real host' | Out-File -FilePath evidence.md -Encoding utf8
-          foreach ($file in 'extension/test/browser/e2e.json','e2e.log','install.log','ping.log','host-build.log') {
+          foreach ($file in 'extension/test/browser/e2e.json','e2e.log','runtime.log','install.log','ping.log') {
             if (Test-Path $file) {
               Add-Content -Path evidence.md -Value ''
               Add-Content -Path evidence.md -Value ('**' + $file + '**')
@@ -301,7 +305,7 @@ jobs:
             install.log
             ping.log
           if-no-files-found: warn
-      - name: Stop the engine
+      - name: Stop any engine that survived
         if: always()
         shell: pwsh
         run: Get-Process getwort-server -ErrorAction SilentlyContinue | Stop-Process -Force
