@@ -95,6 +95,10 @@ function buildServer() {
       '/slow.bin': slow,
       '/plain.bin': plain,
       '/segmented.bin': segmented,
+      // The same bytes under another name: the checksum-mismatch download needs its
+      // own file name, or its `.part` file and the cancelled download's would be the
+      // same file and the cancellation assertion could not tell them apart.
+      '/broken.bin': slow,
     };
     const body = bodies[path];
     if (!body) {
@@ -143,7 +147,7 @@ function buildServer() {
 
     // Throttled routes: slow by design, so an action (or a second connection) has a
     // window to happen while the body is still being written.
-    const throttled = path === '/slow.bin' || path === '/segmented.bin';
+    const throttled = path === '/slow.bin' || path === '/segmented.bin' || path === '/broken.bin';
     if (!throttled) {
       res.end(slice);
       return;
@@ -361,7 +365,7 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       method: 'POST',
       path: '/api/downloads',
       body: JSON.stringify({
-        url: `${fixture.base}/slow.bin`,
+        url: `${fixture.base}/broken.bin`,
         dir,
         connections: 1,
         start: true,
@@ -496,9 +500,11 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     const stillThere = afterCancel?.downloads?.some((entry) => entry.id === firstId);
     // The manager removes the `.part` file 300 ms after a cancel, on purpose: a
     // cancelled download must not leave a half file in the user's folder.
-    const leftovers = existsSync(dir)
-      ? readdirSync(dir).filter((name) => name.startsWith('slow') && name.endsWith('.part'))
-      : [];
+    // The cancelled download's own partial file, by name. A *failed* download keeps
+    // its `.part` on purpose — that is what retry resumes from — so a blanket "no
+    // `.part` files" assertion would be wrong for the wrong reason.
+    const cancelledPart = join(dir, 'slow.bin.getwort.part');
+    const leftovers = existsSync(cancelledPart) ? ['slow.bin.getwort.part'] : [];
     evidence.cancel = { status: Number(canceled?.status), stillThere, leftovers };
     check('cancel removes it from the list', stillThere === false, `still listed: ${stillThere}`);
     check('cancel leaves no partial file behind', leftovers.length === 0, `left behind: ${leftovers.join(', ')}`);
