@@ -33,7 +33,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          # The failure first. A fifty-kilobyte tail can bury a one-line panic under
+          # the output of two hundred passing tests, and a comment that leads with
+          # noise gets diagnosed as the wrong failure.
+          {
+            echo '### Engine · cargo test failed'; echo
+            echo 'The failure lines:'; echo '```'
+            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|left:|right:' build.log 2>/dev/null | tail -n 40
+            echo '```'; echo
+            echo '<details><summary>the end of build.log</summary>'; echo; echo '```'
+            tail -c 30000 build.log 2>/dev/null
+            echo '```'; echo '</details>'
+          } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       # Job logs live behind storage this repository's own tooling cannot always
       # read, so the one thing that proves the tests actually ran - their names -

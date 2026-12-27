@@ -18,8 +18,9 @@
 //!   back maximised whatever the numbers say.
 //!
 //! So [`sanitise`] takes what was written down and the screen it will land on, and
-//! returns a rectangle that is at least partly on that screen and at least the
-//! minimum size. Everything else is preserved, because preserving it is the feature.
+//! returns a rectangle that is **entirely** on that screen whenever it fits there,
+//! and at least the minimum size. Everything else is preserved, because preserving
+//! it is the feature.
 
 use std::path::{Path, PathBuf};
 
@@ -74,22 +75,17 @@ pub fn sanitise(saved: Option<WindowState>, screen: (i32, i32, u32, u32)) -> Win
         return WindowState::centred(screen);
     };
     let (sx, sy, sw, sh) = screen;
-    let screen_right = sx + sw as i32;
-    let screen_bottom = sy + sh as i32;
 
     // Size first: it decides how much of the window could be visible at all.
     let width = saved.width.max(MIN_WIDTH).min(sw.max(MIN_WIDTH));
     let height = saved.height.max(MIN_HEIGHT).min(sh.max(MIN_HEIGHT));
 
-    // Then position, clamped so that at least `VISIBLE_MARGIN` of the window is on
-    // the screen — on the top and left edges the whole window may hang off, as long
-    // as the title bar is reachable.
-    let min_x = sx - width as i32 + VISIBLE_MARGIN;
-    let max_x = screen_right - VISIBLE_MARGIN;
-    let min_y = sy;
-    let max_y = screen_bottom - VISIBLE_MARGIN;
-    let x = saved.x.clamp(min_x.min(max_x), max_x.max(min_x));
-    let y = saved.y.clamp(min_y.min(max_y), max_y.max(min_y));
+    // Then position. A window that fits is put back *whole*: the monitor it was on
+    // yesterday may be gone, and a window held on by its last hundred pixels is on
+    // screen in the audit sense only - the close button is not under the pointer,
+    // and the drag bar is not where the user last left it.
+    let x = place(saved.x, width, sx, sw);
+    let y = place(saved.y, height, sy, sh);
 
     WindowState {
         x,
@@ -98,6 +94,25 @@ pub fn sanitise(saved: Option<WindowState>, screen: (i32, i32, u32, u32)) -> Win
         height,
         maximized: saved.maximized,
     }
+}
+
+/// Where a window of `size` belongs along one axis, when it wants to be at `pos`
+/// on the screen stretch that starts at `origin` and is `extent` long.
+///
+/// Fits means "on screen, all of it". Only a screen smaller than the minimum window
+/// (a 800x600 remote session) takes the other branch, and there the window keeps a
+/// `VISIBLE_MARGIN`-sized strip on the far edge so the title bar stays grabbable.
+fn place(pos: i32, size: u32, origin: i32, extent: u32) -> i32 {
+    let (size, extent) = (size as i32, extent as i32);
+    let end = origin + extent;
+    let (low, high) = if size <= extent {
+        (origin, end - size)
+    } else {
+        (origin - size + VISIBLE_MARGIN, end - VISIBLE_MARGIN)
+    };
+    // A window larger than the screen in the other axis can invert these; a clamp
+    // with its bounds the right way round never panics.
+    pos.clamp(low.min(high), low.max(high))
 }
 
 /// Where the shell keeps it: next to the engine's own files, not in a registry key.
@@ -153,26 +168,34 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_would_land_on_a_removed_monitor_is_pulled_back() {
+    fn a_window_that_would_land_on_a_removed_monitor_comes_back_whole() {
         // The second monitor was at x = 3000 yesterday and is not there today.
         let saved = state(3200, 200, 1200, 800);
         let window = sanitise(Some(saved), SCREEN);
-        assert!(
-            window.x + window.width as i32 - VISIBLE_MARGIN <= 1920,
-            "the window must be reachable: {window:?}"
-        );
-        assert!(window.x >= -1200 + VISIBLE_MARGIN, "and not pushed off the left");
+        // Not "mostly visible". A window that fits on the screen is put back
+        // entirely, because a window held on by its final hundred pixels has lost
+        // its close button and its remembered position, which is the whole feature.
+        assert_eq!(window.x, 1920 - 1200, "{window:?}");
+        assert_eq!(window.y, 200, "{window:?}");
+        assert_eq!((window.width, window.height), (1200, 800));
     }
 
     #[test]
-    fn a_saved_position_entirely_off_the_screen_keeps_a_grabbable_strip() {
-        for saved in [state(9000, 9000, 1200, 800), state(-9000, -9000, 1200, 800)] {
-            let window = sanitise(Some(saved), SCREEN);
-            let visible_x = (window.x + window.width as i32).min(1920) - window.x.max(0);
-            let visible_y = (window.y + window.height as i32).min(1080) - window.y.max(0);
-            assert!(visible_x >= VISIBLE_MARGIN, "horizontal: {window:?}");
-            assert!(visible_y >= VISIBLE_MARGIN, "vertical: {window:?}");
-        }
+    fn a_saved_position_entirely_off_the_screen_comes_back_in_full() {
+        let off_right = sanitise(Some(state(9000, 9000, 1200, 800)), SCREEN);
+        assert_eq!((off_right.x, off_right.y), (720, 280), "pulled to the corner it fits in");
+        let off_left = sanitise(Some(state(-9000, -9000, 1200, 800)), SCREEN);
+        assert_eq!((off_left.x, off_left.y), (0, 0), "and to the other one");
+    }
+
+    #[test]
+    fn a_screen_too_small_for_the_minimum_keeps_a_grabbable_strip() {
+        // 800x600 remote sessions are real, and the minimum window does not fit in
+        // one: the far edge must stay reachable instead.
+        let window = sanitise(Some(state(400, 300, 1200, 800)), (0, 0, 800, 600));
+        assert!(window.width > 800, "the minimum is what it is: {window:?}");
+        assert!(window.x + window.width as i32 >= 800 - VISIBLE_MARGIN, "{window:?}");
+        assert!(window.x <= 800 - VISIBLE_MARGIN, "{window:?}");
     }
 
     #[test]
