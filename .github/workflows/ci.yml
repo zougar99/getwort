@@ -250,6 +250,9 @@ jobs:
         shell: pwsh
         env:
           GETWORT_ENGINE_PORT: '5178'
+          # Headful: an extension that is loaded into a headless context is a
+          # different code path inside Chromium, and the runner has a desktop.
+          GETWORT_E2E_HEADFUL: '1'
         run: |
           $ErrorActionPreference = 'Continue'
           $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'

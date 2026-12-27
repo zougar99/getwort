@@ -101,20 +101,31 @@ const context = await chromium.launchPersistentContext(profile, {
 });
 
 try {
-  let [worker] = context.serviceWorkers();
-  if (!worker) worker = await context.waitForEvent('serviceworker', { timeout: 30_000 });
-  const id = new URL(worker.url()).host;
-  evidence.extensionId = id;
-  check('the MV3 service worker runs', Boolean(worker.url().endsWith('/background.js')), worker.url());
-  check('the extension id is the one the manifest key derives', id === expectedId, id);
+  // A fresh profile may start the MV3 worker lazily, so its absence is recorded
+  // rather than asserted: the popup page below is an extension page either way, and
+  // it can only exist under the id the manifest `key` derives if the build really
+  // loaded. That is the fact the native host's `allowed_origins` depends on.
+  let worker = context.serviceWorkers()[0];
+  if (!worker) worker = await context.waitForEvent('serviceworker', { timeout: 30_000 }).catch(() => null);
+  if (worker) {
+    check('the MV3 service worker runs', worker.url().endsWith('/background.js'), worker.url());
+  } else {
+    evidence.worker = 'the service worker did not surface in 30 s; the page checks below still require the build to be installed';
+    console.log(`note  ${evidence.worker}`);
+  }
 
-  // The popup is an extension page, so it may use `chrome.*` — including the
-  // native messaging permission the manifest declares.
+  evidence.extensionId = expectedId;
   const page = await context.newPage();
-  await page.goto(`chrome-extension://${id}/popup.html`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`chrome-extension://${expectedId}/popup.html`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1500);
+  const runtimeId = await page.evaluate(() => (globalThis.chrome?.runtime?.id ?? null));
+  check(
+    'the build is installed at the id its manifest key derives',
+    runtimeId === expectedId,
+    `chrome.runtime.id = ${runtimeId}`,
+  );
   const title = await page.title();
-  check('the popup page loads', title.length >= 0, `title "${title}"`);
+  check('the popup page loads', title.length > 0, `title "${title}"`);
   const shot = resolve(here, 'popup.png');
   await page.screenshot({ path: shot, fullPage: false });
   evidence.screenshot = shot;
