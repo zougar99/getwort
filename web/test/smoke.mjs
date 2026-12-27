@@ -509,6 +509,39 @@ press('Escape');
 await sleep(150);
 ok('and the palette closes on Escape', !window.document.querySelector('.palette'), 'palette still open');
 
+// The palette claims `aria-modal="true"`, so it has to keep the promise: focus in, Tab inside,
+// focus back on close. Before it shared `useDialogFocus` with the other dialogs it kept none of them.
+const opener = window.document.querySelector('.row');
+opener?.focus();
+ok('a row can hold the focus before the palette opens', focused() === opener, 'the row did not take focus');
+press('k', { ctrlKey: true });
+await sleep(200);
+const paletteRoot = window.document.querySelector('.palette');
+ok(
+  'Ctrl+K puts the focus in the palette',
+  Boolean(paletteRoot?.contains(focused() ?? null)),
+  `focus is on <${focused()?.tagName.toLowerCase()} class="${focused()?.className}">`,
+);
+
+const paletteControls = () => [...(paletteRoot?.querySelectorAll('button, input') ?? [])];
+const paletteLast = paletteControls().at(-1);
+paletteLast?.focus();
+press('Tab');
+await sleep(80);
+ok(
+  'Tab at the last palette control wraps to the first',
+  focused() === paletteControls()[0],
+  `focus went to <${focused()?.tagName.toLowerCase()} class="${focused()?.className}">`,
+);
+
+press('Escape');
+await sleep(200);
+ok(
+  'closing the palette hands the focus back to the row it came from',
+  !window.document.querySelector('.palette') && focused() === opener,
+  `palette ${window.document.querySelector('.palette') ? 'still open' : 'closed'}, focus on <${focused()?.tagName.toLowerCase()} class="${focused()?.className}">`,
+);
+
 window.document.activeElement?.blur?.();
 const visible = rows().length;
 ok('the list has rows to select', visible > 1, `${visible} row(s) on screen — select-all means nothing with one`);
