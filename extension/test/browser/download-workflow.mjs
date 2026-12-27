@@ -155,6 +155,24 @@ async function state(page) {
   }
 }
 
+/** The host answers `body` parsed when it can, as a string when it cannot. */
+function asObject(body) {
+  if (body && typeof body === 'object') return body;
+  if (typeof body === 'string' && body.trim().startsWith('{')) {
+    try {
+      return JSON.parse(body);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function summarise(body) {
+  if (body && typeof body === 'object') return JSON.stringify(body).slice(0, 400);
+  return String(body ?? '').slice(0, 400);
+}
+
 async function waitFor(page, predicate, timeoutMs, label) {
   const started = Date.now();
   let last = null;
@@ -181,19 +199,22 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       cmd: 'request',
       method: 'POST',
       path: '/api/downloads',
-      body: JSON.stringify({
+      // An object, which is what the extension's own transport sends (`transport.ts`
+      // parses the body before handing it to the host). The string form is exercised
+      // below as well, because it was broken until this test found it.
+      body: {
         url: `${fixture.base}/deterministic.bin`,
         dir,
         connections: 4,
         start: true,
         checksum: deterministicSha,
         checksumType: 'sha256',
-      }),
+      },
     });
-    evidence.add = { status: added?.status, body: String(added?.body ?? '').slice(0, 400) };
+    evidence.add = { status: added?.status, body: summarise(added?.body) };
     check('the host added a download for the browser', Number(added?.status) === 200, `HTTP ${added?.status}: ${String(added?.body).slice(0, 200)}`);
 
-    const id = JSON.parse(String(added?.body ?? '{}'))?.added?.[0]?.id;
+    const id = asObject(added?.body)?.added?.[0]?.id;
     check('the engine returned an id for it', typeof id === 'string' && id.length > 0, String(id));
 
     // 2 — it completes, on its own.
@@ -227,12 +248,28 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
         checksumType: 'sha256',
       }),
     });
-    const wrongId = JSON.parse(String(wrong?.body ?? '{}'))?.added?.[0]?.id;
+    const wrongId = asObject(wrong?.body)?.added?.[0]?.id;
     check('the mismatching download was accepted then judged', Number(wrong?.status) === 200 && typeof wrongId === 'string', `HTTP ${wrong?.status}`);
     const judged = await waitFor(page, (entry) => entry.id === wrongId && ['failed', 'completed'].includes(entry.status), 120_000, 'checksum verdict');
     evidence.checksumVerdict = { status: judged?.status, error: judged?.error, verified: judged?.verified };
     check('a wrong checksum fails the download', judged?.status === 'failed', `${judged?.status}: ${judged?.error ?? ''}`);
     check('and it says why', /checksum/i.test(String(judged?.error ?? '')), String(judged?.error ?? ''));
+
+    // 4b — the same add, with the body as a *serialised string*: legal JSON on the
+    // wire, and it returned 400 with no explanation until this test existed. The
+    // host now forwards a string body as it stands instead of quoting it.
+    const asString = await native(page, {
+      cmd: 'request',
+      method: 'POST',
+      path: '/api/downloads',
+      body: JSON.stringify({ url: `${fixture.base}/deterministic.bin?string=1`, dir, connections: 1, start: false }),
+    });
+    evidence.stringBody = { status: Number(asString?.status), body: summarise(asString?.body) };
+    check(
+      'a body sent as a serialised string is forwarded, not quoted',
+      Number(asString?.status) === 200,
+      `HTTP ${asString?.status}: ${summarise(asString?.body)}`,
+    );
 
     // 5 — a duplicate is refused while the first is still running, which is the
     // case a user hits by clicking a link twice.
@@ -240,14 +277,14 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       cmd: 'request',
       method: 'POST',
       path: '/api/downloads',
-      body: JSON.stringify({ url: `${fixture.base}/slow.bin?dup=1`, dir, connections: 2, start: true }),
+      body: { url: `${fixture.base}/slow.bin?dup=1`, dir, connections: 2, start: true },
     });
-    const firstId = JSON.parse(String(first?.body ?? '{}'))?.added?.[0]?.id;
+    const firstId = asObject(first?.body)?.added?.[0]?.id;
     const second = await native(page, {
       cmd: 'request',
       method: 'POST',
       path: '/api/downloads',
-      body: JSON.stringify({ url: `${fixture.base}/slow.bin?dup=1`, dir, connections: 2, start: true }),
+      body: { url: `${fixture.base}/slow.bin?dup=1`, dir, connections: 2, start: true },
     });
     evidence.duplicate = { first: Number(first?.status), second: Number(second?.status), body: String(second?.body ?? '').slice(0, 200) };
     check('the second identical link is refused', Number(second?.status) !== 200, `HTTP ${second?.status}`);
@@ -261,17 +298,17 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     );
     check('the slow download started moving', moving?.downloaded > 0, `downloaded=${moving?.downloaded}`);
 
-    const paused = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: JSON.stringify({ action: 'pause' }) });
+    const paused = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'pause' } });
     const afterPause = await waitFor(page, (entry) => entry.id === firstId && entry.status === 'paused', 15_000, 'pause');
     evidence.pause = { status: Number(paused?.status), state: afterPause?.status };
     check('pause stops it', afterPause?.status === 'paused', `${afterPause?.status ?? 'timeout'}`);
 
-    const resumed = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: JSON.stringify({ action: 'resume' }) });
+    const resumed = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'resume' } });
     const afterResume = await waitFor(page, (entry) => entry.id === firstId && entry.status === 'downloading', 15_000, 'resume');
     evidence.resume = { status: Number(resumed?.status), state: afterResume?.status };
     check('resume starts it again', afterResume?.status === 'downloading', `${afterResume?.status ?? 'timeout'}`);
 
-    const canceled = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: JSON.stringify({ action: 'cancel' }) });
+    const canceled = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'cancel' } });
     await new Promise((done) => setTimeout(done, 1500));
     const afterCancel = await state(page);
     const stillThere = afterCancel?.downloads?.some((entry) => entry.id === firstId);

@@ -329,8 +329,8 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
             if let Some(token) = token {
                 builder = builder.header("Authorization", format!("Bearer {token}"));
             }
-            if let Some(body) = request.get("body") {
-                builder = builder.header("Content-Type", "application/json").body(body.to_string());
+            if let Some(body) = request_body(&request) {
+                builder = builder.header("Content-Type", "application/json").body(body);
             }
             match builder.timeout(Duration::from_secs(30)).send().await {
                 Ok(response) => {
@@ -343,6 +343,25 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
             }
         }
         other => json!({"id": id, "ok": false, "error": format!("unknown command {other}")}),
+    }
+}
+
+/// The body to forward, from either shape a caller has.
+///
+/// `Value::to_string()` on a **string** value produces `"{\"url\":…}"` — quoted,
+/// which the engine's JSON extractor refuses with a 400 that says nothing about why.
+/// An extension that has already serialised its body sends exactly that, so both
+/// shapes are accepted: a string is forwarded as it is (it is the caller's JSON), and
+/// an object is serialised. `null` and absence mean no body at all.
+///
+/// This was found by the browser workflow test, which posted a serialised string and
+/// got `400 Bad Request` and `"[object Object]"` back.
+fn request_body(request: &Value) -> Option<String> {
+    match request.get("body")? {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -996,6 +1015,32 @@ pub fn status() -> HostStatus {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_serialised_body_is_forwarded_as_it_is_and_an_object_is_serialised() {
+        // The bug this pins: `Value::to_string()` on a string quotes it, and the
+        // engine answered 400 with nothing to say about why. The extension's own
+        // transport parses its body into an object first; a caller that does not
+        // must still work.
+        let serialised = json!({"cmd": "request", "body": "{\"url\":\"https://example.com/a.bin\"}"});
+        assert_eq!(
+            request_body(&serialised).as_deref(),
+            Some("{\"url\":\"https://example.com/a.bin\"}"),
+            "a string body is already JSON"
+        );
+
+        let object = json!({"cmd": "request", "body": {"url": "https://example.com/a.bin"}});
+        let forwarded = request_body(&object).expect("an object becomes a body");
+        assert!(!forwarded.starts_with('"'), "no quotes around a serialised object");
+        assert_eq!(
+            serde_json::from_str::<Value>(&forwarded).unwrap(),
+            json!({"url": "https://example.com/a.bin"})
+        );
+
+        assert_eq!(request_body(&json!({"cmd": "request"})), None, "absent");
+        assert_eq!(request_body(&json!({"cmd": "request", "body": null})), None, "null");
+        assert_eq!(request_body(&json!({"cmd": "request", "body": "  "})), None, "blank");
+    }
 
     #[test]
     fn frames_round_trip() {
