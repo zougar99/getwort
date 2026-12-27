@@ -1532,6 +1532,10 @@ async function onDetermining(item, suggest) {
 
   if (!verdict.accepted) {
     noteCapture(url, `declined: ${verdict.reason}`);
+    // The same record the Firefox path writes. Without it the popup and the
+    // diagnose page had nothing to show after a download the app refused, which
+    // reads exactly like a feature that is not installed.
+    void rememberDecision(url, 'declined', verdict.reason || 'the app refused it');
     release();
     void flashFailure();
     return;

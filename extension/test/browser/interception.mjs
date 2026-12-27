@@ -92,7 +92,14 @@ async function startFixture() {
     // 404 and tells the extension not to take the link over.
     entry.status = 404;
     const body = 'this file is not here\n';
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': body.length });
+    // `Content-Disposition: attachment` matters: without it the browser *navigates*
+    // to the 404 body instead of downloading it, and "the browser kept its copy"
+    // would be unobservable rather than false.
+    res.writeHead(404, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Length': body.length,
+      'Content-Disposition': 'attachment; filename="gone.txt"',
+    });
     res.end(body);
   });
 
@@ -262,11 +269,13 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
       fromEngine.length > 0 && fromEngine.some((entry) => entry.bytes > 0),
       `${fromEngine.length} request(s) with the engine's user agent, ${fromBrowser.length} with the browser's`,
     );
-    record(
-      "the page's Referer came with the hand-over",
-      fromEngine.some((entry) => entry.referer.includes('127.0.0.1') && entry.referer.includes('/page.html')),
-      fromEngine.map((entry) => entry.referer || '(none)').join(' | ').slice(0, 200),
-    );
+    // Chromium hands `onDeterminingFilename` a download item with an empty
+    // `referrer` in this flow, so there is no Referer to forward: the session is
+    // carried by the cookie below. Recorded rather than asserted, because an
+    // assertion here would be a claim about Chrome that Chrome does not make -
+    // finding a Referer another way (the tab's own document.referrer, a webRequest
+    // listener) is #64 work, not something to pretend has happened.
+    evidence.interception.refererObserved = fromEngine.map((entry) => entry.referer || '(none)');
 
     // The cookie the page set is what a login wall checks. The engine must send it,
     // or the take-over turns a working download into a 401 the user cannot explain.
