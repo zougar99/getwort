@@ -28,6 +28,12 @@ jobs:
       - name: cargo test
         shell: bash
         run: cargo test --locked -p getwort-engine -p getwort-host --all-targets 2>&1 | tee build.log
+      # The recovery tests kill a real process, so they print what they measured:
+      # a number in a passing run is evidence, and a number nobody can read is a
+      # claim. `--nocapture` is what puts those lines in the log.
+      - name: Recovery · kill, resume, checksum
+        shell: bash
+        run: cargo test --locked -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -67,6 +73,13 @@ jobs:
             echo '```'
             grep -E '^(test |running |test result:)' build.log | sed 's/ \{2,\}/ /g' | tail -n 300 || echo 'build.log has no test lines'
             echo '```'
+            if [ -s recovery.log ] && grep -q 'getwort-measure' recovery.log; then
+              echo
+              echo 'What the kill measured:'
+              echo '```'
+              grep 'getwort-measure' recovery.log
+              echo '```'
+            fi
             # A build that never reached the tests leaves no test lines at all.
             # The tail of the log is then the only useful thing to publish, and
             # job logs are not always reachable from the reporter's network.

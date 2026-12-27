@@ -683,6 +683,13 @@ fn a_download_survives_the_process_being_killed() {
     );
 
     let served: usize = hits.iter().map(|hit| hit.served).sum();
+    // Printed, not just asserted: a number in a passing log is evidence, and the
+    // CI job greps these lines into the pull request.
+    println!(
+        "getwort-measure: killed at {reported} bytes, resumed at {resume_at} of {SIZE}, \
+         {served} bytes served in total across {} requests, checksum verified",
+        hits.len()
+    );
     assert!(
         served <= SIZE + 10 * 1024 * 1024,
         "the file was served twice: {served} bytes for a {SIZE} byte file across {} \
@@ -738,13 +745,20 @@ fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
         "the new copy, whole: not the old bytes with the new tail stitched on"
     );
 
+    let stale = fixture
+        .hits()
+        .iter()
+        .find(|hit| hit.status == 200 && hit.if_range.as_deref() == Some(ETAG_V1));
     assert!(
-        fixture
-            .hits()
-            .iter()
-            .any(|hit| hit.status == 200 && hit.if_range.as_deref() == Some(ETAG_V1)),
+        stale.is_some(),
         "the server should have answered the stale resume with the whole new file; it saw {:?}",
         fixture.summary()
+    );
+    println!(
+        "getwort-measure: the file changed {OLD} -> {NEW} bytes across the kill; the stale \
+         If-Range {ETAG_V1} fetched {} bytes of the new copy and the file on disk is the new \
+         copy whole",
+        stale.map(|hit| hit.served).unwrap_or(0)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
