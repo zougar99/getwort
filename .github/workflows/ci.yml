@@ -321,6 +321,11 @@ jobs:
           # The browser test writes its download here, and the assertion on the bytes
           # reads the same directory: one path, not two that could disagree.
           $env:GETWORT_E2E_DOWNLOAD_DIR = $downloads
+          # The interception test has to turn "ask where to save" off *before* the
+          # browser starts, because the extension reads the app's capture hints when
+          # it discovers the port. It reads the token from this folder the way the
+          # shell does, rather than being handed one no other client has.
+          $env:GETWORT_E2E_DATA_DIR = $data
           $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err"
           try {
             $health = $null

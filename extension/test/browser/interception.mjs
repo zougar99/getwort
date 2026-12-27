@@ -1,0 +1,272 @@
+/**
+ * A download a *page* starts, taken over by the extension.
+ *
+ * `download-workflow.mjs` proves the pipe works: the extension asks, the host
+ * proxies, the engine writes a file, the checksum matches. What it never did —
+ * and what #64 is about — is the thing a user actually experiences: they click a
+ * link on a page, Chromium starts a download, and GetWort takes it.
+ *
+ * That path is `chrome.downloads.onDeterminingFilename`: the browser holds its own
+ * download, the extension asks the engine, and then either cancels the browser's
+ * copy (`dropBrowserCopy`) or releases it (`suggest()`). Both branches are
+ * asserted here, because they are the two ways a person can end up with nothing:
+ *
+ *   * **take-over**: the browser's copy is cancelled, the engine gets the URL with
+ *     the page's `Referer` and `Cookie` (a login wall is the normal case), and the
+ *     bytes on disk are the fixture's bytes;
+ *   * **hand-back**: the engine says it cannot fetch the link (`/api/tools/check`
+ *     answers `ok: false`), the extension releases the browser's copy, and the
+ *     browser finishes the download itself — nothing is cancelled on a guess.
+ *
+ * The fixture is a page with links on it, so the trigger is a click and not an API
+ * call. Everything is measured on the browser's own record (`chrome.downloads`,
+ * `chrome.storage.local.lastDecision`) and on the fixture's request log.
+ */
+import { createServer } from 'node:http';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { state, waitFor } from './download-workflow.mjs';
+
+const TAKE_SIZE = 384 * 1024;
+const COOKIE_NAME = 'getwort-session';
+const COOKIE_VALUE = 'behind-a-login';
+
+function pattern(length, seed = 0) {
+  const buffer = Buffer.alloc(length);
+  for (let index = 0; index < length; index += 1) buffer[index] = (index * 3 + seed) % 251;
+  return buffer;
+}
+
+const taken = pattern(TAKE_SIZE, 5);
+
+/** The fixture: a page, a file, and a link the engine is not allowed to fetch. */
+async function startFixture() {
+  const requests = [];
+  const server = createServer((req, res) => {
+    const url = req.url || '/';
+    const entry = {
+      path: url.split('?')[0],
+      method: req.method,
+      userAgent: req.headers['user-agent'] ?? '',
+      referer: req.headers.referer ?? '',
+      cookie: req.headers.cookie ?? '',
+      range: req.headers.range ?? null,
+      bytes: 0,
+    };
+    requests.push(entry);
+
+    if (entry.path === '/page.html') {
+      const page = `<!doctype html>
+<meta charset="utf-8">
+<title>a page with a link on it</title>
+<body>
+  <p>Two links. One the app can fetch, one it cannot.</p>
+  <a id="take" href="/file.bin">a file the app can fetch</a>
+  <a id="handback" href="/gone.bin">a file the app cannot fetch</a>
+</body>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(page);
+      entry.bytes = page.length;
+      return;
+    }
+
+    if (entry.path === '/file.bin') {
+      // No `Range` support on purpose: the subject here is the *take-over*, and a
+      // range-capable fixture would mix the segmentation assertions of the other
+      // workflow into this one for no gain.
+      entry.status = 200;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': taken.length,
+        'Content-Disposition': 'attachment; filename="intercepted.bin"',
+        'Set-Cookie': `${COOKIE_NAME}=${COOKIE_VALUE}; Path=/`,
+      });
+      res.end(taken);
+      entry.bytes = taken.length;
+      return;
+    }
+
+    // 404 with a body: a browser downloads that body happily, which is what makes
+    // "the browser kept its copy" observable. The engine's pre-flight HEAD sees the
+    // 404 and tells the extension not to take the link over.
+    entry.status = 404;
+    const body = 'this file is not here\n';
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': body.length });
+    res.end(body);
+  });
+
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return {
+    base,
+    requests,
+    taken,
+    close: () => new Promise((done) => server.close(done)),
+  };
+}
+
+/** The browser's own view of a URL: every item Chrome still remembers for it. */
+async function browserDownloads(page, needle) {
+  return page.evaluate(
+    (text) =>
+      new Promise((resolve) => {
+        chrome.downloads.search({}, (items) =>
+          resolve(
+            (items || []).filter((item) => String(item.url || '').includes(text) || String(item.finalUrl || '').includes(text)),
+          ),
+        );
+      }),
+    needle,
+  );
+}
+
+async function lastDecision(page) {
+  return page.evaluate(() => chrome.storage.local.get({ lastDecision: null }).then((value) => value.lastDecision));
+}
+
+/**
+ * The engine has to be willing to queue without asking. That is a setting on the
+ * *engine*, and `chrome-e2e.mjs` writes it before the browser starts, because the
+ * extension learns it from `/api/health` at startup — a setting changed afterwards
+ * would test the extension's caching, not the hand-over.
+ */
+export async function runInterceptionWorkflow({ context, page, dir, check, evidence }) {
+  const fixture = await startFixture();
+  evidence.interception = { base: fixture.base, bytes: TAKE_SIZE };
+  const results = [];
+  const record = (name, ok, detail) => {
+    results.push({ name, ok, detail });
+    evidence.interception.takeover = results;
+    check(name, ok, detail);
+  };
+
+  try {
+    const tab = await context.newPage();
+    const browserCopies = [];
+    tab.on('download', (download) => {
+      browserCopies.push({ url: download.url(), suggested: download.suggestedFilename() });
+      // Only the file we expected to be taken over is cancelled defensively: if it
+      // ever arrives here, take-over failed, and leaving it would put two copies of
+      // the same download on the disk.
+      if (download.url().includes('/file.bin')) void download.cancel().catch(() => {});
+    });
+
+    // A session cookie set *before* the click, not by the file's own response: the
+    // extension asks for the cookies while it is deciding, which is before the
+    // response that would have set one has been seen.
+    await context.addCookies([{ name: COOKIE_NAME, value: COOKIE_VALUE, url: fixture.base }]);
+    await tab.goto(`${fixture.base}/page.html`, { waitUntil: 'domcontentloaded' });
+
+    // 1 — the click. Everything below measures what the browser and the engine did
+    // with it, not what the extension said it would do.
+    await tab.click('#take');
+    const row = await waitFor(page, (entry) => String(entry.url || '').includes('/file.bin'), 90_000, 'the engine to receive the click');
+    evidence.interception.row = { id: row?.id, url: row?.url, status: row?.status, error: row?.error };
+    record('a click on a page link reaches the engine', Boolean(row?.id), `${row?.url ?? row?.__last ?? 'nothing'}`);
+
+    const done = await waitFor(
+      page,
+      (entry) => String(entry.url || '').includes('/file.bin') && ['completed', 'failed'].includes(entry.status),
+      120_000,
+      'the engine to finish it',
+    );
+    record('the engine downloads it', done?.status === 'completed', `${done?.status ?? 'timeout'} ${done?.error ?? ''}`);
+
+    const fileName = done?.fileName || 'intercepted.bin';
+    const filePath = join(dir, fileName);
+    const size = existsSync(filePath) ? statSync(filePath).size : -1;
+    const bytes = existsSync(filePath) ? readFileSync(filePath) : Buffer.alloc(0);
+    record('the file is on disk at the size the fixture served', size === TAKE_SIZE, `${size} bytes`);
+    record('and it is the fixture byte for byte', bytes.equals(fixture.taken), `${bytes.length} bytes compared`);
+
+    // 2 — the browser's own copy was cancelled, which is the half a log line cannot
+    // show: `dropBrowserCopy` cancels and then erases the item, so "absent" and
+    // "interrupted" are both evidence and "complete" is the failure.
+    const copies = await browserDownloads(page, '/file.bin');
+    const states = copies.map((item) => `${item.state}${item.error ? `(${item.error})` : ''}`);
+    record(
+      'the browser kept no copy of a file it handed over',
+      copies.every((item) => item.state !== 'complete'),
+      states.length ? states.join(', ') : 'no browser download for it at all',
+    );
+    record('no fallback copy had to be cancelled by the test', browserCopies.length === 0, JSON.stringify(browserCopies));
+
+    const decision = await lastDecision(page);
+    evidence.interception.decision = decision;
+    record(
+      'the extension recorded the hand-over',
+      decision?.outcome === 'cancelled' && String(decision?.url || '').includes('/file.bin'),
+      `${decision?.outcome ?? 'no decision'} — ${decision?.reason ?? ''}`,
+    );
+
+    // 3 — the session came with it. A download behind a login is the normal case,
+    // and the `Referer` and `Cookie` are the only reason it works.
+    const fromEngine = fixture.requests.filter((entry) => entry.path === '/file.bin' && /getwort/i.test(entry.userAgent));
+    const fromBrowser = fixture.requests.filter((entry) => entry.path === '/file.bin' && !/getwort/i.test(entry.userAgent));
+    evidence.interception.engineRequests = fromEngine.map((entry) => ({
+      userAgent: entry.userAgent.slice(0, 60),
+      referer: entry.referer,
+      cookie: entry.cookie,
+      bytes: entry.bytes,
+    }));
+    record(
+      'the engine fetched it, not the browser',
+      fromEngine.length > 0 && fromEngine.some((entry) => entry.bytes > 0),
+      `${fromEngine.length} request(s) with the engine's user agent, ${fromBrowser.length} with the browser's`,
+    );
+    record(
+      "the page's Referer came with the hand-over",
+      fromEngine.some((entry) => entry.referer.includes('127.0.0.1') && entry.referer.includes('/page.html')),
+      fromEngine.map((entry) => entry.referer || '(none)').join(' | ').slice(0, 200),
+    );
+
+    // The cookie the page set is what a login wall checks. The engine must send it,
+    // or the take-over turns a working download into a 401 the user cannot explain.
+    const withCookie = fromEngine.filter((entry) => entry.cookie.includes(`${COOKIE_NAME}=${COOKIE_VALUE}`));
+    record(
+      'the session cookie came with the hand-over',
+      withCookie.length > 0,
+      fromEngine.map((entry) => entry.cookie || '(none)').join(' | ').slice(0, 200),
+    );
+
+    // 4 — hand-back: the engine cannot fetch this one, so nothing may be cancelled.
+    const before = (await state(page))?.downloads?.length ?? 0;
+    await tab.click('#handback');
+    const browserCopy = await waitUntil(async () => {
+      const items = await browserDownloads(page, '/gone.bin');
+      return items.some((item) => item.state === 'complete') ? items : null;
+    }, 60_000);
+    evidence.interception.handback = (browserCopy || []).map((item) => ({ state: item.state, bytes: item.bytesReceived, error: item.error }));
+    record(
+      'a link the engine cannot fetch is downloaded by the browser',
+      Boolean(browserCopy),
+      browserCopy ? `${browserCopy.length} item(s), ${browserCopy.map((i) => `${i.state} ${i.bytesReceived}B`).join(', ')}` : 'the browser never completed it',
+    );
+
+    const after = (await state(page))?.downloads?.length ?? 0;
+    record('and the engine did not take a row for it', after === before, `${before} → ${after} downloads`);
+
+    const handbackDecision = await lastDecision(page);
+    evidence.interception.handbackDecision = handbackDecision;
+    record(
+      'the extension said why it left the download alone',
+      handbackDecision?.outcome === 'declined' && String(handbackDecision?.url || '').includes('/gone.bin'),
+      `${handbackDecision?.outcome ?? 'no decision'} — ${handbackDecision?.reason ?? ''}`,
+    );
+
+    await tab.close().catch(() => {});
+  } finally {
+    await fixture.close().catch(() => {});
+  }
+}
+
+async function waitUntil(check, timeoutMs) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((done) => setTimeout(done, 400));
+  }
+  return null;
+}

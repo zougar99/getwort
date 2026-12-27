@@ -26,12 +26,13 @@
  *                         the file there (see `download-workflow.mjs`)
  *   GETWORT_E2E_EVIDENCE  where to write the JSON result (default e2e.json)
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { runDownloadWorkflow } from './download-workflow.mjs';
+import { runInterceptionWorkflow } from './interception.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extensionPath = resolve(here, '..', '..', 'dist', 'chrome');
@@ -91,6 +92,38 @@ evidence.hostManifest = {
   copies: candidates.map((dir) => ({ dir, exists: existsSync(join(dir, manifestName)) })),
 };
 console.log(`host manifest: ${installedFrom || 'not found in any of ' + candidates.join(', ')}`);
+
+/**
+ * Two of the three things the interception workflow needs are engine settings, and
+ * they have to be in place **before** the browser starts: the extension reads the
+ * app's capture hints from `/api/health` when it discovers the port, so a setting
+ * changed later would test the extension's cache rather than the hand-over. The
+ * harness holds the token the way the shell does — from the `0600` file the engine
+ * wrote — rather than being handed a token that no other client has.
+ */
+async function prepareEngineForInterception(dataDir, downloadDir) {
+  const tokenPath = join(dataDir, 'api_token');
+  if (!existsSync(tokenPath)) return { patched: false, reason: `no ${tokenPath}` };
+  const token = readFileSync(tokenPath, 'utf8').trim();
+  const response = await fetch(`http://127.0.0.1:${enginePort}/api/settings`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ askWhereToSave: false, downloadDir }),
+  });
+  if (!response.ok) return { patched: false, reason: `HTTP ${response.status}` };
+  const health = await fetch(`http://127.0.0.1:${enginePort}/api/health`).then((r) => r.json()).catch(() => null);
+  return { patched: true, capture: health?.capture ?? null };
+}
+
+let interceptionReady = { patched: false, reason: 'no GETWORT_E2E_DATA_DIR' };
+if (process.env.GETWORT_E2E_DATA_DIR && process.env.GETWORT_E2E_DOWNLOAD_DIR) {
+  interceptionReady = await prepareEngineForInterception(
+    process.env.GETWORT_E2E_DATA_DIR,
+    process.env.GETWORT_E2E_DOWNLOAD_DIR,
+  );
+  evidence.interceptionSettings = interceptionReady;
+  console.log(`interception settings: ${JSON.stringify(interceptionReady)}`);
+}
 
 const context = await chromium.launchPersistentContext(profile, {
   channel,
@@ -206,6 +239,14 @@ try {
   const downloadDir = process.env.GETWORT_E2E_DOWNLOAD_DIR || '';
   if (downloadDir) {
     await runDownloadWorkflow({ page, dir: downloadDir, check, evidence });
+    // The pipe works; now the thing a user does — click a link on a page and have
+    // the app take it, or have the browser keep it when the app cannot.
+    check(
+      'the engine was configured to hand downloads over without asking',
+      interceptionReady.patched === true,
+      JSON.stringify(interceptionReady),
+    );
+    await runInterceptionWorkflow({ context, page, dir: downloadDir, check, evidence });
   }
 
   evidence.passed = true;
