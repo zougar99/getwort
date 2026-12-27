@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { api, eventsUrl, type AddPayload } from './api';
+import { api, type AddPayload } from './api';
+import { subscribeEvents, type EventStream } from './stream';
 import { configureSounds, playCue } from './sound';
 import { formatBytes, formatDuration, formatSpeed } from './format';
 import { appIsInBackground, notifyDesktop } from './notify';
@@ -44,7 +45,7 @@ const ignoredCaptures = new Set<string>();
 function pendingCapture(downloads: Download[]): Download | null {
   return downloads.find((download) => download.needsTarget && !ignoredCaptures.has(download.id)) ?? null;
 }
-let source: EventSource | null = null;
+let stream: EventStream | null = null;
 let toastCounter = 0;
 
 function set(patch: Partial<AppState>): void {
@@ -264,26 +265,24 @@ export async function refresh(): Promise<void> {
   }
 }
 
-/** Live updates over Server-Sent Events; EventSource reconnects on its own. */
+/**
+ * Live updates, over IPC in the desktop and over Server-Sent Events in a browser
+ * (`web/src/stream.ts` decides). Both deliver one frame's JSON at a time.
+ */
 export function connect(): () => void {
-  if (source) return () => undefined;
-  source = new EventSource(eventsUrl());
-
-  source.onopen = () => set({ connected: true });
-
-  source.onmessage = (message) => {
-    try {
-      applyEvent(JSON.parse(message.data) as ServerEvent);
-    } catch (err) {
-      // A malformed frame must not kill the stream, but a swallowed bug is
-      // worse than a noisy console.
-      console.warn('getwort: could not apply an event', err);
-    }
-  };
-
-  source.onerror = () => {
-    set({ connected: false });
-  };
+  if (stream) return () => undefined;
+  stream = subscribeEvents(
+    (payload) => {
+      try {
+        applyEvent(JSON.parse(payload) as ServerEvent);
+      } catch (err) {
+        // A malformed frame must not kill the stream, but a swallowed bug is
+        // worse than a noisy console.
+        console.warn('getwort: could not apply an event', err);
+      }
+    },
+    (connected) => set({ connected }),
+  );
 
   // System stats (free disk) are not part of the event stream.
   const statsTimer = window.setInterval(async () => {
@@ -297,8 +296,8 @@ export function connect(): () => void {
 
   return () => {
     window.clearInterval(statsTimer);
-    source?.close();
-    source = null;
+    stream?.close();
+    stream = null;
   };
 }
 

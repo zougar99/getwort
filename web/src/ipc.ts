@@ -70,6 +70,41 @@ export function ipcAvailable(): boolean {
  * carry a method, a path and a body, and `web/test/ipc.mjs` asserts no token ever
  * appears among them.
  */
+/**
+ * Set for the life of the page once the shell fails to proxy a request.
+ *
+ * A shell that cannot answer one request will not answer the twentieth, and the
+ * event channel it promised is not answering either — `web/src/stream.ts` watches
+ * this and moves itself to the engine's own stream. `web/src/api.ts` watches it
+ * for the same reason.
+ */
+let ipcFailed = false;
+const failureListeners = new Set<() => void>();
+
+/** True when this page may still use the shell: it has the command and has not failed. */
+export function ipcUsable(): boolean {
+  return !ipcFailed && ipcAvailable();
+}
+
+/** Record that the shell could not answer, and tell whoever is listening. */
+export function noteIpcFailure(): void {
+  if (ipcFailed) return;
+  ipcFailed = true;
+  for (const listener of failureListeners) {
+    try {
+      listener();
+    } catch {
+      /* a listener that throws must not stop the others */
+    }
+  }
+}
+
+/** Called once, when the shell fails. Returns the unsubscribe. */
+export function onIpcFailure(listener: () => void): () => void {
+  failureListeners.add(listener);
+  return () => failureListeners.delete(listener);
+}
+
 export async function ipcRequest(
   method: IpcMethod,
   path: string,

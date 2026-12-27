@@ -13,7 +13,13 @@
  * no shell object, and the UI has to say "hidden" rather than render a blank box.
  */
 
-/** What the shell injects, and what `pairing_secrets` would return over IPC. */
+/**
+ * What the shell hands over, in either shape.
+ *
+ * `apiToken` is now only ever delivered over IPC (`pairing_secrets`), never in the
+ * injected script: the desktop's requests and events both travel in process, so the
+ * document has no use for it. A browser tab gets `''` here and pairs instead.
+ */
 export interface Credentials {
   /** The API token, or an empty string when the engine does not require one. */
   apiToken: string;

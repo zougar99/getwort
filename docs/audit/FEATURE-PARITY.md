@@ -130,7 +130,7 @@ can cite.
 | X9 e2e harness | MISSING | **present, on two levels**: a real browser loads the built extension, starts the MV3 worker and talks to a real `getwort-host` (`Browser · a real browser loads the package and talks to the host`, run `52039730794`, 7 assertions); and the desktop's own bundle is mounted twice in jsdom — over IPC and against a shell that fails (`web/test/ipc.mjs`, 10 assertions) |
 | P1 native host | inside the server binary | `host/` is its own crate and `getwort-host` binary |
 | P2 host install | CLI only | CLI **and** an in-app repair route (`/api/native/{install,repair,uninstall}`, the "Browser integration" settings panel); the installer hook is still missing — that is the step a user can still miss |
-| P4 token | injected into the page for every request | **requests carry no token**: `api_request` → `getwort_engine::desktop::proxied_request` adds it in process. The **event stream still does** — `EventSource` cannot send a header, so `/api/events` appends `?token=` and the shell still injects one. Half done, and said so in `docs/architecture/DESKTOP-BRIDGE.md` |
+| P4 token | injected into the page for every request | **done in the code**: requests go through `api_request` (the shell adds the token in process) and events arrive on the shell's Tauri channel (`relay_events`), so `shell_init_script` no longer emits `apiToken` at all — asserted by `the_token_never_reaches_the_document`. Verified by tests and compile (run `52041896285` for the transport, and the commit after it for the events), **not** in a real window: no display here, and the GUI job is what closes that |
 | M3 mux | IMP · not wired | **unchanged**: still zero call sites in `web/src` |
 | M7 LAN | IMP · BLK | **unchanged** (no TLS) |
 

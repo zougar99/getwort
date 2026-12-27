@@ -10,7 +10,7 @@ use getwort_engine::single::{request_show, show_request_stamp};
 use getwort_engine::{start_server, StartOptions};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 /// The window's IPC entry point.
 ///
@@ -21,6 +21,12 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 /// and this is the command it asks for. Same struct as the script uses, so the
 /// two shapes cannot drift.
 struct ShellState(std::sync::Arc<getwort_engine::manager::Shared>);
+
+/// The Tauri event every engine frame is re-emitted on.
+///
+/// One constant, because the page hard-codes the same string in
+/// `web/src/stream.ts` and a typo would be a silently dead interface.
+const EVENT_CHANNEL: &str = "getwort-event";
 
 /// The origin this shell started the engine on.
 ///
@@ -355,6 +361,33 @@ fn main() {
                 startup_log("a second launch asked for the window; showing it");
                 show_main(&show_handle);
             }
+        }
+    });
+
+    // The interface is live, and the page must not have to hold a token to stay
+    // live: the shell reads the engine's event stream and re-emits every frame as a
+    // Tauri event (`web/src/stream.ts` listens for it). That is the last piece of
+    // the credential's journey out of the document — see
+    // `docs/architecture/DESKTOP-BRIDGE.md`.
+    //
+    // Reconnect on both outcomes, and never in a tight loop: an engine that is
+    // restarting is not an error the user should have to see, and a shell that
+    // hammered a dead port would show up as a busy process in Task Manager.
+    let relay_handle = app.handle().clone();
+    let relay_origin = url.clone();
+    let relay_token = shared.settings().api_token;
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let emitter = relay_handle.clone();
+            let outcome =
+                getwort_engine::desktop::relay_events(&relay_origin, &relay_token, |payload| {
+                    let _ = emitter.emit(EVENT_CHANNEL, payload.to_string());
+                })
+                .await;
+            if let Err(error) = outcome {
+                startup_log(&format!("the event stream stopped: {error}"));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
 

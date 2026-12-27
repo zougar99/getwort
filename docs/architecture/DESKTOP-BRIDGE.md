@@ -199,17 +199,33 @@ fixture server must see nothing but the event stream, and no token may appear in
 the arguments) and against a shell that throws (the app must still draw its data,
 over HTTP).
 
-**Still HTTP, still carrying the token: the event stream.** `EventSource` cannot
-send a header, so `/api/events` appends `?token=` and the shell keeps injecting the
-token for it. Finishing that means the shell subscribing to the engine's events and
-re-emitting them as Tauri events the page subscribes to — a defined next step, not
-something this change claims. Until then the token is out of every *request* but
-still in the document.
+**The event stream moved too.** `EventSource` cannot send a header, so the page
+used to open `/api/events?token=…` itself — the last thing in the document that
+needed the token. Now the shell reads that stream in process
+(`getwort_engine::desktop::relay_events`, one SSE frame at a time) and re-emits each
+frame on a Tauri event channel (`getwort-event`); `web/src/stream.ts` listens for it
+when IPC is available and keeps the `EventSource` path only for a browser tab. The
+shell reconnects every two seconds, quietly: an engine that restarted is not an
+error the user should have to see.
+
+**And so the token left the document.** `shell_init_script` no longer emits
+`apiToken` at all — only the pairing code and its deadline, which are shown to the
+user and are not this credential. That is the claim Phase A asked for, and it is
+asserted in `the_token_never_reaches_the_document`: whatever the settings hold, the
+script contains neither the field nor the value.
+
+The consequence is deliberate: in a shell whose IPC fails, the page's fallback to
+HTTP now has **no** token and reports a 401 rather than quietly carrying a
+credential. A shell that cannot proxy is a shell to restart, and saying so is
+better than leaking.
 
 | Claim | Where |
 | --- | --- |
-| the page makes no HTTP request on the desktop path, and passes no token | `web/test/ipc.mjs` (7 assertions, run by `UI · renders`) |
-| a shell that throws falls back instead of white-screening | same file (3 assertions) |
+| the page makes no HTTP request on the desktop path, and passes no token | `web/test/ipc.mjs` (9 assertions, run by `UI · renders`) |
+| the page listens on the shell's channel, opens no SSE stream of its own, and a frame from the shell changes the interface | same file |
+| a shell that throws falls back instead of white-screening, and moves to the engine's own stream | same file (4 assertions) |
+| the token is not in the injected script | `engine/src/desktop.rs`, `the_token_never_reaches_the_document` |
+| a frame reaches the shell as the browser would have seen it, and a keep-alive is not an event | same file, `the_shell_is_handed_the_same_frames_a_browser_would_see`, `a_keep_alive_is_not_an_event` |
 | the token the shell holds is the one that arrives; a stale one is 401 | `engine/src/desktop.rs` tests, `the_shell_sends_the_token_the_page_never_held` |
 | three refusals happen before a socket is opened | same file, `the_path_has_to_be_a_path`, `only_the_four_methods_the_interface_uses`, `the_origin_has_to_be_the_engines_own_loopback` |
 | the shell compiles and wires the command | `src-tauri/src/main.rs` (`api_request`, `generate_handler!`, `manage(EngineOrigin)`) — **compiled by CI, never run here** |

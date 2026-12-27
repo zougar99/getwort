@@ -2,9 +2,11 @@
 //!
 //! The engine stopped publishing the API token and the pairing code over HTTP
 //! (audit S3/C4): any page on the machine could read them off `/api/state`. The
-//! desktop shell therefore hands its own webview the two values **in-process**,
-//! through an initialisation script that never touches the network — the
-//! transitional shape until the shell exposes them over Tauri IPC instead.
+//! desktop shell therefore hands its own webview the values **in-process**. The API
+//! token is no longer one of them: the window's requests go through the shell's
+//! `api_request` command and its events arrive on the shell's own channel, so the
+//! document is given no token to hold. The pairing code still travels in the
+//! initialisation script, because it is shown to the user.
 //!
 //! That trade has one hazard, and this module is where it is answered: an
 //! initialisation script is injected into every document the webview loads, so a
@@ -83,25 +85,36 @@ pub fn js_string(value: &str) -> String {
 
 /// The script the shell injects before the page loads.
 ///
-/// A frozen object with the two credentials and the pairing deadline. Frozen so a
-/// page (or an injected snippet on a page that should not be there) cannot
-/// reassign it and have a later reader trust the replacement.
+/// A frozen object with the pairing code and its deadline — and, since the API
+/// transport moved in process, **no token**. Frozen so a page (or an injected
+/// snippet on a page that should not be there) cannot reassign it and have a later
+/// reader trust the replacement.
 pub fn shell_init_script(settings: &Settings) -> String {
     let credentials = ShellCredentials::from_settings(settings);
+    // No token. Every request the page makes goes through `api_request` and the
+    // shell adds the token in process (`proxied_request`), and every event arrives
+    // over the shell's channel (`relay_events`) — so nothing in the document needs
+    // it. The pairing code stays: it is shown to the user, and it is not the
+    // credential this change is about.
+    //
+    // The consequence is deliberate and worth stating: in a shell whose IPC has
+    // failed, the page's fallback to HTTP now has no token and reports a 401
+    // instead of quietly carrying a credential. A shell that cannot proxy is a
+    // shell that must be restarted, and saying so is better than leaking.
     format!(
-        "window.__GETWORT_SHELL__ = Object.freeze({{ apiToken: {}, pairingCode: {}, pairingExpiresAt: {}, shell: true }});",
-        js_string(&credentials.api_token),
+        "window.__GETWORT_SHELL__ = Object.freeze({{ pairingCode: {}, pairingExpiresAt: {}, shell: true }});",
         js_string(&credentials.pairing_code),
         credentials.pairing_expires_at
     )
 }
 
-/// The full script the shell injects: the engine's address, then the credentials.
+/// The full script the shell injects: the engine's address, the transport flag, and
+/// the pairing code.
 ///
-/// Both assignments happen before the page's first script, so the UI knows where
-/// the API is and what to authenticate with on its very first request — the app
-/// used to discover one by guessing a port and the other by asking the user
-/// (audit S7).
+/// All three assignments happen before the page's first script, so the UI knows
+/// where the engine is, which transport to use, and what code to show — the app
+/// used to discover the first by guessing a port and the second by asking the user
+/// (audit S7). What it no longer learns is the API token.
 ///
 /// The engine's address is only emitted when it is a loopback `http` origin. A
 /// shell that somehow computed something else gets an empty string, and the UI
@@ -225,6 +238,84 @@ pub fn navigation_allowed(target: &str, engine_base: &str) -> bool {
     // `::1` likewise. A different *port* was already refused above.
     let loopback = |name: &str| matches!(name, "localhost" | "127.0.0.1" | "::1");
     loopback(&host) && loopback(&wanted.1)
+}
+
+// --------------------------------------------------------- the events, in process
+//
+// The interface is live: the engine pushes download progress, settings changes and
+// toasts on `/api/events` (Server-Sent Events). A page that opens that stream itself
+// needs the token in the query string — `EventSource` cannot send a header — which
+// is the last credential the document still had to carry.
+//
+// So the shell reads the stream and hands each frame to the window through Tauri's
+// own event channel ([`relay_events`] does the reading; the shell does the
+// emitting). The page then holds no token at all for events, and the SSE endpoint
+// stops being the desktop's dependency: it stays, because a browser tab uses it.
+
+/// Relay the engine's event stream, one SSE payload at a time, until it ends.
+///
+/// Returns `Ok(())` when the stream closed cleanly and `Err` when the engine could
+/// not be reached — the shell reconnects on both, because an engine that restarted
+/// is not an error the user should have to see. `on_event` receives the raw JSON of
+/// one frame: parsing belongs to the page, which already has the types.
+pub async fn relay_events<F>(base: &str, token: &str, mut on_event: F) -> Result<(), String>
+where
+    F: FnMut(&str),
+{
+    use futures_util::StreamExt;
+
+    let origin = engine_origin(base)?;
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|error| format!("could not build an HTTP client: {error}"))?;
+    // No timeout: this request is meant to stay open. A timeout here would turn a
+    // quiet engine into a reconnect every sixty seconds.
+    let mut request = client.get(format!("{origin}/api/events"));
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("the event stream did not open: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the event stream answered {status}"));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut pending = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("the event stream broke: {error}"))?;
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        // Frames are separated by a blank line. A chunk can end mid-frame, so only
+        // complete frames are dispatched and the rest stays in `pending`.
+        while let Some(end) = pending.find("\n\n") {
+            let frame: String = pending.drain(..end + 2).collect();
+            if let Some(payload) = sse_payload(&frame) {
+                on_event(&payload);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `data:` lines of one SSE frame, joined with newlines.
+///
+/// `None` for a frame that carries no data: the engine opens the stream with a
+/// comment (`: connected`) and a proxy may add keep-alives, and neither is an event.
+fn sse_payload(frame: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in frame.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
 }
 
 // ------------------------------------------------------- the page's own requests
@@ -375,33 +466,32 @@ mod tests {
     }
 
     #[test]
-    fn a_token_that_tries_to_break_out_stays_inside_its_literal() {
+    fn a_pairing_code_that_tries_to_break_out_stays_inside_its_literal() {
         // The payload's text is allowed to appear — inside the string it is inert.
         // What must not happen is a quote that ends the literal and turns the rest
-        // into code, so the assertion is on the *structure*: four delimiters
-        // (`apiToken` and `pairingCode`), never six.
+        // into code, so the assertion is on the *structure*: two delimiters (the
+        // pairing code), never four.
         let hostile = "\"; window.pwned = 1; //";
-        let script = shell_init_script(&settings(hostile, "ABCD-1234"));
+        let script = shell_init_script(&settings("token-that-stays-home", hostile));
         assert_eq!(
             unescaped_quotes(&script),
-            4,
-            "the token may not close its own literal: {script}"
+            2,
+            "the code may not close its own literal: {script}"
         );
         assert!(script.contains("\\\""), "the quote is escaped: {script}");
         assert_eq!(
-            script.matches("apiToken: ").count(),
+            script.matches("pairingCode: ").count(),
             1,
             "one assignment, not two"
         );
-        // The escaped form is what a parser sees, so the object still has 5 keys.
-        for key in ["apiToken", "pairingCode", "pairingExpiresAt", "shell"] {
+        for key in ["pairingCode", "pairingExpiresAt", "shell"] {
             assert!(script.contains(key), "{key} survives");
         }
     }
 
     #[test]
     fn a_closing_script_tag_cannot_end_the_block() {
-        let script = shell_init_script(&settings("</script><script>alert(1)</script>", ""));
+        let script = shell_init_script(&settings("", "</script><script>alert(1)</script>"));
         assert!(!script.contains("</script>"), "no raw end tag: {script}");
         assert!(!script.contains("<script>"), "no raw open tag either");
     }
@@ -409,7 +499,9 @@ mod tests {
     #[test]
     fn the_script_carries_the_values_and_nothing_url_shaped() {
         let script = shell_init_script(&settings("deadbeef", "WXYZ-9876"));
-        assert!(script.contains("apiToken: \"deadbeef\""));
+        // The token is *not* in the document any more: the shell adds it in process.
+        assert!(!script.contains("deadbeef"), "the token reached the page: {script}");
+        assert!(!script.contains("apiToken"), "no token field at all: {script}");
         assert!(script.contains("pairingCode: \"WXYZ-9876\""));
         assert!(script.contains("pairingExpiresAt: 1700000000000"));
         assert!(script.contains("Object.freeze"));
@@ -422,6 +514,18 @@ mod tests {
     }
 
     #[test]
+    fn the_token_never_reaches_the_document() {
+        // The claim Phase A makes, stated where it can be checked: whatever the
+        // settings hold, the script the window receives contains no token.
+        let long = "x".repeat(64);
+        for token in ["deadbeef", "a b\"c", "\u{1}", long.as_str()] {
+            let script = shell_init_script(&settings(token, "CODE-1"));
+            assert!(!script.contains("apiToken"), "field present for {token:?}");
+            assert!(!script.contains(token), "value present for {token:?}");
+        }
+    }
+
+    #[test]
     fn the_ipc_shape_and_the_script_shape_agree() {
         let credentials = ShellCredentials::from_settings(&settings("tok", "CODE-1"));
         let json = serde_json::to_value(&credentials).expect("serde");
@@ -431,13 +535,13 @@ mod tests {
         assert!(json.get("api_token").is_none(), "no snake_case duplicate");
 
         let script = shell_init_script(&settings("tok", "CODE-1"));
-        assert!(script.contains("\"tok\""));
+        assert!(!script.contains("\"tok\""), "the IPC shape may carry it, the script may not");
         assert!(script.contains("\"CODE-1\""));
     }
 
     #[test]
     fn control_characters_are_escaped_not_passed_through() {
-        let script = shell_init_script(&settings("a\u{1}b\nc", ""));
+        let script = shell_init_script(&settings("", "a\u{1}b\nc"));
         assert!(script.contains("\\u0001"));
         assert!(script.contains("\\n"));
         assert!(!script.contains('\n'), "the script stays one line");
@@ -677,5 +781,85 @@ mod tests {
         let script = bootstrap_script(&settings("token", "code"), "http://127.0.0.1:5178");
         assert!(script.contains("window.__GETWORT_IPC__ = true"));
         assert!(script.contains("window.__GETWORT_ENGINE__ = \"http://127.0.0.1:5178\""));
+    }
+
+    // ------------------------------------------------------ the events, end to end
+
+    /// Two frames and a comment over a real socket: the shell must see two payloads
+    /// and must not invent one from the keep-alive.
+    #[tokio::test]
+    async fn the_shell_is_handed_the_same_frames_a_browser_would_see() {
+        use axum::body::{Body, Bytes};
+        use axum::http::Response;
+        use axum::routing::get;
+        use axum::Router;
+        use futures_util::stream;
+
+        let app = Router::new().route(
+            "/api/events",
+            get(|| async {
+                let frames = stream::iter(vec![
+                    Ok::<Bytes, std::io::Error>(Bytes::from(": connected\n\n")),
+                    Ok(Bytes::from("data: {\"type\":\"hello\"}\n\n")),
+                    Ok(Bytes::from("data: {\"type\":\"toast\"}\ndata: \"level\":\"info\"}\n\n")),
+                ]);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(frames))
+                    .expect("a valid response")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        relay_events(&format!("http://{address}"), "", |payload| {
+            if let Ok(mut guard) = sink.lock() {
+                guard.push(payload.to_string());
+            }
+        })
+        .await
+        .expect("the stream closed cleanly");
+
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "saw {payloads:?}");
+        assert_eq!(payloads[0], "{\"type\":\"hello\"}");
+        // Multi-line data is joined with a newline, as the SSE format says.
+        assert!(payloads[1].contains("\n"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_answers_unauthorized_is_an_error_not_an_empty_live_view() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new().route("/api/events", get(|| async { StatusCode::UNAUTHORIZED }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let error = relay_events(&format!("http://{address}"), "stale", |_| {})
+            .await
+            .expect_err("a 401 is not a stream");
+        assert!(error.contains("401"), "{error}");
+        server.abort();
+    }
+
+    #[test]
+    fn a_keep_alive_is_not_an_event() {
+        assert_eq!(sse_payload(": connected\n\n"), None);
+        assert_eq!(sse_payload("data: {}\n\n"), Some("{}".to_string()));
+        assert_eq!(sse_payload("data: a\ndata: b\n"), Some("a\nb".to_string()));
+        // No leading space is legal too, and both spellings must survive.
+        assert_eq!(sse_payload("data:{}"), Some("{}".to_string()));
+        assert_eq!(sse_payload("event: hello\n\n"), None);
     }
 }

@@ -139,6 +139,10 @@ const base = `http://127.0.0.1:${server.address().port}`;
  */
 function mount({ ipc, invokeFn }) {
   const errors = [];
+  /** Every `listen(channel, handler)` the page made, so a frame can be delivered. */
+  const listened = [];
+  /** How many `EventSource`s the page opened: over IPC there must be none. */
+  const sources = [];
   const dom = new JSDOM(readFileSync(join(dist, 'index.html'), 'utf8'), {
     // The real shell serves the bundle from `tauri://localhost`; the origin here
     // is irrelevant because the IPC path may not use the network at all.
@@ -148,7 +152,17 @@ function mount({ ipc, invokeFn }) {
   });
   const { window } = dom;
 
-  window.__TAURI__ = { core: { invoke: invokeFn } };
+  window.__TAURI__ = {
+    core: { invoke: invokeFn },
+    event: {
+      listen: async (event, handler) => {
+        listened.push({ event, handler });
+        return () => {
+          listened.splice(listened.indexOf(handler), 1);
+        };
+      },
+    },
+  };
   if (ipc) window.__GETWORT_IPC__ = true;
 
   window.matchMedia = (query) => ({
@@ -179,6 +193,7 @@ function mount({ ipc, invokeFn }) {
   window.EventSource = class {
     constructor(url) {
       this.url = url;
+      sources.push(url);
       this.readyState = 0;
       setTimeout(() => {
         this.readyState = 1;
@@ -205,7 +220,7 @@ function mount({ ipc, invokeFn }) {
   window.addEventListener('unhandledrejection', (event) => errors.push(String(event.reason)));
 
   window.eval(readFileSync(bundle, 'utf8'));
-  return { window, errors };
+  return { window, errors, listened, sources };
 }
 
 // ============================================================ phase 1: over IPC
@@ -258,6 +273,26 @@ ok(
   'a credential appears in the IPC arguments',
 );
 
+// The live interface, over the shell's own channel rather than a stream the page
+// opened itself: that stream is the last thing that needed the token.
+const channel = first.listened.find((entry) => entry.event === 'getwort-event');
+ok('the page subscribed to the shell\'s event channel', Boolean(channel), `listened: ${first.listened.map((e) => e.event).join(', ') || 'nothing'}`);
+ok(
+  'the page opened no SSE stream of its own',
+  first.sources.length === 0,
+  `EventSource: ${first.sources.join(', ')}`,
+);
+if (channel) {
+  channel.handler({ payload: JSON.stringify({ type: 'toast', level: 'info', message: 'hello-from-the-shell' }) });
+  await sleep(300);
+  const afterToast = first.window.document.body.textContent || '';
+  ok(
+    'a frame from the shell changes the interface',
+    /hello-from-the-shell/.test(afterToast),
+    'the toast the shell delivered is not on screen',
+  );
+}
+
 const nonStreaming = httpRequests.filter((path) => !path.startsWith('/api/events'));
 ok(
   'the API never touched HTTP',
@@ -301,6 +336,11 @@ ok(
   'the page fell back to HTTP for the rest of the session',
   fallbackHttp.some((path) => path.startsWith('/api/')),
   `HTTP saw: ${fallbackHttp.join(', ') || 'nothing'}`,
+);
+ok(
+  'a shell that throws leaves the page on the engine\'s own stream',
+  second.sources.length > 0,
+  'the page never opened an EventSource after the shell failed',
 );
 ok(
   'the fallback asked once, not once per request',

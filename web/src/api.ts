@@ -1,5 +1,5 @@
-import { engineBase, isDesktopShell, shellCredentialsNow } from './desktop';
-import { ipcAvailable, ipcRequest, type IpcMethod } from './ipc';
+import { engineBase, isDesktopShell } from './desktop';
+import { ipcRequest, ipcUsable, noteIpcFailure, type IpcMethod } from './ipc';
 import type {
   DailyReport,
   Download,
@@ -41,15 +41,14 @@ function mergeSecurity<T extends { settings: Settings; security?: SecuritySummar
 const TOKEN_KEY = 'getwort.token';
 
 /**
- * The token the desktop shell injected, held in memory for the life of the page.
- *
- * It is read synchronously at module load, so the very first request already
- * carries it: the app used to greet its own user with `window.prompt` because the
- * page had no other way to learn a token the shell knew all along (audit S7).
+ * There is no `shellToken` any more, and its absence is the point: the desktop's
+ * requests go through `api_request` (the shell adds the engine's token in process)
+ * and its events arrive over the shell's channel, so the document is given no
+ * token to hold. What remains below is the *browser* path — a tab that paired, or
+ * one the user pasted a token into — and the shell's own 401 message.
  */
-const shellToken = shellCredentialsNow()?.apiToken ?? '';
 
-/** True when this page is the desktop shell, where the token is authoritative. */
+/** True when this page is the desktop shell, where a 401 means a broken shell. */
 const inShell = isDesktopShell();
 
 /** The token from `localStorage` — the plain-browser path, no longer the primary one. */
@@ -74,7 +73,7 @@ export function adoptToken(token: string): void {
 }
 
 function currentToken(): string {
-  return adoptedToken || shellToken || storedToken();
+  return adoptedToken || storedToken();
 }
 
 function authHeaders(): Record<string, string> {
@@ -93,15 +92,8 @@ function authHeaders(): Record<string, string> {
  * token (`EventSource` cannot send a header); `docs/architecture/DESKTOP-BRIDGE.md`
  * records that as the remaining half.
  */
-/**
- * Set once when the shell fails to proxy a request, and never cleared for the life
- * of the page: a shell that cannot answer the first request will not answer the
- * twentieth, and a per-request retry would double every call in a broken app.
- */
-let ipcBroken = false;
-
 async function send(path: string, init?: RequestInit) {
-  if (ipcAvailable() && !ipcBroken) {
+  if (ipcUsable()) {
     const method = (init?.method ?? 'GET').toUpperCase() as IpcMethod;
     const body = typeof init?.body === 'string' ? init.body : undefined;
     const reply = await ipcRequest(method, path, body);
@@ -109,7 +101,7 @@ async function send(path: string, init?: RequestInit) {
     // Any other status is the engine's answer and is returned as it stands, so a
     // 401 stays a 401 and keeps the error the user should read.
     if (reply.status !== 0) return reply;
-    ipcBroken = true;
+    noteIpcFailure();
     console.warn('[getwort] the desktop shell could not proxy a request; using HTTP instead');
   }
   return fetch(engineBase() + path, {
