@@ -3,18 +3,26 @@
 //! Every other test in this repository asks the engine nicely: pause, resume,
 //! cancel. A user whose machine loses power, or whose app is ended from Task
 //! Manager, does none of those things. So this test starts a real engine process,
-//! lets it get a few megabytes into a file, sends it `SIGKILL`, then starts a
-//! second process on the same data folder and asks the fixture server what it was
-//! asked for.
+//! lets it get megabytes into a file, sends it `SIGKILL`, then starts a second
+//! process on the same data folder and asks the fixture server what it was asked
+//! for.
 //!
 //! Two things are being measured, and they are different:
 //!
 //! 1. **Recovery**: the download finishes after a kill, and the file on disk is
 //!    byte-for-byte the file the server has, with the checksum the user asked for.
 //! 2. **Resumption**: the second process asked for the bytes it did not have —
-//!    with `Range` starting at the position it had persisted, and with `If-Range`
-//!    carrying the ETag, so a file that changed overnight is not stitched together
-//!    from two different files.
+//!    `Range` starting well past zero — and sent `If-Range` with the ETag, so a
+//!    file that changed overnight is not stitched together from two files.
+//!
+//! The resume point cannot be read directly here: the default store is SQLite
+//! (`getwort.db`) and this test does not link a SQLite client. So it is
+//! *bracketed* instead — the engine cannot resume from further than the progress
+//! it reported a moment before the kill, and it must resume from at least the
+//! floor, because a save happens every 1.5 s and the download is deliberately
+//! slow enough that 1.5 s is a known number of bytes. A restart from zero would
+//! land outside the bracket, and would also be visible as the whole file being
+//! served twice.
 //!
 //! The fixture is a hand-written HTTP server so it can be slow on purpose (slow
 //! enough to kill mid-transfer) and so it can record exactly what was requested.
@@ -33,15 +41,21 @@ use serde_json::{json, Value};
 
 /// Big enough that a kill lands in the middle of it at any plausible speed.
 const SIZE: usize = 16 * 1024 * 1024;
+/// Rate the first download is held to, so "1.5 s of unsaved progress" is a known
+/// number of bytes rather than a guess about the runner's disk and CPU.
+const RATE: u64 = 2 * 1024 * 1024;
+/// The kill happens once the engine reports this much.
+const KILL_AFTER: u64 = 12 * 1024 * 1024;
+/// And it must resume from at least this much: six seconds of download at
+/// [`RATE`] cannot leave less than three megabytes unsaved, so four is a floor
+/// that a restart from zero cannot reach.
+const RESUME_FLOOR: u64 = 4 * 1024 * 1024;
 /// How much of the file a piece of the fixture body is worth.
 const CHUNK: usize = 64 * 1024;
-/// 64 KiB every 8 ms is about 8 MiB/s: fast enough to be quick, slow enough that
-/// the engine is still downloading when the kill arrives.
-const TICK: Duration = Duration::from_millis(8);
+/// 64 KiB every 2 ms when the rate limiter is off: about 32 MiB/s, fast enough
+/// that the engine is not waiting on the fixture.
+const TICK: Duration = Duration::from_millis(2);
 const ETAG_V1: &str = "\"getwort-v1\"";
-/// The kill happens once the engine reports this much; the run then proves the
-/// resume started here and not at zero.
-const KILL_AFTER: u64 = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------- the fixture
 
@@ -50,6 +64,15 @@ struct Hit {
     if_range: Option<String>,
     status: u16,
     served: usize,
+}
+
+impl Hit {
+    fn start(&self) -> Option<u64> {
+        let range = self.range.as_deref()?;
+        let spec = range.trim().strip_prefix("bytes=")?;
+        let (start, _) = spec.split_once('-')?;
+        start.trim().parse().ok()
+    }
 }
 
 struct Fixture {
@@ -85,6 +108,13 @@ impl Fixture {
                 status: hit.status,
                 served: hit.served,
             })
+            .collect()
+    }
+
+    fn summary(&self) -> Vec<(u16, Option<String>, Option<String>)> {
+        self.hits()
+            .iter()
+            .map(|hit| (hit.status, hit.range.clone(), hit.if_range.clone()))
             .collect()
     }
 }
@@ -253,8 +283,8 @@ fn start_engine(dir: &Path) -> Engine {
         .env("GETWORT_HOST", "127.0.0.1")
         .env("GETWORT_DATA_DIR", dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(log_file(&dir.join("engine-out.log"))))
+        .stderr(Stdio::from(log_file(&dir.join("engine-err.log"))))
         .spawn()
         .expect("the engine binary is built by cargo test");
 
@@ -264,6 +294,14 @@ fn start_engine(dir: &Path) -> Engine {
         port,
         dir: dir.to_path_buf(),
     }
+}
+
+fn log_file(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("a log file next to the data folder")
 }
 
 fn wait_for_port(dir: &Path) -> u16 {
@@ -284,6 +322,41 @@ fn wait_for_port(dir: &Path) -> u16 {
     panic!("the engine never published a port in {path:?}");
 }
 
+/// Everything a failure needs to explain itself: what the engine says about the
+/// download, what it wrote in its own log, and what is on disk.
+fn diagnose(port: u16, dir: &Path) -> String {
+    let (_, downloads) = request(port, "GET", "/api/downloads", None);
+    let (_, logs) = request(port, "GET", "/api/logs", None);
+    let err = std::fs::read_to_string(dir.join("engine-err.log")).unwrap_or_default();
+    let out = std::fs::read_to_string(dir.join("engine-out.log")).unwrap_or_default();
+    let db = std::fs::metadata(dir.join("getwort.db"))
+        .map(|meta| format!("{} bytes", meta.len()))
+        .unwrap_or_else(|_| "<no getwort.db>".to_string());
+    let files: Vec<String> = std::fs::read_dir(dir.join("downloads"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    let length = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    format!("{} ({length} bytes)", entry.file_name().to_string_lossy())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "downloads: {downloads}\nlogs: {logs}\nstore: {db}\ndownload folder: {files:?}\n\
+         engine stderr: {}\nengine stdout: {}",
+        tail(&err, 3000),
+        tail(&out, 1500)
+    )
+}
+
+fn tail(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let start = chars.len().saturating_sub(limit);
+    chars[start..].iter().collect()
+}
+
 // ------------------------------------------------------------- a small client
 
 fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
@@ -291,9 +364,8 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, Str
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
-    );
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     if let Some(body) = body {
         head.push_str("content-type: application/json\r\n");
         head.push_str(&format!("content-length: {}\r\n", body.len()));
@@ -317,7 +389,9 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, Str
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
     let payload = &raw[split + 4..];
-    let chunked = headers.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
     let text = if chunked {
         decode_chunks(payload)
     } else {
@@ -333,7 +407,8 @@ fn decode_chunks(payload: &[u8]) -> String {
         let Some(end) = rest.windows(2).position(|window| window == b"\r\n") else {
             break;
         };
-        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..end]).trim(), 16).unwrap_or(0);
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..end]).trim(), 16)
+            .unwrap_or(0);
         rest = &rest[end + 2..];
         if size == 0 || rest.len() < size {
             break;
@@ -344,79 +419,85 @@ fn decode_chunks(payload: &[u8]) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn downloads(port: u16) -> Value {
+fn only(port: u16) -> Value {
     let (status, body) = request(port, "GET", "/api/downloads", None);
     assert!(status == 200, "GET /api/downloads answered {status}: {body}");
     let value: Value = serde_json::from_str(&body).expect("downloads is JSON");
-    match value.get("downloads") {
-        Some(list) => list.clone(),
-        None if value.is_array() => value,
-        None => value,
-    }
-}
-
-fn only(port: u16) -> Value {
-    let list = downloads(port);
-    let list = list.as_array().cloned().expect("an array of downloads");
+    let list = value
+        .get("downloads")
+        .and_then(|list| list.as_array())
+        .cloned()
+        .expect("an array of downloads");
     assert_eq!(list.len(), 1, "exactly one download: {list:?}");
     list[0].clone()
 }
 
-fn wait_until<T, F>(what: &str, seconds: u64, mut check: F) -> T
-where
-    F: FnMut() -> Option<T>,
-{
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+fn status_of(record: &Value) -> String {
+    record
+        .get("status")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn downloaded_of(record: &Value) -> u64 {
+    record
+        .get("downloaded")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0)
+}
+
+/// Wait until the running engine reports this much progress, and return what it
+/// reported: the resume point can be no further than that.
+fn wait_for_progress(engine: &Engine, dir: &Path, threshold: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut last = String::new();
     while Instant::now() < deadline {
-        if let Some(value) = check() {
-            return value;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("timed out after {seconds}s waiting for {what}");
-}
-
-fn persisted_position(dir: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let download = value
-        .get("downloads")
-        .and_then(|list| list.as_array())
-        .and_then(|list| list.first())?;
-    Some(
-        download
-            .get("segments")
-            .and_then(|list| list.as_array())
-            .map(|segments| {
-                segments
-                    .iter()
-                    .map(|segment| segment.get("pos").and_then(|pos| pos.as_u64()).unwrap_or(0))
-                    .sum()
-            })
-            .unwrap_or(0),
-    )
-}
-
-/// Wait until the running engine has both made progress *and written it down*.
-///
-/// The second half is not a detail: the engine throttles its state writes, so a
-/// process killed a fraction of a second after it starts has legitimately saved
-/// nothing. Killing there would test the throttle, not the recovery.
-fn wait_for_persisted_progress(engine: &Engine, dir: &Path, threshold: u64) -> u64 {
-    wait_until("progress to be written to state.json", 180, || {
         let record = only(engine.port);
-        let downloaded = record
-            .get("downloaded")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        if downloaded < threshold {
-            return None;
+        last = record.to_string();
+        let status = status_of(&record);
+        let downloaded = downloaded_of(&record);
+        if status == "failed" || status == "canceled" || status == "completed" {
+            // Reaching the end before the kill point would make the test measure
+            // nothing: there was no crash to recover from.
+            panic!(
+                "the download reached {status} before the kill point:\n{last}\n---\n{}",
+                diagnose(engine.port, dir)
+            );
         }
-        persisted_position(dir).filter(|position| *position >= threshold / 2)
-    })
+        if downloaded >= threshold {
+            return downloaded;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!(
+        "timed out after 180s waiting for {threshold} bytes of progress\n\
+         last record: {last}\n---\n{}",
+        diagnose(engine.port, dir)
+    );
 }
 
-fn add(port: u16, url: &str, dir: &Path, checksum: Option<&str>) -> Value {
+/// Wait for the restarted engine to reach a conclusion, and say what happened if
+/// it never does.
+fn wait_for_outcome(engine: &Engine, dir: &Path, what: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let record = only(engine.port);
+        last = record.to_string();
+        match status_of(&record).as_str() {
+            "completed" | "failed" | "canceled" => return record,
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!(
+        "timed out after 180s waiting for {what}\nlast record: {last}\n---\n{}",
+        diagnose(engine.port, dir)
+    );
+}
+
+fn add(port: u16, url: &str, dir: &Path, checksum: Option<&str>, limit: Option<u64>) -> Value {
     let mut body = json!({
         "url": url,
         "dir": dir.join("downloads").to_string_lossy(),
@@ -427,8 +508,14 @@ fn add(port: u16, url: &str, dir: &Path, checksum: Option<&str>) -> Value {
         body["checksum"] = json!(checksum);
         body["checksumType"] = json!("sha256");
     }
+    if let Some(limit) = limit {
+        body["limit"] = json!(limit);
+    }
     let (status, text) = request(port, "POST", "/api/downloads", Some(&body.to_string()));
-    assert!(status == 200 || status == 201, "POST /api/downloads answered {status}: {text}");
+    assert!(
+        status == 200 || status == 201,
+        "POST /api/downloads answered {status}: {text}"
+    );
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
@@ -472,25 +559,23 @@ fn sha256_hex(data: &[u8]) -> String {
             ]);
         }
         for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7)
-                ^ w[index - 15].rotate_right(18)
-                ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17)
-                ^ w[index - 2].rotate_right(19)
-                ^ (w[index - 2] >> 10);
+            let s0 =
+                w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
+            let s1 =
+                w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
             w[index] = w[index - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[index - 7])
                 .wrapping_add(s1);
         }
         let mut v = h;
-        for index in 0..64 {
+        for (index, constant) in K.iter().enumerate() {
             let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
             let ch = (v[4] & v[5]) ^ ((!v[4]) & v[6]);
             let temp1 = v[7]
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[index])
+                .wrapping_add(*constant)
                 .wrapping_add(w[index]);
             let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
             let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
@@ -531,44 +616,31 @@ fn a_download_survives_the_process_being_killed() {
     let mut engine = start_engine(&dir);
     // The checksum is the user's, checked by the engine after the recovery: a
     // resumed file that is subtly wrong must not be presented as finished.
-    add(engine.port, &url, &dir, Some(&sha256_hex(&body)));
-    wait_for_persisted_progress(&engine, &dir, KILL_AFTER);
+    add(engine.port, &url, &dir, Some(&sha256_hex(&body)), Some(RATE));
+    let reported = wait_for_progress(&engine, &dir, KILL_AFTER);
 
     kill(&mut engine);
 
-    // What the dead process left behind: the progress it had flushed, and a part
-    // file that is preallocated to the full size (so its length proves nothing
-    // about progress - the segments in state.json are the record).
-    let resume_at = persisted_position(&dir).expect("state.json was written before the kill");
-    assert!(
-        resume_at > 0,
-        "the kill left no progress in state.json, so there is nothing to resume"
-    );
+    // What the dead process left behind: a part file, preallocated to the full
+    // size (so its length proves nothing about progress), and the store's own
+    // record of how far the segments had got.
     let part = dir.join("downloads").join("big.bin.getwort.part");
     assert!(part.exists(), "a killed download keeps its .part for the retry");
     assert_eq!(
-        std::fs::metadata(&part).unwrap().len() as u64,
+        std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0),
         SIZE as u64,
         "the part file is preallocated, which is exactly why its length is not progress"
     );
+    let served_before: usize = fixture.hits().iter().map(|hit| hit.served).sum();
 
     let reconnected = start_engine(&dir);
-    let record = wait_until("the restarted engine to finish the download", 180, || {
-        let record = only(reconnected.port);
-        let status = record
-            .get("status")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        match status {
-            "completed" | "failed" | "canceled" => Some(record),
-            _ => None,
-        }
-    });
+    let record = wait_for_outcome(&reconnected, &dir, "the restarted engine to finish it");
 
-    let status = record.get("status").and_then(|value| value.as_str()).unwrap_or("");
+    let status = status_of(&record);
     assert_eq!(
         status, "completed",
-        "the restarted engine did not finish it: {record}"
+        "the restarted engine did not finish it: {record}\n---\n{}",
+        diagnose(reconnected.port, &dir)
     );
     assert_eq!(
         record.get("verified").and_then(|value| value.as_bool()),
@@ -578,60 +650,65 @@ fn a_download_survives_the_process_being_killed() {
 
     let file = dir.join("downloads").join("big.bin");
     let on_disk = std::fs::read(&file).expect("the finished file exists");
-    assert_eq!(on_disk.len(), SIZE, "and it is the whole file");
-    assert_eq!(
-        sha256_hex(&on_disk),
-        sha256_hex(&body),
-        "the bytes after a recovery are the bytes the server has"
-    );
-    assert_eq!(on_disk, body, "and not merely the same length");
+    assert_eq!(on_disk, body, "the bytes after a recovery are the bytes the server has");
     assert!(
         !part.exists(),
         "a completed download has no .part left behind"
     );
 
-    // The measurement that makes this a resume and not a restart: the second
-    // process asked for the bytes it did not have, and said which copy of the
-    // file those bytes belong to.
+    // The measurement that makes this a resume and not a restart.
     let hits = fixture.hits();
-    let wanted = format!("bytes={resume_at}-{}", SIZE - 1);
-    let resume_hit = hits.iter().find(|hit| {
-        hit.range.as_deref() == Some(wanted.as_str())
-            && hit.if_range.as_deref() == Some(ETAG_V1)
-    });
+    let resumed = hits
+        .iter()
+        .find(|hit| {
+            hit.status == 206
+                && hit.if_range.as_deref() == Some(ETAG_V1)
+                && hit
+                    .start()
+                    .is_some_and(|start| start >= RESUME_FLOOR && start <= reported)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a resume request between {RESUME_FLOOR} and {reported} bytes \
+                 carrying If-Range {ETAG_V1}; the server saw {:?}",
+                fixture.summary()
+            )
+        });
+    let resume_at = resumed.start().unwrap_or(0);
+    let remaining = SIZE as u64 - resume_at;
     assert!(
-        resume_hit.is_some(),
-        "expected a resume request {wanted} with If-Range {ETAG_V1} after the kill; \
-         the server saw {:?}",
-        hits.iter()
-            .map(|hit| (hit.status, hit.range.clone(), hit.if_range.clone()))
-            .collect::<Vec<_>>()
+        resumed.served as u64 <= remaining + 1024 * 1024,
+        "the resume sent {remaining}+ bytes for the {remaining} that were missing \
+         (it started at {resume_at})"
     );
 
     let served: usize = hits.iter().map(|hit| hit.served).sum();
     assert!(
-        served <= SIZE + 2 * 1024 * 1024,
-        "the file was served twice: {served} bytes for a {SIZE} byte file across \
-         {} requests (a restart from zero would be about {})",
+        served <= SIZE + 10 * 1024 * 1024,
+        "the file was served twice: {served} bytes for a {SIZE} byte file across {} \
+         requests, {served_before} of them before the kill (a restart from zero would \
+         be about {})",
         hits.len(),
-        SIZE + resume_at as usize
+        SIZE + served_before
     );
-    drop(reconnected);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
+    const OLD: usize = 4 * 1024 * 1024;
+    const NEW: usize = 3 * 1024 * 1024;
+
     let dir = unique_dir("changed");
-    let old = pattern(4 * 1024 * 1024, 0);
-    let new = pattern(3 * 1024 * 1024, 13);
+    let old = pattern(OLD, 0);
+    let new = pattern(NEW, 13);
     let fixture = Fixture::new(old);
     let url = start_fixture(fixture.clone());
 
     let mut engine = start_engine(&dir);
-    add(engine.port, &url, &dir, None);
-    wait_for_persisted_progress(&engine, &dir, 1024 * 1024);
+    add(engine.port, &url, &dir, None, Some(1024 * 1024));
+    wait_for_progress(&engine, &dir, 2 * 1024 * 1024);
 
     kill(&mut engine);
 
@@ -640,22 +717,13 @@ fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
     fixture.replace(new.clone(), "\"getwort-v2\"");
 
     let reconnected = start_engine(&dir);
-    let record = wait_until("the restarted engine to deal with the new copy", 180, || {
-        let record = only(reconnected.port);
-        let status = record
-            .get("status")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        match status {
-            "completed" | "failed" | "canceled" => Some(record),
-            _ => None,
-        }
-    });
+    let record = wait_for_outcome(&reconnected, &dir, "the restarted engine to deal with it");
 
-    let status = record.get("status").and_then(|value| value.as_str()).unwrap_or("");
+    let status = status_of(&record);
     assert_eq!(
         status, "completed",
-        "a file that changed is not an error the user has to fix by hand: {record}"
+        "a file that changed is not an error the user has to fix by hand: {record}\n---\n{}",
+        diagnose(reconnected.port, &dir)
     );
     assert_eq!(
         record.get("size").and_then(|value| value.as_u64()),
@@ -666,20 +734,17 @@ fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
     let file = dir.join("downloads").join("big.bin");
     let on_disk = std::fs::read(&file).expect("the finished file exists");
     assert_eq!(
-        on_disk,
-        new,
+        on_disk, new,
         "the new copy, whole: not the old bytes with the new tail stitched on"
     );
 
-    let hits = fixture.hits();
     assert!(
-        hits.iter()
+        fixture
+            .hits()
+            .iter()
             .any(|hit| hit.status == 200 && hit.if_range.as_deref() == Some(ETAG_V1)),
-        "the server should have answered the stale resume with the whole new file; \
-         it saw {:?}",
-        hits.iter()
-            .map(|hit| (hit.status, hit.range.clone(), hit.if_range.clone()))
-            .collect::<Vec<_>>()
+        "the server should have answered the stale resume with the whole new file; it saw {:?}",
+        fixture.summary()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
