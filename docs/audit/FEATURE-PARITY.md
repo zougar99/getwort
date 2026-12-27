@@ -136,7 +136,19 @@ can cite.
 
 **The browser workflow is runtime-verified too** (run `52054227724`, `Browser · a real browser loads the package and talks to the host`, 22 assertions): from an extension page, through `connectNative`, an add with a SHA-256 lands a 3 MiB file on disk, the engine reports `verified: true`, the test hashes the same file with `node:crypto`, a wrong checksum fails with "Checksum mismatch — expected … got …", a second identical link is refused once `duplicateCheck` is on, and pause → resume → cancel work on a transfer that is genuinely moving. That run also found a real bug: the host quoted a body the caller had already serialised, so every such add was a `400` with `"[object Object]"` for an explanation.
 
-What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, and the "hand it back to the browser when GetWort fails" path.
+The fixture is instrumented, because a server that honours `Range` proves only that it *could* serve pieces. What the server recorded, and what is asserted:
+
+| claim | what the record shows |
+| --- | --- |
+| the engine used more than one connection | a throttled 1 MiB file (8 KiB every 30 ms): several distinct `Range` starts and **max overlap 3** — a fast file finishes in milliseconds, where "two at once" measures the scheduler rather than the engine |
+| it did not fetch the file twice | the ranges together served 1 048 577 bytes for a 1 048 576-byte file |
+| a resume continues | after pause + resume the server received requests starting at 1 089 536 and 40 960, and served **2 015 232 bytes for 2 015 232 remaining** — the remainder, not the file |
+| a cancel cleans up | the cancelled download's own `.part` is gone (a *failed* one keeps its file on purpose: that is what retry resumes from) |
+| a server without `Range` | a route that always answers 200 with the whole body completes with the right SHA-256 |
+
+Two of those numbers were wrong before they were right, and both mistakes are the kind that makes a suite lie: the first version measured four ranges in three milliseconds and called the overlap 1, and the second summed three different downloads of the same path into one "resume" figure that looked like a 3× re-download.
+
+What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, the "hand it back to the browser when GetWort fails" path, **recovery across an engine restart** (resume within one session is proven above; the restart is not), and the error cases — expired links, redirects, a dead network, a full disk.
 
 **The desktop itself is now runtime-verified** (run `52047291575`, `Desktop · the real window, driven`): the Tauri shell starts on a Windows runner, its WebView2 is driven over CDP, the bundle renders, `__GETWORT_IPC__` is true, the document holds no token, a download added through the shell's transport answers 200, the interface updates from an event, and the file lands on disk. What remains runtime-unverified about the desktop is the tray menu, notification banners and high-DPI layout.
 
