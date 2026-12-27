@@ -30,6 +30,9 @@ import { join } from 'node:path';
 const SIZE = 3 * 1024 * 1024;
 const SLOW_SIZE = 2 * 1024 * 1024;
 const PLAIN_SIZE = 1024 * 1024;
+// Small enough to finish quickly, long enough that four range requests are provably
+// in flight together: at 8 KiB every 30 ms, a quarter of a mebibyte takes ~1 s.
+const SEGMENTED_SIZE = 1024 * 1024;
 
 /** The fixture's bytes: a repeating pattern, so the hash is stable everywhere. */
 function pattern(length, seed = 0) {
@@ -41,11 +44,13 @@ function pattern(length, seed = 0) {
 const deterministic = pattern(SIZE);
 const slow = pattern(SLOW_SIZE, 7);
 const plain = pattern(PLAIN_SIZE, 13);
+const segmented = pattern(SEGMENTED_SIZE, 21);
 const sha = (buffer) => createHash('sha256').update(buffer).digest('hex');
 export const HASHES = {
   deterministic: sha(deterministic),
   slow: sha(slow),
   plain: sha(plain),
+  segmented: sha(segmented),
 };
 
 /**
@@ -85,6 +90,7 @@ function buildServer() {
       '/deterministic.bin': deterministic,
       '/slow.bin': slow,
       '/plain.bin': plain,
+      '/segmented.bin': segmented,
     };
     const body = bodies[path];
     if (!body) {
@@ -131,7 +137,10 @@ function buildServer() {
     }
     res.writeHead(status, headers);
 
-    if (path !== '/slow.bin') {
+    // Throttled routes: slow by design, so an action (or a second connection) has a
+    // window to happen while the body is still being written.
+    const throttled = path === '/slow.bin' || path === '/segmented.bin';
+    if (!throttled) {
       res.end(slice);
       return;
     }
@@ -296,18 +305,50 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
 
     // 4 — segmentation, from the server's own record rather than from the engine's
     // word. A fixture that merely honours `Range` proves nothing about whether more
-    // than one connection was used; these three assertions do.
-    const path = '/deterministic.bin';
-    const served = stats.bytes(path);
-    const starts = stats.starts(path);
-    const overlap = stats.overlap(path);
-    evidence.segmentation = { requests: stats.requests(path).length, starts: starts.slice(0, 8), overlap, served, size: SIZE };
+    // than one connection was used.
+    //
+    // This is a *throttled* file on purpose. The 3 MiB above finishes in a few
+    // milliseconds, so "two connections at once" would be a measurement of the
+    // scheduler rather than of the engine — the first version of this assertion read
+    // 4 distinct ranges and a maximum overlap of 1, which says more about how short
+    // each request was than about how many sockets were open.
+    const segPath = '/segmented.bin';
+    const segAdd = await native(page, {
+      cmd: 'request',
+      method: 'POST',
+      path: '/api/downloads',
+      body: {
+        url: `${fixture.base}${segPath}`,
+        dir,
+        connections: 4,
+        start: true,
+        checksum: HASHES.segmented,
+        checksumType: 'sha256',
+      },
+    });
+    const segId = asObject(segAdd?.body)?.added?.[0]?.id;
+    check('the engine accepted the segmented file', Number(segAdd?.status) === 200, `HTTP ${segAdd?.status}`);
+    const segDone = await waitFor(page, (entry) => entry.id === segId && !['downloading', 'queued'].includes(entry.status), 180_000, 'segmented completion');
+
+    const served = stats.bytes(segPath);
+    const starts = stats.starts(segPath);
+    const overlap = stats.overlap(segPath);
+    evidence.segmentation = {
+      requests: stats.requests(segPath).length,
+      starts: starts.slice(0, 8),
+      overlap,
+      served,
+      size: SEGMENTED_SIZE,
+      status: segDone?.status,
+      connections: stats.requests(segPath).filter((entry) => entry.method !== 'HEAD').length,
+    };
+    check('the segmented download completed', segDone?.status === 'completed', `${segDone?.status}: ${segDone?.error ?? segDone?.__last ?? ''}`);
     check('the engine asked for more than one range', starts.length >= 2, `starts: ${starts.join(', ')}`);
     check('at least two connections were open at once', overlap >= 2, `max overlap ${overlap}`);
     check(
       'the ranges together are the file, not two copies of it',
-      served >= SIZE && served <= SIZE * 1.15,
-      `served ${served} for ${SIZE}`,
+      served >= SEGMENTED_SIZE && served <= SEGMENTED_SIZE * 1.15,
+      `served ${served} for ${SEGMENTED_SIZE}`,
     );
 
     // 5 — a checksum that does not match fails loudly rather than silently.
