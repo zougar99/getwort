@@ -193,6 +193,36 @@ jobs:
         run: |
           { echo '### Extension build or typecheck failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - name: Publish the evidence on the pull request
+        # Every claim this job makes has to be readable in the pull request, not in
+        # a log that has expired by the time someone asks. Assertions, sizes,
+        # checksums, the rebuild comparison and the Firefox lint verdict, verbatim.
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          {
+            echo '### Extension · the built package, measured'
+            echo
+            echo '```'
+            grep -E '^(sniffer|capture|pairing|diagnose|i18n|compat): |^[0-9]+/[0-9]+ suites' build.log || true
+            echo
+            ls -l extension/dist/*.zip 2>/dev/null || true
+            sha256sum extension/dist/*.zip 2>/dev/null || true
+            echo
+            echo 'the same tree built a second time, compared:'
+            sha256sum -c /tmp/first.txt 2>/dev/null || echo '(the determinism step did not run)'
+            echo
+            unzip -l extension/dist/*-chrome.zip | tail -2 || true
+            echo '```'
+            echo
+            echo 'Firefox lint (`web-ext lint`):'
+            echo '```'
+            grep -iE 'validation summary|^ *[0-9]+ (errors?|warnings?|notices?)' build.log | tail -6 || echo '(no lint output)'
+            echo '```'
+          } > evidence.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
 
   windows-browser:
     name: Browser · a real browser loads the package and talks to the host
