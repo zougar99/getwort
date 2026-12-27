@@ -64,7 +64,7 @@ async function startFixture() {
 <body>
   <p>Two links. One the app can fetch, one it cannot.</p>
   <a id="take" href="/file.bin">a file the app can fetch</a>
-  <a id="handback" href="/gone.bin">a file the app cannot fetch</a>
+  <a id="handback" href="/gone.bin">a file the app cannot check, and the browser can download</a>
 </body>`;
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(page);
@@ -91,12 +91,21 @@ async function startFixture() {
     // 404 with a body: a browser downloads that body happily, which is what makes
     // "the browser kept its copy" observable. The engine's pre-flight HEAD sees the
     // 404 and tells the extension not to take the link over.
-    entry.status = 404;
+    // The link the *app* cannot fetch and the *browser* can: a HEAD the server
+    // refuses (a WAF that answers 500 to HEAD, which is the case this pre-flight
+    // exists for) while the GET is an ordinary attachment. A 404 would be simpler
+    // and would prove less: Chromium shows the body of a 404 rather than saving it,
+    // so there would be no browser download to observe - the first version of this
+    // test asserted a download that a 404 never becomes.
     const body = GONE_BODY;
-    // `Content-Disposition: attachment` matters: without it the browser *navigates*
-    // to the 404 body instead of downloading it, and "the browser kept its copy"
-    // would be unobservable rather than false.
-    res.writeHead(404, {
+    if (entry.method === 'HEAD') {
+      entry.status = 500;
+      res.writeHead(500, { 'Content-Length': 0 });
+      res.end();
+      return;
+    }
+    entry.status = 200;
+    res.writeHead(200, {
       'Content-Type': 'text/plain; charset=utf-8',
       'Content-Length': body.length,
       'Content-Disposition': 'attachment; filename="gone.txt"',
@@ -293,7 +302,7 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
       expected: fixture.gone.length,
     };
     record(
-      'a link the engine cannot fetch is downloaded by the browser',
+      'a link the app refuses to take is downloaded by the browser',
       Boolean(browserCopy) && handbackSize === fixture.gone.length,
       browserCopy ? `${handbackSize} bytes, expected ${fixture.gone.length}` : 'the browser never wrote it',
     );
