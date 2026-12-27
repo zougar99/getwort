@@ -750,13 +750,36 @@ pages are held to `tsconfig.all.json`, which reports how many typing gaps remain
 (202 today, from 251) — a ratchet, per file, printed by CI on every run.
 
 The build is what is tested: `extension/test/run.mjs` builds first, then runs six
-suites (sniffer, capture, pairing, diagnose, i18n, compat — 168 cases), three of
+suites (sniffer, capture, pairing, diagnose, i18n, compat — 24 cases), three of
 them against `dist/chrome/background.js` in a `vm` with a `chrome` stand-in. That
-proves the logic and not the packaging, which is what the `browser-e2e` CI job is
-for: a real Chromium loads the built folder, the MV3 worker starts, the popup is
-screenshotted, and the page opens the native messaging pipe to a `getwort-host`
-built from the same commit — a proxied `GET /api/state` answers 200 while the same
-request from the page is 401, because only the host has the engine's token.
+proves the logic and not the packaging.
+
+The packaging is what the `windows-browser` CI job is for, and it asserts seven
+things in a browser, not in a stand-in: the MV3 worker starts; `chrome.runtime.id`
+read from inside the popup is the id the manifest `key` derives; the popup loads
+and is screenshotted; `chrome.runtime.connectNative('com.getwort.host')` launches
+the `getwort-host` built from the same commit and answers a `ping` with the engine's
+port; a proxied `GET /api/state` answers 200 while the same request straight from
+the page is 401 — because only the host holds the engine's token. Further up the
+same job, the host is pinged by hand with a browser's argv and the registration is
+read back out of the registry, so a failure says which of the four died.
+
+It runs on `windows-latest` and with Playwright's Chromium rather than branded
+Chrome. Both choices are forced. Branded Chrome stopped honouring
+`--load-extension` in 2025, so it cannot load an unpacked build; and on Linux a
+Chromium started with `--user-data-dir` resolves native hosts inside that profile,
+where — with the manifest in six product directories *and* three system-wide ones
+*and* the profile itself — the Playwright build still reported "Native host has
+exited" without ever executing the manifest's `path` (the wrapper that logs its own
+argv was never run, while the extension's own error changed from "not found" to
+"has exited", so something was being read and it was not our file). Windows finds
+hosts through the registry, which is a path this branch already proves by querying
+it three times: install, runtime, uninstall.
+
+`extension/test/browser/host-ping.mjs` is the same ping without a browser — a
+framed `{"cmd":"ping"}` on stdin, the origin as the first argument, the reply
+asserted — so a host that cannot start fails in seconds with a reason instead of
+six minutes later as "Native host has exited".
 
 ## 5. Desktop shell (`src-tauri/`)
 
