@@ -76,6 +76,11 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | D12 | Stats | `stats.rs` | `history.rs`, `dash.rs` calendar | IMP · CON · TST | none |
 | D13 | Announcements | `announcements.rs` | — | **MISSING** | minor |
 | D14 | Design system | `design/` + `docs/design-system.md` | `web/src/styles.css` + accent tokens; dialogs trap Tab, hand the focus back on close, and only the top dialog answers Escape (`web/test/smoke.mjs`, 6 assertions) | IMP | Prism's is documented and shared |
+| D15 | In-app keyboard shortcuts | menu accelerators in `app/src-tauri` | `web/src/shortcuts.ts`: one table of bindings that the Settings page renders and that the window handler is typed against (`Record<ActionId, () => void>`, so a documented key without a handler fails `tsc`). Ctrl/⌘ N, K, F, A, `/`, Esc at window level; `x`, `o`, Ctrl/⌘ ⏎ on the row and the dialog. Keys a text field needs (Ctrl+A, `/`) stay with the field, and an open dialog keeps the keyboard except Escape (`web/test/smoke.mjs`, 14 assertions) | IMP · TST | still no OS-level global hotkey: that is D4 |
+
+D15 is not one of the 56 compared capabilities: Prism's equivalent is a Tauri menu accelerator, and
+that was not audited. The row exists so the shortcut work has a place in the record, and so it is not
+mistaken for the OS-level hotkey in D4, which is still missing.
 
 ## 5. Extension surface
 

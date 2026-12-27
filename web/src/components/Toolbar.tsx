@@ -1,4 +1,3 @@
-import { useEffect, useRef } from 'react';
 import type { Filter, Stats } from '../types';
 import { formatSpeed } from '../format';
 import { useT } from '../i18n';
@@ -59,19 +58,9 @@ export function Toolbar({
   onTurbo,
 }: Props) {
   const t = useT();
-  const searchRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-        event.preventDefault();
-        searchRef.current?.focus();
-        searchRef.current?.select();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  // Ctrl+F used to be handled here, which made it work only while the toolbar had focus — the
+  // settings page listed it as a window shortcut and the browser's own Find dialog answered instead.
+  // It belongs to the window handler now (`src/shortcuts.ts`), so there is no listener here.
 
   const subtitle =
     stats.active > 0
@@ -97,7 +86,6 @@ export function Toolbar({
       <div className="search-field">
         <Search size={15} />
         <input
-          ref={searchRef}
           type="search"
           placeholder={t('toolbar.search')}
           value={query}

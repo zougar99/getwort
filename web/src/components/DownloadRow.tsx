@@ -154,6 +154,12 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
           onSelect(download.id);
         }
         if (event.key === 'o' && isDone) void actions.open(download.id);
+        // `x` ticks the row the focus is on, so a multi-selection can be built without a mouse:
+        // Tab to a row, x, Tab on, x. Shift+x extends from the last ticked row, like Shift+click.
+        if (event.key.toLowerCase() === 'x' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          onSelect(download.id, { toggle: true, range: event.shiftKey });
+        }
       }}
       onDoubleClick={() => {
         if (isDone) void actions.open(download.id);

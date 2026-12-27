@@ -18,6 +18,7 @@ import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
 import { Toasts } from './components/Toasts';
 import { hasSyntax, matchDownload, parseQuery } from './search';
 import { isRtl, resolveLang, useT } from './i18n';
+import { BINDINGS, matches, type ActionId } from './shortcuts';
 import {
   Command as CommandIcon,
   Download as DownloadIcon,
@@ -244,35 +245,58 @@ export default function App() {
     setAddOpen(true);
   };
 
+  /**
+   * One handler per action in `shortcuts.ts`. The `Record<ActionId, …>` type is the
+   * point: a binding added to the table without an action here fails `tsc`, so the
+   * settings list cannot promise a key the window does not answer.
+   */
+  const shortcutActions: Record<ActionId, () => void> = {
+    new: () => openAdd(),
+    palette: () => setPaletteOpen((open) => !open),
+    search: () => {
+      const field = document.querySelector('.search-field input') as HTMLInputElement | null;
+      field?.focus();
+      field?.select();
+    },
+    'select-all': () => setCheckedIds(filtered.map((download) => download.id)),
+    escape: () => {
+      if (paletteOpen) setPaletteOpen(false);
+      else if (addOpen) setAddOpen(false);
+      else if (settingsOpen) setSettingsOpen(false);
+      else if (selectedId) setSelectedId(null);
+      else if (checkedIds.length) setCheckedIds([]);
+    },
+  };
+  const shortcutActionsRef = useRef(shortcutActions);
+  shortcutActionsRef.current = shortcutActions;
+
+  // Read inside the window listener, which is registered once: a dialog being open has to be read
+  // from a ref, or the handler would close over the state as it was when the effect first ran.
+  const dialogOpen = paletteOpen || addOpen || settingsOpen;
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const typing = target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName);
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') {
+      const typing = Boolean(target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+      for (const binding of BINDINGS) {
+        if (!matches(event, binding)) continue;
+        // Escape is the one key a dialog answers itself; the window only hears it when no
+        // dialog is open, because `Modal` stops the propagation of its own Escape.
+        // A field keeps the keys that belong to a field (Ctrl+A, `/`) and the window keeps the rest.
+        if (typing && !binding.whileTyping) continue;
+        // A dialog owns the keyboard while it is open: only Escape (handled by `Modal` itself) gets
+        // through, so Ctrl+A inside the add dialog selects the URL being typed, not the list behind it.
+        if (dialogOpenRef.current && binding.action !== 'escape') continue;
         event.preventDefault();
-        openAdd();
+        shortcutActionsRef.current[binding.action]();
         return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
-        return;
-      }
-      if (event.key === 'Escape') {
-        if (paletteOpen) setPaletteOpen(false);
-        else if (addOpen) setAddOpen(false);
-        else if (settingsOpen) setSettingsOpen(false);
-        else if (selectedId) setSelectedId(null);
-        return;
-      }
-      if (!typing && event.key === '/') {
-        event.preventDefault();
-        (document.querySelector('.search-field input') as HTMLInputElement | null)?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [addOpen, settingsOpen, selectedId, paletteOpen]);
+  }, []);
 
   // Paste a link anywhere → offer to download it.
   useEffect(() => {
@@ -509,8 +533,8 @@ export default function App() {
             ) : null}
 
             {checked.length > 0 ? (
-              <div className="bulk-bar" role="region" aria-label="Bulk actions">
-                <span className="bulk-count">
+              <div className="bulk-bar" role="region" aria-label={t('bulk.label')}>
+                <span className="bulk-count" aria-live="polite">
                   {checked.length} {t('common.selected')}
                 </span>
                 <div className="bulk-actions">
@@ -528,7 +552,7 @@ export default function App() {
                   </button>
                   <select
                     className="input mono select-inline"
-                    aria-label="Set priority"
+                    aria-label={t('bulk.priority')}
                     value=""
                     onChange={(event) => {
                       const value = Number(event.target.value);

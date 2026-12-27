@@ -17,6 +17,7 @@ import { AutoPilotCard } from './AutoPilotCard';
 import { SOUND_PACKS, previewCue } from '../sound';
 import { notificationPermission, requestNotificationPermission } from '../notify';
 import { LANGUAGES, useT } from '../i18n';
+import { BINDINGS, SCOPED_BINDINGS, keyLabel } from '../shortcuts';
 import { Modal } from './Modal';
 import { Row, Switch } from './settings/controls';
 import { SECTIONS, type SectionId } from './settings/sections';
@@ -2320,17 +2321,18 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 <div className="settings-card">
                   <div className="card-title">Keyboard shortcuts</div>
                   <div className="shortcut-grid">
-                    {[
-                      ['Ctrl + N', 'New download'],
-                      ['Ctrl + F', 'Search the list'],
-                      ['Ctrl + Enter', 'Start the download in the dialog'],
-                      ['/', 'Focus the search field'],
-                      ['Esc', 'Close a dialog or the details panel'],
-                      ['o', 'Open a finished file (details selected)'],
-                    ].map(([keys, action]) => (
-                      <div className="shortcut" key={keys}>
-                        <kbd>{keys}</kbd>
-                        <span>{action}</span>
+                    {/* Rendered from the table the key handler is typed against, so this list
+                        cannot name a key the window does not answer. */}
+                    {BINDINGS.map((binding) => (
+                      <div className="shortcut" key={`${binding.action}-${binding.key}`}>
+                        <kbd>{keyLabel(binding)}</kbd>
+                        <span>{t(binding.label)}</span>
+                      </div>
+                    ))}
+                    {SCOPED_BINDINGS.map((entry) => (
+                      <div className="shortcut" key={entry.keys}>
+                        <kbd>{entry.keys}</kbd>
+                        <span>{t(entry.label)}</span>
                       </div>
                     ))}
                   </div>

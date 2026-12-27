@@ -11,6 +11,16 @@ export const LANGUAGES: { id: Lang; label: string; native: string; rtl?: boolean
 type Dict = Record<string, string>;
 
 const en: Dict = {
+  'shortcut.tick': 'Tick the focused row (Shift+x extends)',
+  'bulk.label': 'Bulk actions',
+  'bulk.priority': 'Set priority',
+  'shortcut.new': 'New download',
+  'shortcut.palette': 'Command palette',
+  'shortcut.search': 'Search the list',
+  'shortcut.selectAll': 'Select every download shown',
+  'shortcut.escape': 'Close a dialog, the details panel, or the selection',
+  'shortcut.submit': 'Start the download in the dialog',
+  'shortcut.open': 'Open a finished file (details selected)',
   'app.starting': 'Starting GetWort',
   'app.waking': 'Waking up the download engine…',
   'brand.tagline': 'DOWNLOAD MANAGER',
@@ -83,6 +93,16 @@ const en: Dict = {
 };
 
 const ar: Dict = {
+  'shortcut.tick': 'تحديد الصف المركز عليه (Shift+x يوسّع التحديد)',
+  'bulk.label': 'إجراءات جماعية',
+  'bulk.priority': 'تعيين الأولوية',
+  'shortcut.new': 'تحميل جديد',
+  'shortcut.palette': 'لوحة الأوامر',
+  'shortcut.search': 'البحث في القائمة',
+  'shortcut.selectAll': 'تحديد كل التحميلات المعروضة',
+  'shortcut.escape': 'إغلاق نافذة أو لوحة التفاصيل أو التحديد',
+  'shortcut.submit': 'بدء التحميل من النافذة',
+  'shortcut.open': 'فتح ملف مكتمل (في لوحة التفاصيل)',
   'app.starting': 'جاري تشغيل GetWort',
   'app.waking': 'نوقظ محرّك التحميل…',
   'brand.tagline': 'مدير التحميلات',
@@ -155,6 +175,16 @@ const ar: Dict = {
 };
 
 const fr: Dict = {
+  'shortcut.tick': 'Cocher la ligne sélectionnée (Maj+x étend)',
+  'bulk.label': 'Actions groupées',
+  'bulk.priority': 'Définir la priorité',
+  'shortcut.new': 'Nouveau téléchargement',
+  'shortcut.palette': 'Palette de commandes',
+  'shortcut.search': 'Rechercher dans la liste',
+  'shortcut.selectAll': 'Tout sélectionner',
+  'shortcut.escape': 'Fermer une boîte, le panneau de détails ou la sélection',
+  'shortcut.submit': 'Lancer le téléchargement depuis la boîte',
+  'shortcut.open': 'Ouvrir un fichier terminé',
   ...en,
   'nav.new': 'Nouveau téléchargement',
   'nav.library': 'Bibliothèque',
