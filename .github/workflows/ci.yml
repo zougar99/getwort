@@ -290,9 +290,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
-          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $downloads = Join-Path $env:RUNNER_TEMP 'getwort-browser-downloads'
+          New-Item -ItemType Directory -Force -Path $data, $downloads | Out-Null
           $env:GETWORT_DATA_DIR = $data
           $env:GETWORT_PORT = '5178'
+          # The browser test writes its download here, and the assertion on the bytes
+          # reads the same directory: one path, not two that could disagree.
+          $env:GETWORT_E2E_DOWNLOAD_DIR = $downloads
           $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err"
           try {
             $health = $null

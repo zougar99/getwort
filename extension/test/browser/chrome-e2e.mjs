@@ -22,6 +22,8 @@
  *                         installed Google Chrome; empty = bundled Chromium)
  *   GETWORT_ENGINE_PORT   port the engine listens on (default 5178)
  *   GETWORT_E2E_HEADFUL   1 = show the window (use `xvfb-run -a` on a runner)
+ *   GETWORT_E2E_DOWNLOAD_DIR  when set, run the full download workflow and write
+ *                         the file there (see `download-workflow.mjs`)
  *   GETWORT_E2E_EVIDENCE  where to write the JSON result (default e2e.json)
  */
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -29,6 +31,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { runDownloadWorkflow } from './download-workflow.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extensionPath = resolve(here, '..', '..', 'dist', 'chrome');
@@ -196,6 +199,14 @@ try {
     direct === 401,
     `HTTP ${direct}`,
   );
+
+  // A ping is not a download. When the job gives this test a directory, run the
+  // workflow a user performs — add, fetch, verify, duplicate, pause, resume,
+  // cancel — every request through the same native pipe as the ping above.
+  const downloadDir = process.env.GETWORT_E2E_DOWNLOAD_DIR || '';
+  if (downloadDir) {
+    await runDownloadWorkflow({ page, dir: downloadDir, check, evidence });
+  }
 
   evidence.passed = true;
 } catch (error) {
