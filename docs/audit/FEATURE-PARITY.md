@@ -15,7 +15,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 |---|---|---|---|---|---|
 | E1 | Multi-connection segmented download | `crates/prism-engine/src/segmented/{supervisor,table,worker,writer}.rs` | `engine/src/job.rs` (`plan_segments`, workers claim/steal) | IMP · CON · TST (13 integration) | none functional |
 | E2 | Dynamic segment stealing | `segmented/supervisor.rs` | `job.rs` `workers_claim_then_steal_the_largest_tail` | IMP · TST | none |
-| E3 | Resume after restart | `resume.rs`, `parts.rs` | `job.rs` + `store.rs` checkpoint (`a_checkpoint_only_resumes_the_playlist_it_belongs_to`) | IMP · TST | none |
+| E3 | Resume after restart | `resume.rs`, `parts.rs` | `job.rs` + the store's checkpoint, **measured across a real `SIGKILL`** (`engine/tests/recovery.rs`, run `52095571109`) | IMP · RT | none for a killed process; a crash *during* the store's own write is not covered |
 | E4 | Range probe / unknown size | `http/fetcher.rs` | `probe.rs`, `plans_one_segment_for_unknown_size` | IMP · TST | none |
 | E5 | Retry with backoff | `backoff.rs` | retry in `job.rs`/`manager.rs` (no dedicated backoff module) | IMP · partially TST | Prism's backoff is a tested unit; GetWort's is inline |
 | E6 | Per-host connection limits | `hostlimits.rs` | `hosts.rs` (learned caps, parked hosts) | IMP · TST | GetWort *learns* a cap and stores it — a GetWort improvement |
@@ -64,7 +64,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 |---|---|---|---|---|---|
 | D1 | Tray + close-to-tray | `app/src-tauri/src/tray.rs`, `main.rs:248-254,402` | `src-tauri/src/main.rs` tray | IMP · CON | none |
 | D2 | Single instance | `tauri-plugin-single-instance` | `engine/src/single.rs` file lock (`instance_lock_tests`) | IMP · TST | none |
-| D3 | Window state restore | `tauri-plugin-window-state` | — (window built at runtime, no restore) | **MISSING** | position/size lost between runs |
+| D3 | Window state restore | `tauri-plugin-window-state` | `engine/src/window_state.rs` (pure rule + 10 tests) and `src-tauri/src/main.rs` (`restore_window`/`remember_window`), `window.json` in the data folder | IMP · TST · RT | none: a window that fits is put back whole, one that does not keeps a grabbable strip |
 | D4 | Global shortcut | `tauri-plugin-global-shortcut` | — | **MISSING** | small, real |
 | D5 | In-app update | `tauri-plugin-updater`, signed `latest.json`, checkpointed | `/api/update` check only (`api.rs:1053-1070`) | IMP (check) · **no install** | user downloads manually |
 | D6 | Notifications | `tauri-plugin-notification` | Web Notifications API (`web/src/notify.ts`) | IMP · CON | works only while the webview lives |
@@ -124,7 +124,7 @@ can cite.
 | E11 FTP | MISSING | **still missing.** The blocker is unchanged: `ftp://user:pass@…` would put credentials into `state.json`, `/api/state`, the export and the logs |
 | M9 antivirus | MISSING | **IMP · CON · TST** — `50f67f1`, run `51988074324` |
 | M10 site extraction | MISSING | **still missing** (no extractor; `pilot.rs` pipelines are a different thing) |
-| D3 window state | MISSING | **still missing** |
+| D3 window state | MISSING | **IMP · TST · RT** — `window.json` written on move/resize and read back on start (commit `f5e2488`, run `52092434927`; the desktop job asserts `1024x768+0+0` in the file after the window is driven). The rule is in the engine, not in a plugin: a saved position on a monitor that is gone comes back fully on screen |
 | D4 global shortcut | MISSING | **still missing** |
 | D13 announcements | MISSING | **still missing** |
 | X9 e2e harness | MISSING | **present, on two levels**: a real browser loads the built extension, starts the MV3 worker and talks to a real `getwort-host` (`Browser · a real browser loads the package and talks to the host`, run `52039730794`, 7 assertions); and the desktop's own bundle is mounted twice in jsdom — over IPC and against a shell that fails (`web/test/ipc.mjs`, 10 assertions) |
@@ -148,9 +148,47 @@ The fixture is instrumented, because a server that honours `Range` proves only t
 
 Two of those numbers were wrong before they were right, and both mistakes are the kind that makes a suite lie: the first version measured four ranges in three milliseconds and called the overlap 1, and the second summed three different downloads of the same path into one "resume" figure that looked like a 3× re-download.
 
-What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, the "hand it back to the browser when GetWort fails" path, **recovery across an engine restart** (resume within one session is proven above; the restart is not), and the error cases — expired links, redirects, a dead network, a full disk.
+What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, the "hand it back to the browser when GetWort fails" path, and the error cases — expired links, redirects, a dead network, a full disk. Recovery across an engine *restart* is no longer in that list: it is measured against a killed process in the section at the end of this file.
 
 **The desktop itself is now runtime-verified** (run `52047291575`, `Desktop · the real window, driven`): the Tauri shell starts on a Windows runner, its WebView2 is driven over CDP, the bundle renders, `__GETWORT_IPC__` is true, the document holds no token, a download added through the shell's transport answers 200, the interface updates from an event, and the file lands on disk. What remains runtime-unverified about the desktop is the tray menu, notification banners and high-DPI layout.
 
-So the shortfall is now **5 outright missing** (E11, M10, D3, D4, D13), 4 partially done (M3, M7, D5,
+So the shortfall is now **4 outright missing** (E11, M10, D4, D13), 4 partially done (M3, M7, D5,
 P2) and one capability that is done for requests and half done for the event stream (P4).
+
+## Recovery after a kill — what was measured, 2026-12-27
+
+`engine/tests/recovery.rs` starts a **real engine process**, lets it get megabytes into a file, sends it
+`SIGKILL` (no handler, no flush), then starts a second process on the same data folder. The fixture is a
+hand-written HTTP server that records every `Range` and `If-Range` it is sent. Run `52095571109`:
+
+```
+getwort-measure: killed at 12943148 bytes, resumed at 10436396 of 16777216,
+                 23118037 bytes served in total across 3 requests, checksum verified
+getwort-measure: the file changed 4194304 -> 3145728 bytes across the kill;
+                 the stale If-Range "getwort-v1" fetched 3145728 bytes of the new copy
+                 and the file on disk is the new copy whole
+```
+
+Read those numbers carefully, because they are the whole claim:
+
+* **12 943 148 bytes were in flight when the process died, and the restart asked for bytes from
+  10 436 396** — the progress that had been written down, not zero and not what the UI had drawn.
+  About 2.5 MB was in flight but unsaved; a save happens every 1.5 s, so that is expected, and it is
+  re-fetched rather than trusted.
+* the resume carried **`If-Range: "getwort-v1"`**, and the final file equals the fixture byte for byte
+  with `verified: true` on the checksum, so the resumed bytes belong to the same file as the old ones.
+* 23 118 037 bytes served for a 16 777 216-byte file is one copy plus the wasted part of the killed
+  connection (the fixture keeps writing into a dead socket until the write fails). A restart from zero
+  would have been about 29.7 MB, and the test asserts against that.
+* the second test replaces the file **while the app is closed** (new ETag, 4 MiB → 3 MiB, different
+  bytes). The stale `If-Range` gets a `200` with the whole new body; the engine now takes that body from
+  zero and truncates the preallocated part file to the new length. Before this commit it failed with
+  *"The server ignored the resume request — retry restarting this download"*, which is a message that
+  asks a user to diagnose HTTP.
+
+What this does **not** cover yet, in the order it matters: a kill *during* the store's own write (the
+store writes atomically, but nothing kills it mid-rename on purpose), a full disk, a permission error,
+an expired URL or a redirect chain across the restart, a network that disappears mid-transfer, a
+corrupted `getwort.db`, and the multi-segment version of the changed-file case (it fails with a clear
+message instead of adopting the new copy, because the other workers are writing into the same file).
+Those are #43 items, not silent assumptions.
