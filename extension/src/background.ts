@@ -1543,6 +1543,10 @@ async function onDetermining(item, suggest) {
   settled = true;
   await dropBrowserCopy(item.id);
   noteCapture(url, 'handed off');
+  // The Firefox path has always written this down; Chromium did not, so the popup
+  // and the diagnose page showed no decision at all after a successful hand-over -
+  // the one moment a person wants to see that something happened.
+  void rememberDecision(url, 'cancelled', 'handed to the app');
   void guardHandoff(verdict.id, url);
   await askNowOrLater(verdict, name || url);
   if (settings.current.notify) notify('GetWort', `Taking over ${url}`);

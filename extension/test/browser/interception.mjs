@@ -102,7 +102,17 @@ async function startFixture() {
     base,
     requests,
     taken,
-    close: () => new Promise((done) => server.close(done)),
+    // `close()` alone waits for every keep-alive socket to go away, and the browser
+    // and the engine both keep one: the first run of this file hung here for eight
+    // minutes after its last assertion had already failed.
+    close: () => {
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        /* older node */
+      }
+      return new Promise((done) => server.close(() => done()));
+    },
   };
 }
 
@@ -161,10 +171,17 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
   const fixture = await startFixture();
   evidence.interception = { base: fixture.base, bytes: TAKE_SIZE };
   const results = [];
+  const failed = [];
+  // Recorded, then reported at the end: `check()` throws, and one throw would skip
+  // every assertion after it. One run should answer every question it asks.
   const record = (name, ok, detail) => {
     results.push({ name, ok, detail });
     evidence.interception.takeover = results;
-    check(name, ok, detail);
+    try {
+      check(name, ok, detail);
+    } catch (error) {
+      failed.push(String((error && error.message) || error));
+    }
   };
 
   try {
@@ -288,6 +305,10 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
     await tab.close().catch(() => {});
   } finally {
     await fixture.close().catch(() => {});
+  }
+
+  if (failed.length) {
+    throw new Error(failed.join('; '));
   }
 }
 
