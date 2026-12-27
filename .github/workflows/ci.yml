@@ -195,13 +195,19 @@ jobs:
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   windows-browser:
-    name: Browser · real Chrome loads the package and talks to the host
+    name: Browser · a real browser loads the package and talks to the host
     # Not "does it compile". A real Chrome, installed on the runner, loads the
     # package this commit built, waits for the MV3 service worker, screenshots the
     # popup, and opens the native messaging pipe to a `getwort-host` built from the
     # same commit - which in turn talks to a real engine on loopback with a token
     # the browser was never given. The distance between the proxied 200 and the
     # direct 401 *is* the claim that the host authenticates.
+    #
+    # It is Chromium (the open-source build Playwright ships), not branded Google
+    # Chrome: Chrome stopped honouring `--load-extension` in 2025, so it can load an
+    # unpacked build only by hand. Chromium finds native hosts through
+    # `HKCU\Software\Chromium\NativeMessagingHosts`, one of the four keys
+    # `getwort-host --install-native-host` writes.
     #
     # Windows, not Linux, and for a reason that cost a day: a Chromium started with
     # `--user-data-dir` resolves native hosts inside that profile on Linux, and no
@@ -231,7 +237,7 @@ jobs:
           $manifest | Tee-Object -FilePath install.log -Append
           reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" *>&1 | Tee-Object -FilePath install.log -Append
           if ($LASTEXITCODE -ne 0) { throw 'the host is not registered for Chrome' }
-      - name: Playwright, driving the installed Chrome
+      - name: Playwright's Chromium
         shell: pwsh
         run: |
           npm install --no-save playwright@1.49.1
@@ -244,7 +250,6 @@ jobs:
         shell: pwsh
         env:
           GETWORT_ENGINE_PORT: '5178'
-          GETWORT_E2E_CHANNEL: 'chrome'
         run: |
           $ErrorActionPreference = 'Continue'
           $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
@@ -269,7 +274,7 @@ jobs:
             node extension/test/browser/host-ping.mjs 2>&1 | Tee-Object -FilePath ping.log
             if ($LASTEXITCODE -ne 0) { throw 'the host did not answer a ping' }
 
-            "--- the extension in the real Chrome ---" | Tee-Object -FilePath runtime.log -Append
+            "--- the extension in the real browser ---" | Tee-Object -FilePath runtime.log -Append
             node extension/test/browser/chrome-e2e.mjs 2>&1 | Tee-Object -FilePath e2e.log
             $status = $LASTEXITCODE
             "e2e exit: $status" | Tee-Object -FilePath runtime.log -Append
