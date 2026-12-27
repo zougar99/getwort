@@ -1,0 +1,686 @@
+//! What happens to a download when the process is killed, not paused.
+//!
+//! Every other test in this repository asks the engine nicely: pause, resume,
+//! cancel. A user whose machine loses power, or whose app is ended from Task
+//! Manager, does none of those things. So this test starts a real engine process,
+//! lets it get a few megabytes into a file, sends it `SIGKILL`, then starts a
+//! second process on the same data folder and asks the fixture server what it was
+//! asked for.
+//!
+//! Two things are being measured, and they are different:
+//!
+//! 1. **Recovery**: the download finishes after a kill, and the file on disk is
+//!    byte-for-byte the file the server has, with the checksum the user asked for.
+//! 2. **Resumption**: the second process asked for the bytes it did not have —
+//!    with `Range` starting at the position it had persisted, and with `If-Range`
+//!    carrying the ETag, so a file that changed overnight is not stitched together
+//!    from two different files.
+//!
+//! The fixture is a hand-written HTTP server so it can be slow on purpose (slow
+//! enough to kill mid-transfer) and so it can record exactly what was requested.
+//! No new dependency: `cargo test --locked` has to keep working.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// Big enough that a kill lands in the middle of it at any plausible speed.
+const SIZE: usize = 16 * 1024 * 1024;
+/// How much of the file a piece of the fixture body is worth.
+const CHUNK: usize = 64 * 1024;
+/// 64 KiB every 8 ms is about 8 MiB/s: fast enough to be quick, slow enough that
+/// the engine is still downloading when the kill arrives.
+const TICK: Duration = Duration::from_millis(8);
+const ETAG_V1: &str = "\"getwort-v1\"";
+/// The kill happens once the engine reports this much; the run then proves the
+/// resume started here and not at zero.
+const KILL_AFTER: u64 = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------- the fixture
+
+struct Hit {
+    range: Option<String>,
+    if_range: Option<String>,
+    status: u16,
+    served: usize,
+}
+
+struct Fixture {
+    body: Mutex<Vec<u8>>,
+    etag: Mutex<String>,
+    hits: Mutex<Vec<Hit>>,
+    connections: AtomicUsize,
+}
+
+impl Fixture {
+    fn new(body: Vec<u8>) -> Arc<Fixture> {
+        Arc::new(Fixture {
+            body: Mutex::new(body),
+            etag: Mutex::new(ETAG_V1.to_string()),
+            hits: Mutex::new(Vec::new()),
+            connections: AtomicUsize::new(0),
+        })
+    }
+
+    fn replace(&self, body: Vec<u8>, etag: &str) {
+        *self.body.lock().unwrap() = body;
+        *self.etag.lock().unwrap() = etag.to_string();
+    }
+
+    fn hits(&self) -> Vec<Hit> {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|hit| Hit {
+                range: hit.range.clone(),
+                if_range: hit.if_range.clone(),
+                status: hit.status,
+                served: hit.served,
+            })
+            .collect()
+    }
+}
+
+/// A pattern, not zeros: a resume that writes at the wrong offset has to show up
+/// as wrong bytes rather than as plausible ones.
+fn pattern(size: usize, seed: usize) -> Vec<u8> {
+    (0..size).map(|index| ((index * 7 + seed) % 251) as u8).collect()
+}
+
+fn parse_range(spec: &str, total: usize) -> Option<(usize, usize)> {
+    let list = spec.trim().strip_prefix("bytes=")?;
+    let (start, end) = list.split_once('-')?;
+    let start: usize = start.trim().parse().ok()?;
+    let last = total.checked_sub(1)?;
+    let end: usize = if end.trim().is_empty() {
+        last
+    } else {
+        end.trim().parse::<usize>().ok()?.min(last)
+    };
+    (start <= end).then_some((start, end))
+}
+
+fn serve(fixture: Arc<Fixture>, mut stream: TcpStream) {
+    fixture.connections.fetch_add(1, Ordering::Relaxed);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut buffer = Vec::new();
+    let mut piece = [0u8; 4096];
+    loop {
+        match stream.read(&mut piece) {
+            Ok(0) => return,
+            Ok(count) => {
+                buffer.extend_from_slice(&piece[..count]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+                if buffer.len() > 64 * 1024 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buffer).to_string();
+    let mut lines = text.split("\r\n");
+    let _request = lines.next().unwrap_or("");
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let body = fixture.body.lock().unwrap().clone();
+    let etag = fixture.etag.lock().unwrap().clone();
+    let range = headers.get("range").cloned();
+    let if_range = headers.get("if-range").cloned();
+    // RFC 9110: an `If-Range` that does not match means "send the whole thing".
+    let validator_matches = if_range.as_ref().map_or(true, |value| value == &etag);
+
+    let sliced = match (&range, validator_matches) {
+        (Some(spec), true) => parse_range(spec, body.len()),
+        _ => None,
+    };
+
+    let (status, first, count) = match sliced {
+        Some((first, end)) => (206u16, first, end - first + 1),
+        None => (200u16, 0, body.len()),
+    };
+
+    let mut head = String::new();
+    head.push_str(&format!(
+        "HTTP/1.1 {} {}\r\n",
+        status,
+        if status == 206 { "Partial Content" } else { "OK" }
+    ));
+    head.push_str(&format!("content-length: {count}\r\n"));
+    if status == 206 {
+        head.push_str(&format!(
+            "content-range: bytes {first}-{}/{}\r\n",
+            first + count - 1,
+            body.len()
+        ));
+    }
+    head.push_str("accept-ranges: bytes\r\n");
+    head.push_str(&format!("etag: {etag}\r\n"));
+    head.push_str("connection: close\r\n\r\n");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+
+    let mut served = 0usize;
+    let mut offset = first;
+    while served < count {
+        let end = (offset + CHUNK).min(first + count);
+        let slice = &body[offset..end];
+        // A killed client shows up here: the write fails and the fixture records
+        // how much it had managed to send, which is what "mid-transfer" means.
+        if stream.write_all(slice).is_err() || stream.flush().is_err() {
+            break;
+        }
+        served += slice.len();
+        offset = end;
+        std::thread::sleep(TICK);
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+
+    fixture.hits.lock().unwrap().push(Hit {
+        range: range.or_else(|| {
+            // Record the range we actually answered, so a test can look for the
+            // resume request without depending on what the client sent verbatim.
+            (status == 206).then(|| format!("bytes={first}-{}", first + count - 1))
+        }),
+        if_range,
+        status,
+        served,
+    });
+}
+
+fn start_fixture(fixture: Arc<Fixture>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the fixture");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let fixture = fixture.clone();
+            std::thread::spawn(move || serve(fixture, stream));
+        }
+    });
+    format!("http://127.0.0.1:{port}/file.bin")
+}
+
+// ------------------------------------------------------------------ the engine
+
+struct Engine {
+    child: Child,
+    port: u16,
+    dir: PathBuf,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("getwort-recovery-{tag}-{stamp}"));
+    std::fs::create_dir_all(dir.join("downloads")).expect("a writable temp folder");
+    dir
+}
+
+fn start_engine(dir: &Path) -> Engine {
+    // The previous process may have published a port from the same folder; that
+    // file is not evidence about *this* process.
+    let _ = std::fs::remove_file(dir.join("ipc.json"));
+    let child = Command::new(env!("CARGO_BIN_EXE_getwort-server"))
+        .env("GETWORT_PORT", "0")
+        .env("GETWORT_HOST", "127.0.0.1")
+        .env("GETWORT_DATA_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the engine binary is built by cargo test");
+
+    let port = wait_for_port(dir);
+    Engine {
+        child,
+        port,
+        dir: dir.to_path_buf(),
+    }
+}
+
+fn wait_for_port(dir: &Path) -> u16 {
+    let path = dir.join("ipc.json");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(port) = value.get("port").and_then(|port| port.as_u64()) {
+                    if port > 0 {
+                        return port as u16;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the engine never published a port in {path:?}");
+}
+
+// ------------------------------------------------------------- a small client
+
+fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the engine answers");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
+    );
+    if let Some(body) = body {
+        head.push_str("content-type: application/json\r\n");
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    if let Some(body) = body {
+        stream.write_all(body.as_bytes()).unwrap();
+    }
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a response with a header block");
+    let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status: u16 = headers
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let payload = &raw[split + 4..];
+    let chunked = headers.to_ascii_lowercase().contains("transfer-encoding: chunked");
+    let text = if chunked {
+        decode_chunks(payload)
+    } else {
+        String::from_utf8_lossy(payload).to_string()
+    };
+    (status, text)
+}
+
+fn decode_chunks(payload: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut rest = payload;
+    loop {
+        let Some(end) = rest.windows(2).position(|window| window == b"\r\n") else {
+            break;
+        };
+        let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..end]).trim(), 16).unwrap_or(0);
+        rest = &rest[end + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[(size + 2).min(rest.len())..];
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn downloads(port: u16) -> Value {
+    let (status, body) = request(port, "GET", "/api/downloads", None);
+    assert!(status == 200, "GET /api/downloads answered {status}: {body}");
+    let value: Value = serde_json::from_str(&body).expect("downloads is JSON");
+    match value.get("downloads") {
+        Some(list) => list.clone(),
+        None if value.is_array() => value,
+        None => value,
+    }
+}
+
+fn only(port: u16) -> Value {
+    let list = downloads(port);
+    let list = list.as_array().cloned().expect("an array of downloads");
+    assert_eq!(list.len(), 1, "exactly one download: {list:?}");
+    list[0].clone()
+}
+
+fn wait_until<T, F>(what: &str, seconds: u64, mut check: F) -> T
+where
+    F: FnMut() -> Option<T>,
+{
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        if let Some(value) = check() {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out after {seconds}s waiting for {what}");
+}
+
+fn persisted_position(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let download = value
+        .get("downloads")
+        .and_then(|list| list.as_array())
+        .and_then(|list| list.first())?;
+    Some(
+        download
+            .get("segments")
+            .and_then(|list| list.as_array())
+            .map(|segments| {
+                segments
+                    .iter()
+                    .map(|segment| segment.get("pos").and_then(|pos| pos.as_u64()).unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0),
+    )
+}
+
+/// Wait until the running engine has both made progress *and written it down*.
+///
+/// The second half is not a detail: the engine throttles its state writes, so a
+/// process killed a fraction of a second after it starts has legitimately saved
+/// nothing. Killing there would test the throttle, not the recovery.
+fn wait_for_persisted_progress(engine: &Engine, dir: &Path, threshold: u64) -> u64 {
+    wait_until("progress to be written to state.json", 180, || {
+        let record = only(engine.port);
+        let downloaded = record
+            .get("downloaded")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        if downloaded < threshold {
+            return None;
+        }
+        persisted_position(dir).filter(|position| *position >= threshold / 2)
+    })
+}
+
+fn add(port: u16, url: &str, dir: &Path, checksum: Option<&str>) -> Value {
+    let mut body = json!({
+        "url": url,
+        "dir": dir.join("downloads").to_string_lossy(),
+        "fileName": "big.bin",
+        "connections": 1,
+    });
+    if let Some(checksum) = checksum {
+        body["checksum"] = json!(checksum);
+        body["checksumType"] = json!("sha256");
+    }
+    let (status, text) = request(port, "POST", "/api/downloads", Some(&body.to_string()));
+    assert!(status == 200 || status == 201, "POST /api/downloads answered {status}: {text}");
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+// -------------------------------------------------------------------- sha-256
+
+/// The engine is asked to verify a SHA-256, so the test needs its own: verifying
+/// the engine's hash with the engine's own code would prove nothing.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = data.to_vec();
+    let bits = (data.len() as u64) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bits.to_be_bytes());
+
+    for block in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (index, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                block[index * 4],
+                block[index * 4 + 1],
+                block[index * 4 + 2],
+                block[index * 4 + 3],
+            ]);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+        let mut v = h;
+        for index in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ ((!v[4]) & v[6]);
+            let temp1 = v[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[index])
+                .wrapping_add(w[index]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let temp2 = s0.wrapping_add(maj);
+            v[7] = v[6];
+            v[6] = v[5];
+            v[5] = v[4];
+            v[4] = v[3].wrapping_add(temp1);
+            v[3] = v[2];
+            v[2] = v[1];
+            v[1] = v[0];
+            v[0] = temp1.wrapping_add(temp2);
+        }
+        for index in 0..8 {
+            h[index] = h[index].wrapping_add(v[index]);
+        }
+    }
+
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+// --------------------------------------------------------------------- tests
+
+fn kill(engine: &mut Engine) {
+    // SIGKILL on unix, TerminateProcess on windows: no handler, no flush, no
+    // chance to write anything down. This is the power cut in miniature.
+    engine.child.kill().expect("the engine can be killed");
+    let _ = engine.child.wait();
+}
+
+#[test]
+fn a_download_survives_the_process_being_killed() {
+    let dir = unique_dir("kill");
+    let body = pattern(SIZE, 0);
+    let fixture = Fixture::new(body.clone());
+    let url = start_fixture(fixture.clone());
+
+    let mut engine = start_engine(&dir);
+    // The checksum is the user's, checked by the engine after the recovery: a
+    // resumed file that is subtly wrong must not be presented as finished.
+    add(engine.port, &url, &dir, Some(&sha256_hex(&body)));
+    wait_for_persisted_progress(&engine, &dir, KILL_AFTER);
+
+    kill(&mut engine);
+
+    // What the dead process left behind: the progress it had flushed, and a part
+    // file that is preallocated to the full size (so its length proves nothing
+    // about progress - the segments in state.json are the record).
+    let resume_at = persisted_position(&dir).expect("state.json was written before the kill");
+    assert!(
+        resume_at > 0,
+        "the kill left no progress in state.json, so there is nothing to resume"
+    );
+    let part = dir.join("downloads").join("big.bin.getwort.part");
+    assert!(part.exists(), "a killed download keeps its .part for the retry");
+    assert_eq!(
+        std::fs::metadata(&part).unwrap().len() as u64,
+        SIZE as u64,
+        "the part file is preallocated, which is exactly why its length is not progress"
+    );
+
+    let reconnected = start_engine(&dir);
+    let record = wait_until("the restarted engine to finish the download", 180, || {
+        let record = only(reconnected.port);
+        let status = record
+            .get("status")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        match status {
+            "completed" | "failed" | "canceled" => Some(record),
+            _ => None,
+        }
+    });
+
+    let status = record.get("status").and_then(|value| value.as_str()).unwrap_or("");
+    assert_eq!(
+        status, "completed",
+        "the restarted engine did not finish it: {record}"
+    );
+    assert_eq!(
+        record.get("verified").and_then(|value| value.as_bool()),
+        Some(true),
+        "the checksum is verified after a recovery, not only after a clean run: {record}"
+    );
+
+    let file = dir.join("downloads").join("big.bin");
+    let on_disk = std::fs::read(&file).expect("the finished file exists");
+    assert_eq!(on_disk.len(), SIZE, "and it is the whole file");
+    assert_eq!(
+        sha256_hex(&on_disk),
+        sha256_hex(&body),
+        "the bytes after a recovery are the bytes the server has"
+    );
+    assert_eq!(on_disk, body, "and not merely the same length");
+    assert!(
+        !part.exists(),
+        "a completed download has no .part left behind"
+    );
+
+    // The measurement that makes this a resume and not a restart: the second
+    // process asked for the bytes it did not have, and said which copy of the
+    // file those bytes belong to.
+    let hits = fixture.hits();
+    let wanted = format!("bytes={resume_at}-{}", SIZE - 1);
+    let resume_hit = hits.iter().find(|hit| {
+        hit.range.as_deref() == Some(wanted.as_str())
+            && hit.if_range.as_deref() == Some(ETAG_V1)
+    });
+    assert!(
+        resume_hit.is_some(),
+        "expected a resume request {wanted} with If-Range {ETAG_V1} after the kill; \
+         the server saw {:?}",
+        hits.iter()
+            .map(|hit| (hit.status, hit.range.clone(), hit.if_range.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let served: usize = hits.iter().map(|hit| hit.served).sum();
+    assert!(
+        served <= SIZE + 2 * 1024 * 1024,
+        "the file was served twice: {served} bytes for a {SIZE} byte file across \
+         {} requests (a restart from zero would be about {})",
+        hits.len(),
+        SIZE + resume_at as usize
+    );
+    drop(reconnected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start() {
+    let dir = unique_dir("changed");
+    let old = pattern(4 * 1024 * 1024, 0);
+    let new = pattern(3 * 1024 * 1024, 13);
+    let fixture = Fixture::new(old);
+    let url = start_fixture(fixture.clone());
+
+    let mut engine = start_engine(&dir);
+    add(engine.port, &url, &dir, None);
+    wait_for_persisted_progress(&engine, &dir, 1024 * 1024);
+
+    kill(&mut engine);
+
+    // The file is replaced while nobody is looking: a new ETag and different
+    // bytes, so the `If-Range` the engine sends can no longer match.
+    fixture.replace(new.clone(), "\"getwort-v2\"");
+
+    let reconnected = start_engine(&dir);
+    let record = wait_until("the restarted engine to deal with the new copy", 180, || {
+        let record = only(reconnected.port);
+        let status = record
+            .get("status")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        match status {
+            "completed" | "failed" | "canceled" => Some(record),
+            _ => None,
+        }
+    });
+
+    let status = record.get("status").and_then(|value| value.as_str()).unwrap_or("");
+    assert_eq!(
+        status, "completed",
+        "a file that changed is not an error the user has to fix by hand: {record}"
+    );
+    assert_eq!(
+        record.get("size").and_then(|value| value.as_u64()),
+        Some(new.len() as u64),
+        "the size follows the file that exists now"
+    );
+
+    let file = dir.join("downloads").join("big.bin");
+    let on_disk = std::fs::read(&file).expect("the finished file exists");
+    assert_eq!(
+        on_disk,
+        new,
+        "the new copy, whole: not the old bytes with the new tail stitched on"
+    );
+
+    let hits = fixture.hits();
+    assert!(
+        hits.iter()
+            .any(|hit| hit.status == 200 && hit.if_range.as_deref() == Some(ETAG_V1)),
+        "the server should have answered the stale resume with the whole new file; \
+         it saw {:?}",
+        hits.iter()
+            .map(|hit| (hit.status, hit.range.clone(), hit.if_range.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

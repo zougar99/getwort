@@ -279,9 +279,23 @@ impl Shared {
     where
         F: FnOnce(&mut Download),
     {
-        let mut items = self.downloads.lock().unwrap();
-        if let Some(download) = items.iter_mut().find(|download| download.id == id) {
-            change(download);
+        let changed = {
+            let mut items = self.downloads.lock().unwrap();
+            match items.iter_mut().find(|download| download.id == id) {
+                Some(download) => {
+                    change(download);
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            // A change to a record is a change worth writing down. Progress is
+            // recorded through here for every chunk, so without this a process
+            // that is killed - not paused, killed - leaves the *plan* on disk
+            // with its positions at zero and re-downloads what it already had.
+            // `maybe_save` throttles the write to once every 1.5 s.
+            self.mark_dirty();
         }
     }
 
