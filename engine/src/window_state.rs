@@ -187,13 +187,15 @@ mod tests {
         let window = sanitise(Some(state(-50, -50, 8000, 6000)), SCREEN);
         assert_eq!(window.width, 1920);
         assert_eq!(window.height, 1080);
-        assert!(window.x >= -window.width as i32 + VISIBLE_MARGIN);
+        assert!(window.x >= -(window.width as i32) + VISIBLE_MARGIN);
     }
 
     #[test]
     fn a_maximised_window_stays_maximised_whatever_the_numbers_say() {
-        let mut saved = state(0, 0, 10, 10);
-        saved.maximized = true;
+        let saved = WindowState {
+            maximized: true,
+            ..state(0, 0, 10, 10)
+        };
         let window = sanitise(Some(saved), SCREEN);
         assert!(window.maximized);
         assert_eq!(window.width, MIN_WIDTH, "and it still has a sane restore size");
