@@ -77,13 +77,17 @@ function buildServer() {
   const end = (path) => open.set(path, Math.max(0, (open.get(path) || 0) - 1));
 
   const server = createServer((req, res) => {
-    const path = (req.url || '/').split('?')[0];
+    const url = req.url || '/';
+    const path = url.split('?')[0];
+    // Keyed by the **whole URL**, query included: three downloads of `/slow.bin` in
+    // one run (one judged, one duplicated, one paused) must not be summed into one
+    // number, or a resume looks like a re-download of the file.
     const entry = { method: req.method, range: req.headers.range ?? null, at: Date.now(), bytes: 0, start: 0, end: -1 };
-    note(path).push(entry);
-    begin(path);
+    note(url).push(entry);
+    begin(url);
     res.on('close', () => {
       entry.closedAt = Date.now();
-      end(path);
+      end(url);
     });
 
     const bodies = {
@@ -164,14 +168,14 @@ function buildServer() {
   return {
     server,
     stats: {
-      /** Every request for `path`, in order. */
-      requests: (path) => log.get(path) ?? [],
-      /** Bytes the server actually sent for `path`. */
-      bytes: (path) => (log.get(path) ?? []).reduce((total, entry) => total + entry.bytes, 0),
-      /** The most requests that were open at the same time for `path`. */
-      overlap: (path) => overlap.get(path) ?? 0,
-      /** Distinct `Range` starts seen for `path`. */
-      starts: (path) => [...new Set((log.get(path) ?? []).map((entry) => entry.start))],
+      /** Every request for `url` (query included), in order. */
+      requests: (url) => log.get(url) ?? [],
+      /** Bytes the server actually sent for `url`. */
+      bytes: (url) => (log.get(url) ?? []).reduce((total, entry) => total + entry.bytes, 0),
+      /** The most requests that were open at the same time for `url`. */
+      overlap: (url) => overlap.get(url) ?? 0,
+      /** Distinct `Range` starts seen for `url`. */
+      starts: (url) => [...new Set((log.get(url) ?? []).map((entry) => entry.start))],
     },
   };
 }
@@ -427,7 +431,7 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     // 8 — pause, resume and cancel a download that is actually moving, and then
     // check what the *server* saw: a resume that starts again from zero would look
     // identical from the UI and be a bug.
-    const slowPath = '/slow.bin';
+    const slowPath = '/slow.bin?dup=1';
     const moving = await waitFor(
       page,
       (entry) => entry.id === firstId && entry.downloaded > 0 && entry.status === 'downloading',
