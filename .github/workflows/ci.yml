@@ -352,6 +352,102 @@ jobs:
         shell: pwsh
         run: Get-Process getwort-server -ErrorAction SilentlyContinue | Stop-Process -Force
 
+  windows-desktop:
+    name: Desktop · the real window, driven
+    # The first job in this repository that looks at a pixel. It builds the actual
+    # Tauri app, starts it on a Windows runner, attaches Playwright to its WebView2
+    # over CDP, and asserts what a user would see: the bundle loaded, the shell's
+    # in-process transport is the one in use, no API token is in the document, a
+    # download added through that transport appears because an *event* arrived, and
+    # the file is on disk.
+    #
+    # It is Windows because the runner has a desktop session and WebView2, which is
+    # what the product ships on. What it still cannot show: the tray menu, a
+    # notification banner, or how the window looks on a high-DPI screen.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build the window the users get
+        run: cargo build --locked --release -p getwort-app 2>&1 | Tee-Object -FilePath build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-desktop-exe
+          path: target/release/getwort.exe
+          if-no-files-found: warn
+      - name: Playwright, for the DevTools Protocol only
+        shell: pwsh
+        run: |
+          npm install --no-save playwright@1.49.1
+          npx playwright install chromium
+      - name: Start the app, attach to its window, drive it
+        shell: pwsh
+        env:
+          # WebView2 ignores nothing it is given: this is how its CDP endpoint is
+          # exposed at all, and without it this job can only prove the process ran.
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $data = Join-Path $env:RUNNER_TEMP 'getwort-desktop-data'
+          $downloads = Join-Path $env:RUNNER_TEMP 'getwort-desktop-downloads'
+          New-Item -ItemType Directory -Force -Path $data, $downloads | Out-Null
+          $env:GETWORT_DATA_DIR = $data
+          "data: $data`ndownloads: $downloads" | Tee-Object -FilePath desktop.log
+          $app = Start-Process '.\target\release\getwort.exe' -PassThru -RedirectStandardOutput "$data\shell.out" -RedirectStandardError "$data\shell.err"
+          try {
+            $env:GETWORT_DESKTOP_DIR = $downloads
+            node web/test/desktop-e2e.mjs 2>&1 | Tee-Object -FilePath desktop.log -Append
+            $status = $LASTEXITCODE
+            if (Test-Path "$data\shell.err") {
+              '--- the shell's own log ---' | Tee-Object -FilePath desktop.log -Append
+              Get-Content "$data\shell.err" -Tail 60 | Tee-Object -FilePath desktop.log -Append
+            }
+            $startup = Join-Path $env:TEMP 'getwort-startup.log'
+            if (Test-Path $startup) {
+              '--- getwort-startup.log ---' | Tee-Object -FilePath desktop.log -Append
+              Get-Content $startup -Tail 60 | Tee-Object -FilePath desktop.log -Append
+            }
+            exit $status
+          } finally {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Desktop · the real window, driven' | Out-File -FilePath evidence.md -Encoding utf8
+          Add-Content -Path evidence.md -Value ''
+          Add-Content -Path evidence.md -Value 'Screenshots (`desktop-window.png`, `desktop-after.png`) and `desktop.json` are in the `getwort-desktop-window` artifact for this run.'
+          foreach ($file in 'web/test/desktop.json','desktop.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file -Tail 80 | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-desktop-window
+          path: |
+            web/test/desktop.json
+            web/test/desktop-window.png
+            web/test/desktop-after.png
+            desktop.log
+            build.log
+          if-no-files-found: warn
+
   windows-runtime:
     name: Windows · registration, a real download, the token file
     # The Rust that only Windows compiles, run on Windows: the registry keys the
