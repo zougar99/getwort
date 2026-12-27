@@ -213,7 +213,7 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       },
     });
     evidence.add = { status: added?.status, body: summarise(added?.body) };
-    check('the host added a download for the browser', Number(added?.status) === 200, `HTTP ${added?.status}: ${String(added?.body).slice(0, 200)}`);
+    check('the host added a download for the browser', Number(added?.status) === 200, `HTTP ${added?.status}: ${summarise(added?.body).slice(0, 160)}`);
 
     const id = asObject(added?.body)?.added?.[0]?.id;
     check('the engine returned an id for it', typeof id === 'string' && id.length > 0, String(id));
@@ -272,8 +272,18 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       `HTTP ${asString?.status}: ${summarise(asString?.body)}`,
     );
 
-    // 5 — a duplicate is refused while the first is still running, which is the
-    // case a user hits by clicking a link twice.
+    // 5 — duplicates. `duplicateCheck` is **off** by default, so a test that added
+    // the same link twice and expected a refusal would have been asserting the
+    // opposite of what the product does. The setting is turned on first, as a user
+    // does in Settings, and the refusal is checked against it.
+    const settingsReply = await native(page, {
+      cmd: 'request',
+      method: 'PATCH',
+      path: '/api/settings',
+      body: { duplicateCheck: true },
+    });
+    evidence.duplicateCheckEnabled = Number(settingsReply?.status) === 200;
+
     const first = await native(page, {
       cmd: 'request',
       method: 'POST',
@@ -287,8 +297,17 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
       path: '/api/downloads',
       body: { url: `${fixture.base}/slow.bin?dup=1`, dir, connections: 2, start: true },
     });
-    evidence.duplicate = { first: Number(first?.status), second: Number(second?.status), body: String(second?.body ?? '').slice(0, 200) };
-    check('the second identical link is refused', Number(second?.status) !== 200, `HTTP ${second?.status}`);
+    evidence.duplicate = {
+      settingOn: evidence.duplicateCheckEnabled,
+      first: Number(first?.status),
+      second: Number(second?.status),
+      body: summarise(second?.body).slice(0, 200),
+    };
+    check(
+      'the second identical link is refused once duplicate checking is on',
+      evidence.duplicateCheckEnabled && Number(second?.status) !== 200,
+      `HTTP ${second?.status}: ${summarise(second?.body).slice(0, 120)}`,
+    );
 
     // 6 — pause, resume, cancel a download that is actually moving.
     const moving = await waitFor(
