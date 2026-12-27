@@ -45,13 +45,21 @@ const check = (name, ok, detail) => {
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
+/** Does anything answer at the CDP endpoint, and what does it call itself? */
+async function probe() {
+  const response = await fetch(`${cdp}/json/version`, { signal: AbortSignal.timeout(3000) });
+  return { status: response.status, body: (await response.text()).slice(0, 300) };
+}
+
 /**
  * WebView2's CDP endpoint comes up with the window, which is after this script
  * starts. Retrying here is the difference between "the app is broken" and "the app
  * was still starting".
  */
 async function connect() {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
+  // Two minutes: WebView2 creates the browser process after the window, and a cold
+  // runner is slow. Timing out early is how a working app gets reported as broken.
+  for (let attempt = 0; attempt < 120; attempt += 1) {
     try {
       const browser = await chromium.connectOverCDP(cdp);
       const contexts = browser.contexts();
@@ -69,6 +77,12 @@ async function connect() {
       await browser.close().catch(() => {});
     } catch (error) {
       evidence.cdpError = String(error?.message || error).slice(0, 400);
+    }
+    if (attempt === 30) {
+      // Half a minute in, say whether the port exists at all: "connection refused"
+      // and "a port that never opened" are different failures with different fixes.
+      evidence.probe = await probe().catch((error) => String(error?.message || error));
+      console.log(`cdp probe: ${JSON.stringify(evidence.probe)}`);
     }
     await sleep(1000);
   }

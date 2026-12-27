@@ -67,6 +67,27 @@ async fn api_request(
         .await
 }
 
+/// Extra WebView2 switches, from the environment, and empty by default.
+///
+/// WebView2's own `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is honoured by the loader,
+/// but Tauri builds its argument string itself and a value set there is not always
+/// the one that reaches the browser process — which is why a CI job that set only
+/// the environment variable found no DevTools endpoint at all. This passes whatever
+/// `GETWORT_WEBVIEW2_ARGS` holds straight through, so the *product* decides, and a
+/// normal launch passes an empty string and behaves exactly as before.
+///
+/// It exists for one purpose: `--remote-debugging-port=9222` on a test machine, so
+/// `web/test/desktop-e2e.mjs` can look at the window instead of describing it.
+fn webview_args() -> String {
+    match std::env::var("GETWORT_WEBVIEW2_ARGS") {
+        Ok(args) if !args.trim().is_empty() => {
+            startup_log(&format!("webview2 args from the environment: {args}"));
+            args
+        }
+        _ => String::new(),
+    }
+}
+
 /// Milliseconds since the epoch, for log lines only.
 fn stamp() -> u128 {
     std::time::SystemTime::now()
@@ -263,6 +284,7 @@ fn main() {
                 .inner_size(1320.0, 860.0)
                 .min_inner_size(980.0, 620.0)
                 .center()
+                .additional_browser_args(&webview_args())
                 .build()?;
 
             // ------------------------------------------------- close to tray

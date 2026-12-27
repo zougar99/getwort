@@ -389,9 +389,12 @@ jobs:
       - name: Start the app, attach to its window, drive it
         shell: pwsh
         env:
-          # WebView2 ignores nothing it is given: this is how its CDP endpoint is
-          # exposed at all, and without it this job can only prove the process ran.
-          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222'
+          # Two spellings, and the product one wins: the shell passes
+          # `GETWORT_WEBVIEW2_ARGS` into the webview builder itself, because WebView2's
+          # own variable did not reach the browser process here — the first run of
+          # this job had a window, an engine and no DevTools endpoint.
+          GETWORT_WEBVIEW2_ARGS: '--remote-debugging-port=9222 --remote-allow-origins=*'
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222 --remote-allow-origins=*'
         run: |
           $ErrorActionPreference = 'Continue'
           $data = Join-Path $env:RUNNER_TEMP 'getwort-desktop-data'
@@ -402,11 +405,32 @@ jobs:
           $app = Start-Process '.\target\release\getwort.exe' -PassThru -RedirectStandardOutput "$data\shell.out" -RedirectStandardError "$data\shell.err"
           try {
             $env:GETWORT_DESKTOP_DIR = $downloads
+            # Is the DevTools endpoint there at all? Asked before the test so the log
+            # separates "the window never opened a port" from "the test could not use it".
+            for ($i = 0; $i -lt 40; $i++) {
+              $probe = try { Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2 } catch { $null }
+              if ($probe) { "cdp: HTTP $($probe.StatusCode) $($probe.Content.Substring(0, [Math]::Min(200, $probe.Content.Length)))" | Tee-Object -FilePath desktop.log -Append; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $probe) { 'cdp: nothing answered on 9222' | Tee-Object -FilePath desktop.log -Append }
             node web/test/desktop-e2e.mjs 2>&1 | Tee-Object -FilePath desktop.log -Append
             $status = $LASTEXITCODE
             if (Test-Path "$data\shell.err") {
               "--- the shell's own log ---" | Tee-Object -FilePath desktop.log -Append
               Get-Content "$data\shell.err" -Tail 60 | Tee-Object -FilePath desktop.log -Append
+            }
+            # The window as the OS composited it, whatever the CDP test managed: a
+            # picture of the desktop is evidence no assertion can replace.
+            try {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $bitmap.Save((Join-Path $env:GITHUB_WORKSPACE 'desktop-screen.png'))
+              'screen capture: desktop-screen.png' | Tee-Object -FilePath desktop.log -Append
+            } catch {
+              "screen capture failed: $_" | Tee-Object -FilePath desktop.log -Append
             }
             $startup = Join-Path $env:TEMP 'getwort-startup.log'
             if (Test-Path $startup) {
@@ -444,6 +468,7 @@ jobs:
             web/test/desktop.json
             web/test/desktop-window.png
             web/test/desktop-after.png
+            desktop-screen.png
             desktop.log
             build.log
           if-no-files-found: warn
