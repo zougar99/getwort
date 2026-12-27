@@ -107,22 +107,48 @@ async function startFixture() {
 }
 
 /** The browser's own view of a URL: every item Chrome still remembers for it. */
+/**
+ * Every one of these resolves on a timer as well as on the browser's callback.
+ *
+ * A `page.evaluate` that awaits a promise which never settles has no timeout of
+ * its own: the job hangs for as long as the runner allows instead of failing with
+ * a reason. The first run of this file did exactly that.
+ */
 async function browserDownloads(page, needle) {
   return page.evaluate(
     (text) =>
       new Promise((resolve) => {
-        chrome.downloads.search({}, (items) =>
-          resolve(
-            (items || []).filter((item) => String(item.url || '').includes(text) || String(item.finalUrl || '').includes(text)),
-          ),
-        );
+        const finish = (value) => resolve(value);
+        setTimeout(() => finish([]), 15_000);
+        try {
+          chrome.downloads.search({}, (items) =>
+            finish(
+              (items || []).filter(
+                (item) => String(item.url || '').includes(text) || String(item.finalUrl || '').includes(text),
+              ),
+            ),
+          );
+        } catch {
+          finish([]);
+        }
       }),
     needle,
   );
 }
 
 async function lastDecision(page) {
-  return page.evaluate(() => chrome.storage.local.get({ lastDecision: null }).then((value) => value.lastDecision));
+  return page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const finish = (value) => resolve(value);
+        setTimeout(() => finish(null), 15_000);
+        try {
+          chrome.storage.local.get({ lastDecision: null }, (value) => finish(value?.lastDecision ?? null));
+        } catch {
+          finish(null);
+        }
+      }),
+  );
 }
 
 /**
@@ -160,7 +186,11 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
 
     // 1 — the click. Everything below measures what the browser and the engine did
     // with it, not what the extension said it would do.
-    await tab.click('#take');
+    // `click()` waits for the navigation a link starts, and a download Chromium is
+    // holding for the extension is not a navigation that ever finishes: the first
+    // version of this test hung there for as long as the runner allowed.
+    // Dispatching the click returns as soon as the event is delivered.
+    await tab.evaluate(() => document.getElementById('take').click());
     const row = await waitFor(page, (entry) => String(entry.url || '').includes('/file.bin'), 90_000, 'the engine to receive the click');
     evidence.interception.row = { id: row?.id, url: row?.url, status: row?.status, error: row?.error };
     record('a click on a page link reaches the engine', Boolean(row?.id), `${row?.url ?? row?.__last ?? 'nothing'}`);
@@ -232,7 +262,7 @@ export async function runInterceptionWorkflow({ context, page, dir, check, evide
 
     // 4 — hand-back: the engine cannot fetch this one, so nothing may be cancelled.
     const before = (await state(page))?.downloads?.length ?? 0;
-    await tab.click('#handback');
+    await tab.evaluate(() => document.getElementById('handback').click());
     const browserCopy = await waitUntil(async () => {
       const items = await browserDownloads(page, '/gone.bin');
       return items.some((item) => item.state === 'complete') ? items : null;

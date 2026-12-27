@@ -246,7 +246,12 @@ try {
       interceptionReady.patched === true,
       JSON.stringify(interceptionReady),
     );
-    await runInterceptionWorkflow({ context, page, dir: downloadDir, check, evidence });
+    // Bounded, because a promise that never settles is not a test: the first run of
+    // this workflow hung the job for as long as the runner allowed.
+    await Promise.race([
+      runInterceptionWorkflow({ context, page, dir: downloadDir, check, evidence }),
+      new Promise((_, fail) => setTimeout(() => fail(new Error('the interception workflow did not finish in 8 minutes')), 480_000)),
+    ]);
   }
 
   evidence.passed = true;
