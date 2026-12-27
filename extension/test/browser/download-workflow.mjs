@@ -440,11 +440,25 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     );
     check('the slow download started moving', moving?.downloaded > 0, `downloaded=${moving?.downloaded}`);
 
-    const beforePause = stats.bytes(slowPath);
     const paused = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'pause' } });
     const afterPause = await waitFor(page, (entry) => entry.id === firstId && entry.status === 'paused', 15_000, 'pause');
-    evidence.pause = { status: Number(paused?.status), state: afterPause?.status, servedSoFar: beforePause };
     check('pause stops it', afterPause?.status === 'paused', `${afterPause?.status ?? 'timeout'}`);
+
+    // A paused socket is not a closed one: this server may keep writing into a
+    // buffer the engine has stopped reading, and counting those bytes as "the
+    // resume downloaded them" would be a measurement error, not a bug. So the
+    // baseline is taken *after* the pause settles, and the comparison is against the
+    // bytes the engine says it still needed.
+    await sleep(1500);
+    const servedAtPause = stats.bytes(slowPath);
+    const remaining = Math.max(0, SLOW_SIZE - Number(afterPause?.downloaded ?? 0));
+    evidence.pause = {
+      status: Number(paused?.status),
+      state: afterPause?.status,
+      downloadedAtPause: afterPause?.downloaded,
+      servedAtPause,
+      remaining,
+    };
 
     const resumeMark = Date.now();
     const resumed = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'resume' } });
@@ -457,17 +471,23 @@ export async function runDownloadWorkflow({ page, dir, check, evidence }) {
     await sleep(3000);
     const afterResumeRequests = stats.requests(slowPath).filter((entry) => entry.at > resumeMark && entry.method !== 'HEAD');
     const resumedFrom = afterResumeRequests.map((entry) => entry.start);
-    const servedTotal = stats.bytes(slowPath);
-    evidence.resumeAftermath = { requests: resumedFrom.slice(0, 8), servedTotal, size: SLOW_SIZE };
+    const servedAfterResume = stats.bytes(slowPath) - servedAtPause;
+    evidence.resumeAftermath = {
+      startsAfterResume: resumedFrom.slice(0, 8),
+      servedAfterResume,
+      remaining,
+      size: SLOW_SIZE,
+      downloadedAtPause: afterPause?.downloaded,
+    };
     check(
       'the resume asked for a range that starts after the beginning',
       resumedFrom.some((offset) => offset > 0),
       `starts after resume: ${resumedFrom.join(', ') || 'none'}`,
     );
     check(
-      'and it did not fetch the file again from zero',
-      servedTotal <= SLOW_SIZE * 1.25,
-      `served ${servedTotal} for ${SLOW_SIZE}`,
+      'and it fetched roughly what was left, not the whole file again',
+      servedAfterResume <= remaining * 1.3 + 256 * 1024,
+      `served ${servedAfterResume} after the pause for ${remaining} remaining`,
     );
 
     const canceled = await native(page, { cmd: 'request', method: 'POST', path: `/api/downloads/${firstId}/action`, body: { action: 'cancel' } });
