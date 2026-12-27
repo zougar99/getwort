@@ -75,7 +75,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | D11 | Queue scheduling / time windows | `scheduler.rs` + `queues` table | `scheduler` settings fields + `manager.rs` | IMP · CON | Prism's has its own module and table |
 | D12 | Stats | `stats.rs` | `history.rs`, `dash.rs` calendar | IMP · CON · TST | none |
 | D13 | Announcements | `announcements.rs` | — | **MISSING** | minor |
-| D14 | Design system | `design/` + `docs/design-system.md` | `web/src/styles.css` + accent tokens | IMP | Prism's is documented and shared |
+| D14 | Design system | `design/` + `docs/design-system.md` | `web/src/styles.css` + accent tokens; dialogs trap Tab, hand the focus back on close, and only the top dialog answers Escape (`web/test/smoke.mjs`, 6 assertions) | IMP | Prism's is documented and shared |
 
 ## 5. Extension surface
 

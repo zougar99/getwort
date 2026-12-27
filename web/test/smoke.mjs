@@ -286,13 +286,20 @@ const clickByText = (label) => {
   return Boolean(target);
 };
 
-const opened = clickByText('Settings') || clickByText('Open settings');
-if (!opened) {
-  // The gear has no text: fall back to the button that carries the settings title.
-  const gear = [...window.document.querySelectorAll('button')].find((button) =>
+// The gear has no text, so the trigger is found by text first and by title second. It is focused
+// *before* the click, because a dialog is expected to hand the focus back to whatever it took it
+// from, and that only works if the test stands where a keyboard user would.
+const findSettingsTrigger = () =>
+  [...window.document.querySelectorAll('button, a, [role="tab"]')].find(
+    (node) => ['Settings', 'Open settings'].includes((node.textContent || '').trim()),
+  ) ??
+  [...window.document.querySelectorAll('button')].find((button) =>
     /settings/i.test(button.getAttribute('title') || button.getAttribute('aria-label') || ''),
   );
-  if (gear) gear.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+const settingsTrigger = findSettingsTrigger();
+if (settingsTrigger) {
+  settingsTrigger.focus();
+  settingsTrigger.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
 }
 await sleep(250);
 ok('the settings modal opens', Boolean(window.document.querySelector('.settings-modal, [class*="settings"]')));
@@ -334,6 +341,63 @@ ok(
   'browser integration shows the repaired state',
   /com\.getwort\.host/.test(panel) || /Repair now/.test(panel),
   'neither the manifest path nor the Repair button is on screen',
+);
+
+// -------------------------------------------------------- the dialog's own behaviour
+//
+// Only reachable from a keyboard, and only wrong in ways a mouse user never sees: Tab used to walk
+// out of an open dialog into the app behind it, and closing one left the focus nowhere at all.
+const dialogOf = () => window.document.querySelector('[role="dialog"][aria-modal="true"]');
+const focused = () => window.document.activeElement;
+const tabbable = (root) =>
+  [...root.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter(
+    (element) => !element.disabled && element.getAttribute('aria-hidden') !== 'true' && element.tabIndex !== -1,
+  );
+const press = (key, init = {}) => {
+  const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+  (focused() || window.document.body).dispatchEvent(event);
+  return event;
+};
+
+await sleep(120);
+const dialog = dialogOf();
+ok('the settings dialog is a modal dialog', Boolean(dialog), 'no [role="dialog"][aria-modal="true"]');
+ok(
+  'opening it moves the focus inside',
+  Boolean(dialog && dialog.contains(focused())),
+  `focus is on ${focused()?.tagName ?? 'nothing'}`,
+);
+
+const controls = dialog ? tabbable(dialog) : [];
+const firstControl = controls[0];
+const lastControl = controls[controls.length - 1];
+ok('the dialog has controls to move between', controls.length > 1, `${controls.length} control(s)`);
+
+if (firstControl && lastControl) {
+  lastControl.focus();
+  const forward = press('Tab');
+  ok(
+    'Tab at the last control wraps to the first, not into the page behind',
+    focused() === firstControl && forward.defaultPrevented,
+    `focus went to ${focused()?.tagName ?? 'nothing'}`,
+  );
+
+  firstControl.focus();
+  const backward = press('Tab', { shiftKey: true });
+  ok(
+    'Shift+Tab at the first control wraps to the last',
+    focused() === lastControl && backward.defaultPrevented,
+    `focus went to ${focused()?.tagName ?? 'nothing'}`,
+  );
+}
+
+press('Escape');
+await sleep(200);
+ok('Escape closes it', !dialogOf(), 'still open after Escape');
+ok(
+  'and the focus goes back where it came from',
+  Boolean(settingsTrigger) && focused() === settingsTrigger,
+  `focus is on ${focused()?.tagName ?? 'nothing'}`,
 );
 
 if (errors.length) {
