@@ -405,7 +405,7 @@ jobs:
             node web/test/desktop-e2e.mjs 2>&1 | Tee-Object -FilePath desktop.log -Append
             $status = $LASTEXITCODE
             if (Test-Path "$data\shell.err") {
-              '--- the shell's own log ---' | Tee-Object -FilePath desktop.log -Append
+              "--- the shell's own log ---" | Tee-Object -FilePath desktop.log -Append
               Get-Content "$data\shell.err" -Tail 60 | Tee-Object -FilePath desktop.log -Append
             }
             $startup = Join-Path $env:TEMP 'getwort-startup.log'
