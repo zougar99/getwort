@@ -88,6 +88,72 @@ fn webview_args() -> String {
     }
 }
 
+/// The window's geometry, remembered across runs.
+///
+/// The rule — clamp to the screen, keep the window grabbable, honour maximised — is
+/// `getwort_engine::window_state::sanitise`, where it has tests. This is the glue:
+/// read it once before the window is shown, write it back when it moves.
+fn restore_window(window: &tauri::WebviewWindow, data_dir: &std::path::Path) {
+    let screen = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            (position.x, position.y, size.width, size.height)
+        })
+        .unwrap_or((0, 0, 1920, 1080));
+    let saved = getwort_engine::window_state::load(data_dir);
+    let state = getwort_engine::window_state::sanitise(saved, screen);
+    let _ = window.set_size(tauri::PhysicalSize::new(state.width, state.height));
+    let _ = window.set_position(tauri::PhysicalPosition::new(state.x, state.y));
+    if state.maximized {
+        let _ = window.maximize();
+    }
+    // Written immediately as well as on every move: the first run normalises the
+    // file, and a test (or a user asking "where did it save it?") can see it without
+    // having to drag the window first.
+    if let Err(error) = getwort_engine::window_state::save(data_dir, &state) {
+        startup_log(&format!("could not write the window state: {error}"));
+    }
+    startup_log(&format!(
+        "window at {}x{}+{}+{} (maximised: {})",
+        state.width, state.height, state.x, state.y, state.maximized
+    ));
+}
+
+/// Write the geometry down, at most twice a second.
+///
+/// A drag or a resize fires these events continuously; a file per pixel of mouse
+/// movement would be a bug of its own, and the last write is the one that matters.
+fn remember_window(window: &tauri::WebviewWindow, data_dir: &std::path::Path) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let state = getwort_engine::window_state::WindowState {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+        maximized: window.is_maximized().unwrap_or(false),
+    };
+    if let Err(error) = getwort_engine::window_state::save(data_dir, &state) {
+        startup_log(&format!("could not remember the window position: {error}"));
+    }
+}
+
 /// Milliseconds since the epoch, for log lines only.
 fn stamp() -> u128 {
     std::time::SystemTime::now()
@@ -257,6 +323,10 @@ fn main() {
     let shell_script = getwort_engine::desktop::bootstrap_script(&shared.settings(), &window_url);
     let navigation_base = window_url.clone();
 
+    // Where the window's own state lives: next to the engine's files, so a portable
+    // folder carries its window with it.
+    let window_dir = instance_dir.clone();
+
     let app = tauri::Builder::default()
         .manage(ShellState(shared.clone()))
         .manage(EngineOrigin(url.clone()))
@@ -287,17 +357,31 @@ fn main() {
                 .additional_browser_args(&webview_args())
                 .build()?;
 
+            // Where the window was last time — or a centred default on a first run.
+            restore_window(&main_window, &window_dir);
+
             // ------------------------------------------------- close to tray
             // Closing the window hides it; the engine keeps downloading and the
             // tray (or the mini widget) brings it back. Quit lives in the tray.
             let close_to_tray = settings_handle.clone();
             let window_for_event = main_window.clone();
+            let remember_dir = window_dir.clone();
+            let remember_window_handle = main_window.clone();
             main_window.on_window_event(move |event| {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    if close_to_tray.settings().close_to_tray {
-                        api.prevent_close();
-                        let _ = window_for_event.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        remember_window(&remember_window_handle, &remember_dir);
+                        if close_to_tray.settings().close_to_tray {
+                            api.prevent_close();
+                            let _ = window_for_event.hide();
+                        }
                     }
+                    // The position is only worth remembering if the window moved or
+                    // was resized; every other event would be a write for nothing.
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        remember_window(&remember_window_handle, &remember_dir);
+                    }
+                    _ => {}
                 }
             });
 

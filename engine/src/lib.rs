@@ -27,6 +27,7 @@ pub mod single;
 pub mod sqlite_store;
 pub mod store;
 pub mod webhook;
+pub mod window_state;
 pub mod types;
 pub mod video;
 pub mod hf;

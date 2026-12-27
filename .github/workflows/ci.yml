@@ -409,6 +409,7 @@ jobs:
           $app = Start-Process '.\target\release\getwort.exe' -PassThru -RedirectStandardOutput "$data\shell.out" -RedirectStandardError "$data\shell.err"
           try {
             $env:GETWORT_DESKTOP_DIR = $downloads
+            $env:GETWORT_DESKTOP_DATA = $data
             # Is the DevTools endpoint there at all? Asked before the test so the log
             # separates "the window never opened a port" from "the test could not use it".
             for ($i = 0; $i -lt 40; $i++) {

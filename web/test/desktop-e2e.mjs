@@ -24,9 +24,10 @@
  * Environment:
  *   GETWORT_DESKTOP_CDP   CDP endpoint (default http://127.0.0.1:9222)
  *   GETWORT_DESKTOP_DIR   where the test download should land
+ *   GETWORT_DESKTOP_DATA  the shell's data folder, for the window-state assertion
  *   GETWORT_DESKTOP_EVIDENCE  where to write the JSON result (default desktop.json)
  */
-import { existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -119,6 +120,31 @@ try {
     !shape.hasToken,
     `shell keys: ${shape.shell.join(', ') || 'none'}`,
   );
+
+  // 1b — the window remembers where it is (Phase C: window state, Prism's D3).
+  // The shell writes `window.json` on startup and on every move, so a saved position
+  // is a fact here rather than a promise in a changelog.
+  const dataDir = process.env.GETWORT_DESKTOP_DATA || '';
+  if (dataDir) {
+    const statePath = join(dataDir, 'window.json');
+    let saved = null;
+    for (let attempt = 0; attempt < 20 && !saved; attempt += 1) {
+      if (existsSync(statePath)) {
+        try {
+          saved = JSON.parse(readFileSync(statePath, 'utf8'));
+        } catch {
+          saved = null;
+        }
+      }
+      if (!saved) await sleep(250);
+    }
+    evidence.windowState = saved;
+    check(
+      'the window wrote down where it is',
+      Boolean(saved) && Number(saved.width) >= 980 && Number(saved.height) >= 620,
+      saved ? `${saved.width}x${saved.height}+${saved.x}+${saved.y}` : 'no window.json',
+    );
+  }
 
   const firstShot = resolve(here, 'desktop-window.png');
   await page.screenshot({ path: firstShot });
