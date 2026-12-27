@@ -427,6 +427,19 @@ export default function App() {
   return (
     <>
       <div className={`app${selected ? ' has-details' : ''}`}>
+        {/* The toolbar, the sidebar and the counts come before the list in the tab order, which is
+            a lot of Tab presses to reach the thing the app is for. This jumps the focus to the
+            content; it stays out of sight until it has the focus itself. */}
+        <a
+          className="skip-link"
+          href="#main"
+          onClick={(event) => {
+            event.preventDefault();
+            document.getElementById('main')?.focus();
+          }}
+        >
+          {t('a11y.skipToContent')}
+        </a>
         <Sidebar
           view={view}
           onView={setView}
@@ -442,7 +455,7 @@ export default function App() {
           onSettings={() => setSettingsOpen(true)}
         />
 
-        <main className="main">
+        <main className="main" id="main" tabIndex={-1}>
           {view === 'mission' ? (
             <>
               <header className="topbar">

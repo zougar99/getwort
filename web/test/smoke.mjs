@@ -458,6 +458,22 @@ ok(
   `focus is on ${focused()?.tagName ?? 'nothing'}`,
 );
 
+// A skip link, because the toolbar and the sidebar sit between Tab and the list. First in the
+// document, invisible until focused, and it moves the focus rather than only scrolling.
+const skip = window.document.querySelector('.skip-link');
+ok(
+  'the first thing Tab reaches is a skip link',
+  Boolean(skip) && skip === window.document.querySelector('a, button, input, [tabindex]'),
+  `first focusable is <${window.document.querySelector('a, button, input, [tabindex]')?.className}>`,
+);
+skip?.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+await sleep(100);
+ok(
+  'activating it moves the focus to the content',
+  window.document.activeElement?.id === 'main',
+  `focus is on <${window.document.activeElement?.tagName.toLowerCase()} id="${window.document.activeElement?.id}">`,
+);
+
 // ------------------------------------------------- the shortcuts the app promises
 //
 // The settings page prints its list from `src/shortcuts.ts`, and the window's handlers are typed

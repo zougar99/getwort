@@ -321,6 +321,27 @@ kbd {
   height: 100vh;
   height: 100dvh;
 }
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 12px;
+  z-index: 60;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-contrast, #fff);
+  font: 600 13px/1.2 inherit;
+  text-decoration: none;
+  transition: top 120ms ease;
+}
+
+.skip-link:focus-visible,
+.skip-link:focus {
+  top: 12px;
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
 .app.has-details {
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--details-w);
 }

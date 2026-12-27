@@ -11,6 +11,7 @@ export const LANGUAGES: { id: Lang; label: string; native: string; rtl?: boolean
 type Dict = Record<string, string>;
 
 const en: Dict = {
+  'a11y.skipToContent': 'Skip to the download list',
   'shortcut.tick': 'Tick the focused row (Shift+x extends)',
   'bulk.label': 'Bulk actions',
   'bulk.priority': 'Set priority',
@@ -93,6 +94,7 @@ const en: Dict = {
 };
 
 const ar: Dict = {
+  'a11y.skipToContent': 'انتقل مباشرة إلى قائمة التحميلات',
   'shortcut.tick': 'تحديد الصف المركز عليه (Shift+x يوسّع التحديد)',
   'bulk.label': 'إجراءات جماعية',
   'bulk.priority': 'تعيين الأولوية',
@@ -175,6 +177,7 @@ const ar: Dict = {
 };
 
 const fr: Dict = {
+  'a11y.skipToContent': 'Aller à la liste des téléchargements',
   'shortcut.tick': 'Cocher la ligne sélectionnée (Maj+x étend)',
   'bulk.label': 'Actions groupées',
   'bulk.priority': 'Définir la priorité',
