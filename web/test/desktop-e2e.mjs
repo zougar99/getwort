@@ -127,15 +127,20 @@ try {
   // 2 — a request through the page's own transport. `/api/health` is a loopback
   // object, so the download is deterministic and needs no internet: what is being
   // tested is the pipe and the file, not github.com.
-  const added = await page.evaluate(() => {
+  const added = await page.evaluate((dir) => {
     const invoke = window.__TAURI__?.core?.invoke;
     if (typeof invoke !== 'function') return { error: 'no invoke' };
     return invoke('api_request', {
       method: 'POST',
-      path: '/api/add',
-      body: JSON.stringify({ url: 'http://127.0.0.1:5178/api/health', connections: 1, start: true }),
+      path: '/api/downloads',
+      body: JSON.stringify({
+        url: 'http://127.0.0.1:5178/api/health',
+        connections: 1,
+        start: true,
+        ...(dir ? { dir } : {}),
+      }),
     });
-  });
+  }, targetDir);
   evidence.add = added;
   check('the page reached the engine through the shell', added && typeof added.status === 'number', JSON.stringify(added)?.slice(0, 200));
   check('the engine accepted the download', Number(added?.status) === 200, `HTTP ${added?.status}: ${String(added?.body).slice(0, 200)}`);
