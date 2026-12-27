@@ -1,0 +1,30 @@
+# STAGE 1 — WP1–WP7 Acceptance Matrix
+
+**Stage 1 (Security Foundation) · GetWort · baseline `3776ed3` · updated 2026-12-27**
+
+Legend — Evidence level: **I** implemented (code exists) · **C** connected (wired into the running path) · **T** tested (automated proof) · **R** runtime verified (actually exercised). **Levels not met are listed, not rounded up.** `U` = unit/mocked only, never claimed as runtime.
+
+| WP | Scope (remediations) | Delivered this stage | Commands & exit codes | Acceptance criteria | Verdict |
+|---|---|---|---|---|---|
+| WP1 | R-01 auth, R-09 secrets, R-11 pairing (SEC-01, 06, 07, 10) | Verified existing: redacted settings, `security_summary`, Bearer auth, pairing attempt limiting, extension token channel. **`?token=` residual documented.** No default flip (gate). OS-store migration **not done**. | Code reads only (`api/auth.rs`, `manager.rs:91`, `handlers/system.rs`). No Rust build available → **no test executed this stage.** | (a) Unauthenticated `/api/settings` returns redacted → **code-evidence only**; (b) token redacted in responses → code-evidence; (c) pairing attempts limited → code-evidence; (d) default-on auth → **deliberately not done (gate)**; (e) OS-store secrets → **not done** | **PARTIAL — not accepted.** Needs Rust toolchain + #53 unblock for full R-01/R-09. |
+| WP2 | R-02 network boundary (SEC-02, 03) | Verified existing Host/Origin gate + `allow_lan` semantics. Exact paired origins **not done**. | Code reads only (`guard.rs`). No test executed this stage. | (a) Foreign `Host` → 403 → **implemented, code-evidence**; (b) extension Origin allowed, foreign refused → **partial (prefix match, not exact)**; (c) LAN blocked without TLS → **enforced by O-2 gate, code-evidence** | **PARTIAL.** SEC-03 exact-origin fix pending (Rust). |
+| WP3 | R-03 execution consent, R-04 open policy (SEC-04, 11) | Nothing built this stage. P0 `sh -c`/`cmd /C` remain at `manager.rs:2109-2113`, `pilot.rs:368-372`; `cmd /c start` at `manager.rs:2223`. | Code reads only. No test executed this stage. | (a) No shell-string exec anywhere → **fail**; (b) every exec path argv-array + user approval → **fail**; (c) `open_external` not via `cmd` → **fail** | **FAIL — not accepted.** Highest-priority Stage 1.1 work package. |
+| WP4 | R-05 destination, R-06 approval (SEC-05, 08, 13) | **SEC-13 fixed (patch, uncompiled):** `finalize_rename` fails closed, never deletes destination; +2 unit tests written (unrun). SEC-05 `dir` confinement **not done**. SEC-08 approval workflow **not done** (no `AwaitingApproval` state exists). | Patch `docs/audit/patches/STAGE1-WP4-SEC-13.patch` (93 lines, SHA-256 `ccc1c0ee…`). Apply → `cargo test -p getwort-engine finalize_rename` on a Rust machine. **Not compiled or run here.** Bracket-balance check passed (not a compiler). | (a) Completion never destroys an existing destination → **fix written, unverified**; (b) `dir` confined to approved roots → **fail**; (c) approvals explicit/single-use/expiring → **fail** | **PARTIAL/FAIL.** Only SEC-13 addressed; unverified artifact. |
+| WP5 | R-13 Tauri hardening (SEC-14) | Verified existing: CSP armed in `tauri.conf.json`, capabilities = `core:default` only. Residual `connect-src` any-loopback-port + `withGlobalTauri:true` documented. | Config read only; CSP/capabilities not executed (no Tauri runtime here). Web/extension suites re-run fresh this stage: web smoke **46/0**, ipc **14/0**, extension **6/6 suites / 169 assertions / 0 failed**, web build **exit 0**. These exercise web/extension, **not** the Tauri shell. | (a) CSP present → **pass (config evidence)**; (b) capabilities least-privilege → **pass (config evidence)**; (c) runtime CSP enforcement in the webview → **not verified** | **PASS (config level) — with residuals listed.** Not runtime-verified. |
+| WP6 | R-08 archives, R-10 risk, R-09 secrets, R-11 pairing (SEC-06, 12, 15) | Pairing limits verified (see WP1). Archives (`unzip`/`tar` CLI, `pilot.rs`) **not done**. Quarantine **not done**. OS-store secrets **not done**. AV hook exists but is not risk classification (SEC-15 partial). | Code reads only. No test executed this stage. #56 closure flagged `verification:blocked` as **invalid** (report §8). | (a) In-process archive extraction w/ traversal checks → **fail**; (b) risk classification + quarantine dir → **fail**; (c) secrets in OS store → **fail**; (d) pairing rate-limited → **pass (code-evidence)** | **FAIL — partial (pairing only).** |
+| WP7 | R-07 notifications, R-12 durability, R-14 unified authorization (SEC-08, 15) | Durability **already done** (`store.rs:414` `sync_all` + rename + dir fsync, from earlier audit work). Notifications (`F-19`) **not done**. Unified `Policy::decide` (authorization matrix §4) **not done** — Matrix A1–A6 rows remain per-callsite. | Code reads only. No test executed this stage. | (a) State survives crash (fsync discipline) → **implemented (pre-existing), code-evidence**; (b) native notifications shell-free/consented → **fail**; (c) one `Policy::decide` for all six actions → **fail** | **PARTIAL (durability only).** |
+
+## Summary
+
+| WP | Accepted? | Blocking the acceptance |
+|---|---|---|
+| WP1 | ✗ | Rust toolchain (compile/test) + P7 gate for default-on + OS-store |
+| WP2 | ✗ (partial) | Rust toolchain (exact paired origins) |
+| WP3 | ✗ | Rust toolchain + SEC-08 approval workflow; P0 items |
+| WP4 | ✗ (partial) | SEC-13 uncompiled; SEC-05, SEC-08 not built |
+| WP5 | ✓ (config-level) | Runtime webview CSP not exercised; 2 residuals documented |
+| WP6 | ✗ (partial) | Rust toolchain; AV ≠ quarantine; OS-store |
+| WP7 | ✗ (partial) | R-07, R-14 not built |
+| **Stage 1** | **NOT ACCEPTED YET** | Evidence gaps above; SEC-01/03/04/05/06/08/09/11/12/15 remain open or unverified. User must inspect this matrix + report + patches + SHA-256 before accepting the stage. |
+
+**Honesty clause.** "Runtime verified" appears nowhere in this matrix except as a target that was not met. The web/extension suites are runtime-executed but they cover the UI and extension, not the engine findings SEC-*. The engine has **not** been built, run, or tested in this stage.
