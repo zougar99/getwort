@@ -56,7 +56,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | P5 | **Local REST API (49 routes)** | — (message API only) | `engine/src/api.rs` 49 routes | IMP · CON | GetWort-only; it is also the attack surface |
 | P6 | MCP server for agents | `prism-native-host/src/mcp.rs` | `engine/src/mcp.rs` (stdio JSON-RPC) | IMP · TST (`the_tool_list_is_the_documented_set`) | none |
 | P7 | Pairing | token in file, no user-visible code | 8-char code → token (`api.rs:202-234`) | IMP · CON · TST | GetWort's code never expires (S4) |
-| P8 | Browser download fallback | `capture.ts` "backstop" via `downloads.onCreated` | `background.js` fallback + clickguard | IMP · CON · TST | none |
+| P8 | Browser download fallback | `capture.ts` "backstop" via `downloads.onCreated` | clickguard → `takeover-click` → engine, plus `downloads.onDeterminingFilename`/`onCreated` behind it | IMP · CON · **RT** (run `52100020631`: a click on a page is taken over, and a link the app cannot check is downloaded by the browser) | no Referer is forwarded: Chrome gives `onDeterminingFilename` an empty `referrer` |
 
 ## 4. Desktop app
 
@@ -89,7 +89,7 @@ a soft caveat; it is the largest single gap in this audit and it is repeated in 
 | X6 | Per-site rules in the extension | `rules.ts` + `rules.test.ts` | rules live in the app, not the extension | IMP (app-side) | different placement |
 | X7 | Permission set | 9 (`downloads, nativeMessaging, cookies, storage, contextMenus, scripting, webRequest, webNavigation, alarms`) | 12 (+ `activeTab, notifications, tabs`) | IMP — all three are used (`background.js:88,617,983,1100,1751`) | 3 more than Prism needs for the same outcomes |
 | X8 | Bundled + typed | esbuild + TS, 116 files | 9 plain JS files | IMP | no type checking, no module boundaries |
-| X9 | e2e harness | Playwright `mock-app` + `real-app` | — | **MISSING** | the reason GetWort's handoff is only `TST` |
+| X9 | e2e harness | Playwright `mock-app` + `real-app` | `extension/test/browser/{chrome-e2e,download-workflow,interception}.mjs` on Windows + Chromium | IMP · RT | it is one browser: Firefox has no runtime harness yet |
 | X10 | i18n | `_locales` + `i18n.rs` (Rust side) | `i18n.ts` + `extension/i18n.js` | IMP · CON · TST (13) | none |
 
 ## 6. Scorecard
@@ -148,7 +148,7 @@ The fixture is instrumented, because a server that honours `Range` proves only t
 
 Two of those numbers were wrong before they were right, and both mistakes are the kind that makes a suite lie: the first version measured four ranges in three milliseconds and called the overlap 1, and the second summed three different downloads of the same path into one "resume" figure that looked like a 3× re-download.
 
-What the same run does **not** cover, and #64 tracks: a *page* download intercepted and taken over by the extension (the row this matrix calls P8), Firefox, the "hand it back to the browser when GetWort fails" path, and the error cases — expired links, redirects, a dead network, a full disk. Recovery across an engine *restart* is no longer in that list: it is measured against a killed process in the section at the end of this file.
+A *page* download intercepted and taken over, and the hand-back when the app refuses it, are no longer on that list either: `interception.mjs` clicks a link on a real page in a real Chromium and measures both (run `52100020631`, below). Recovery across an engine *restart* is measured against a killed process in the section at the end of this file. What #64 still tracks: Firefox, media/HLS on a real page, the extension's own host install/repair UI, the hand-back when the app *dies* rather than refuses, and the error cases — expired links, redirects, a dead network, a full disk.
 
 **The desktop itself is now runtime-verified** (run `52047291575`, `Desktop · the real window, driven`): the Tauri shell starts on a Windows runner, its WebView2 is driven over CDP, the bundle renders, `__GETWORT_IPC__` is true, the document holds no token, a download added through the shell's transport answers 200, the interface updates from an event, and the file lands on disk. What remains runtime-unverified about the desktop is the tray menu, notification banners and high-DPI layout.
 
@@ -192,3 +192,43 @@ an expired URL or a redirect chain across the restart, a network that disappears
 corrupted `getwort.db`, and the multi-segment version of the changed-file case (it fails with a clear
 message instead of adopting the new copy, because the other workers are writing into the same file).
 Those are #43 items, not silent assumptions.
+
+## A click on a page, measured in a real browser — 2026-12-27
+
+`extension/test/browser/interception.mjs`, run `52100020631` (`Browser · a real browser loads the
+package and talks to the host`, Windows, Chromium, the built package, the real `getwort-host`). The
+fixture is a page with two links on it, so the trigger is a click and not an API call:
+
+```
+PASS  a click on a page link reaches the engine — http://127.0.0.1:51074/file.bin
+PASS  the engine downloads it — completed
+PASS  the file is on disk at the size the fixture served — 393216 bytes
+PASS  and it is the fixture byte for byte — 393216 bytes compared
+PASS  the browser never started its own copy of the file it handed over — no download event for it
+PASS  the extension recorded the hand-over — cancelled — handed to the app
+PASS  the engine fetched it, not the browser — 3 request(s) with the engine's user agent, 0 with the browser's
+PASS  the session cookie came with the hand-over — getwort-session=behind-a-login ×3
+PASS  a link the app refuses to take is downloaded by the browser — 22 bytes, expected 22
+PASS  and the engine did not take a row for it — 6 → 6 downloads
+PASS  the extension said why it left the download alone — declined — the app cannot fetch it (HTTP 500)
+```
+
+Four things had to be right before those numbers meant anything, and each of them was wrong first:
+
+* **the capture path is the click guard, not the download hook.** `clickguard.ts` asks *before* a
+  download exists, so `downloads.onDeterminingFilename` is the fallback and never fires for a plain
+  link click. The fixture's log is what said so: no browser request for the file at all, and the
+  other link fetched as a navigation.
+* **an extension page is not an extension context.** Playwright evaluates in the page's main world,
+  where `chrome.storage` and `chrome.downloads` are not available: two assertions passed by measuring
+  `null`. The reads go to the MV3 service worker now.
+* **a 404 is never a download.** Chromium shows the body of a 404 instead of saving it, so the
+  hand-back fixture was asking for a file the browser would never write. The link the app cannot take
+  is now a HEAD the server refuses (500) with an ordinary `attachment` GET behind it.
+* **`chrome.downloads` answered `[]` even for the download the browser definitely made**, so the
+  hand-back is measured on Playwright's own `download` event and on the bytes it saved — 22 for 22.
+
+Three product bugs came out of the same run: a click capture recorded no decision (the popup showed
+nothing after the most common capture of all), Chromium never recorded a capture mode (the selftest
+told Chrome users capture could not work *while it worked*), and the selftest did not know the
+Chromium hook. All three are fixed and asserted.
