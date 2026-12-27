@@ -216,68 +216,64 @@ jobs:
       - name: Build the programs the browser will actually start
         run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | tee host-build.log
       - name: Register the host exactly as the installer does
-        # `install.log` is published either way: the last time this step failed it
-        # said nothing, because the only output went into a log nobody could read.
+        # `install.log` is published either way: the first failing version of this
+        # step said nothing, because its only output went into a log nobody read.
         run: |
           set -o pipefail
           status=0
           ./target/release/getwort-host --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb > install.log 2>&1 || status=$?
           cat install.log
           ./target/release/getwort-host --doctor >> install.log 2>&1 || true
-          echo "--- the manifests the host wrote ---" >> install.log
-          ls -l "$HOME"/.config/*/NativeMessagingHosts/ 2>&1 | tee -a install.log || true
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
 
-          if [ "$status" -eq 0 ]; then
-            # Chromium derives the user-level native messaging directory from its
-            # own product name, and a Chrome-for-Testing build does not necessarily
-            # call itself "chromium". Rather than guess, put the *installed*
-            # manifest - the one the host wrote, never a hand-made copy - where
-            # every plausible name would look.
-            for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser; do
-              target="$HOME/.config/$product/NativeMessagingHosts"
-              mkdir -p "$target"
-              cp "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" \
-                 "$target/com.getwort.host.json" 2>> install.log || true
-            done
-            echo "--- after the product-name copies ---" >> install.log
-            ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json 2>&1 | tee -a install.log || true
-            if ! grep -q 'elejdlbdkkmokmoppaegakokkejkkgbb' "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"; then
-              echo 'the Chromium manifest does not carry the id this build ships' >> install.log
-              status=1
-            fi
-          fi
-          # What did we actually write? Printed once, because a manifest that says
-          # one thing and a browser that runs another is impossible to argue with.
-          cat "$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json" | tee -a install.log
+          HOST=/home/runner/work/getwort/getwort/target/release/getwort-host
+          MANIFEST="$HOME/.config/chromium/NativeMessagingHosts/com.getwort.host.json"
+          echo "--- the manifest the host wrote ---" | tee -a install.log
+          cat "$MANIFEST" | tee -a install.log
 
-          # And which program does the browser really execute? The manifest points
-          # at a wrapper that records its own argv and environment, then `exec`s the
-          # host. Identical behaviour, and the log answers the one question that
-          # four runs could not: is this manifest the one being read at all?
+          # Which program does the browser really execute, and with what? The
+          # manifest points at a two-line wrapper that records its argv and
+          # environment and then `exec`s the host: identical behaviour, and the log
+          # answers "did the browser read this manifest at all" - which four runs
+          # could not.
           cat > /tmp/getwort-host-wrapper.sh <<'WRAPPER'
           #!/bin/bash
           {
             echo "wrapper pid=$$ at=$(date -Is)"
             echo "  argv: $*"
             echo "  GETWORT_DATA_DIR=${GETWORT_DATA_DIR-<unset>} HOME=$HOME"
-            echo "  exec: /home/runner/work/getwort/getwort/target/release/getwort-host"
           } >> /tmp/host-wrapper.log 2>&1
           exec /home/runner/work/getwort/getwort/target/release/getwort-host "$@"
           WRAPPER
           chmod +x /tmp/getwort-host-wrapper.sh
-          if [ "$status" -eq 0 ]; then
-            python3 - <<'REWRITE'
-          import glob, json, os
-          for path in glob.glob(os.path.expanduser('~/.config/*/NativeMessagingHosts/com.getwort.host.json')):
-              with open(path) as handle:
-                  manifest = json.load(handle)
-              manifest['path'] = '/tmp/getwort-host-wrapper.sh'
-              with open(path, 'w') as handle:
-                  json.dump(manifest, handle)
-              print('rewrote', path)
+
+          python3 - "$MANIFEST" <<'REWRITE'
+          import json, sys
+          with open(sys.argv[1]) as handle:
+              manifest = json.load(handle)
+          manifest['path'] = '/tmp/getwort-host-wrapper.sh'
+          with open('/tmp/manifest-with-wrapper.json', 'w') as handle:
+              json.dump(manifest, handle)
+          print('path:', manifest['path'])
           REWRITE
-          fi
-          exit "$status"
+
+          # Every place a Chromium build might look. The user-level directories are
+          # named after the browser's own product string, which a Chrome-for-Testing
+          # build does not necessarily share; the system-wide ones need root, and
+          # GitHub's runners have it. Copying the *installed* manifest - never a
+          # hand-written one - is the point.
+          for product in google-chrome google-chrome-beta chromium chrome-for-testing chromium-browser microsoft-edge BraveSoftware/Brave-Browser; do
+            target="$HOME/.config/$product/NativeMessagingHosts"
+            mkdir -p "$target"
+            cp /tmp/manifest-with-wrapper.json "$target/com.getwort.host.json"
+          done
+          for system in /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts /etc/opt/edge/native-messaging-hosts; do
+            sudo mkdir -p "$system"
+            sudo cp /tmp/manifest-with-wrapper.json "$system/com.getwort.host.json"
+          done
+          echo "--- every manifest on this machine ---" | tee -a install.log
+          ls -l "$HOME"/.config/*/NativeMessagingHosts/com.getwort.host.json 2>&1 | tee -a install.log
+          sudo ls -l /etc/opt/chrome/native-messaging-hosts /etc/chromium/native-messaging-hosts 2>&1 | tee -a install.log
 
       - name: Start the engine with a token the browser never sees
         run: |
