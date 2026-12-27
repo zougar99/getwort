@@ -29,6 +29,7 @@ import { join } from 'node:path';
 import { engineState as state, native, waitForRow as waitFor } from './download-workflow.mjs';
 
 const TAKE_SIZE = 384 * 1024;
+const GONE_BODY = 'this file is not here\n';
 const COOKIE_NAME = 'getwort-session';
 const COOKIE_VALUE = 'behind-a-login';
 
@@ -91,7 +92,7 @@ async function startFixture() {
     // "the browser kept its copy" observable. The engine's pre-flight HEAD sees the
     // 404 and tells the extension not to take the link over.
     entry.status = 404;
-    const body = 'this file is not here\n';
+    const body = GONE_BODY;
     // `Content-Disposition: attachment` matters: without it the browser *navigates*
     // to the 404 body instead of downloading it, and "the browser kept its copy"
     // would be unobservable rather than false.
@@ -109,6 +110,7 @@ async function startFixture() {
     base,
     requests,
     taken,
+    gone: Buffer.from(GONE_BODY),
     // `close()` alone waits for every keep-alive socket to go away, and the browser
     // and the engine both keep one: the first run of this file hung here for eight
     // minutes after its last assertion had already failed.
@@ -124,35 +126,6 @@ async function startFixture() {
 }
 
 /** The browser's own view of a URL: every item Chrome still remembers for it. */
-/**
- * Every one of these resolves on a timer as well as on the browser's callback.
- *
- * A `page.evaluate` that awaits a promise which never settles has no timeout of
- * its own: the job hangs for as long as the runner allows instead of failing with
- * a reason. The first run of this file did exactly that.
- */
-async function browserDownloads(target, needle) {
-  return target.evaluate(
-    (text) =>
-      new Promise((resolve) => {
-        const finish = (value) => resolve(value);
-        setTimeout(() => finish([]), 15_000);
-        try {
-          chrome.downloads.search({}, (items) =>
-            finish(
-              (items || []).filter(
-                (item) => String(item.url || '').includes(text) || String(item.finalUrl || '').includes(text),
-              ),
-            ),
-          );
-        } catch {
-          finish([]);
-        }
-      }),
-    needle,
-  );
-}
-
 async function lastDecision(target) {
   return target.evaluate(
     () =>
@@ -201,9 +174,13 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
 
   try {
     const tab = await context.newPage();
+    // Playwright's `download` event is the browser's own record of a file it wrote,
+    // and it is the only view that works here: the extension's `chrome.downloads`
+    // answered with an empty list even for the download this browser definitely
+    // made, so an assertion on it would have measured an empty API.
     const browserCopies = [];
     tab.on('download', (download) => {
-      browserCopies.push({ url: download.url(), suggested: download.suggestedFilename() });
+      browserCopies.push({ url: download.url(), suggested: download.suggestedFilename(), download });
       // Only the file we expected to be taken over is cancelled defensively: if it
       // ever arrives here, take-over failed, and leaving it would put two copies of
       // the same download on the disk.
@@ -242,18 +219,16 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
     record('the file is on disk at the size the fixture served', size === TAKE_SIZE, `${size} bytes`);
     record('and it is the fixture byte for byte', bytes.equals(fixture.taken), `${bytes.length} bytes compared`);
 
-    // 2 — the browser's own copy was cancelled, which is the half a log line cannot
-    // show: `dropBrowserCopy` cancels and then erases the item, so "absent" and
-    // "interrupted" are both evidence and "complete" is the failure.
+    // 2 — the browser never started a copy, which is what the click guard promises:
+    // it asks before any download exists, so there is nothing to cancel and nothing
+    // to erase. A download event for this URL is the failure.
     record("the test can read the browser's own records", Boolean(api), evidence.interceptionContext);
-    const copies = await browserDownloads(api ?? page, '/file.bin');
-    const states = copies.map((item) => `${item.state}${item.error ? `(${item.error})` : ''}`);
+    const tookCopy = browserCopies.filter((entry) => entry.url.includes('/file.bin'));
     record(
-      'the browser kept no copy of a file it handed over',
-      copies.every((item) => item.state !== 'complete'),
-      states.length ? states.join(', ') : 'no browser download for it at all',
+      'the browser never started its own copy of the file it handed over',
+      tookCopy.length === 0,
+      tookCopy.length ? tookCopy.map((entry) => entry.suggested).join(', ') : 'no download event for it',
     );
-    record('no fallback copy had to be cancelled by the test', browserCopies.length === 0, JSON.stringify(browserCopies));
 
     const decision = await lastDecision(api ?? page);
     evidence.interception.decision = decision;
@@ -295,14 +270,32 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
     const before = (await state(page))?.downloads?.length ?? 0;
     await tab.evaluate(() => document.getElementById('handback').click());
     const browserCopy = await waitUntil(async () => {
-      const items = await browserDownloads(api ?? page, '/gone.bin');
-      return items.some((item) => item.state === 'complete') ? items : null;
+      const entry = browserCopies.find((candidate) => candidate.url.includes('/gone.bin'));
+      if (!entry) return null;
+      try {
+        const file = await entry.download.path();
+        return file ? { ...entry, file } : null;
+      } catch {
+        return null;
+      }
     }, 60_000);
-    evidence.interception.handback = (browserCopy || []).map((item) => ({ state: item.state, bytes: item.bytesReceived, error: item.error }));
+    const handbackSize = (() => {
+      try {
+        return browserCopy?.file ? statSync(browserCopy.file).size : -1;
+      } catch {
+        return -1;
+      }
+    })();
+    evidence.interception.handback = {
+      completed: Boolean(browserCopy),
+      file: browserCopy?.file ?? null,
+      size: handbackSize,
+      expected: fixture.gone.length,
+    };
     record(
       'a link the engine cannot fetch is downloaded by the browser',
-      Boolean(browserCopy),
-      browserCopy ? `${browserCopy.length} item(s), ${browserCopy.map((i) => `${i.state} ${i.bytesReceived}B`).join(', ')}` : 'the browser never completed it',
+      Boolean(browserCopy) && handbackSize === fixture.gone.length,
+      browserCopy ? `${handbackSize} bytes, expected ${fixture.gone.length}` : 'the browser never wrote it',
     );
 
     const after = (await state(page))?.downloads?.length ?? 0;

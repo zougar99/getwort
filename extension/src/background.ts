@@ -1632,6 +1632,10 @@ if (filenameHook) {
     void onDetermining(item, suggest);
     return true; // suggest() is called later
   });
+  // `initBlockingCapture` only records a mode for Firefox, so on Chromium the
+  // selftest at the bottom of this file reported "this browser gave no hook -
+  // capture cannot work here" while capture was working. The hook is a hook.
+  void chrome.storage.local.set({ captureMode: 'onDeterminingFilename' });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1658,6 +1662,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         const verdict = await offerToEngine({ url, filename });
+        // A click capture happens in a content script, so neither of the download
+        // hooks sees it: without this the popup and the diagnose page had nothing
+        // to show after the most common capture of all.
+        void rememberDecision(
+          url,
+          verdict.accepted ? 'cancelled' : 'declined',
+          verdict.accepted ? 'handed to the app' : verdict.reason || 'the app refused it',
+        );
         if (verdict.accepted) await askNowOrLater(verdict, filename || url);
         sendResponse({ accepted: verdict.accepted, reason: verdict.reason });
         return;
@@ -1691,13 +1703,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const saved = await chrome.storage.local.get({ captureMode: 'none', lastDecision: null });
         steps.push({
           name: 'Capture path',
-          ok: saved.captureMode === 'blocking' || saved.captureMode === 'onCreated',
+          ok:
+            saved.captureMode === 'blocking' ||
+            saved.captureMode === 'onCreated' ||
+            saved.captureMode === 'onDeterminingFilename' ||
+            saved.captureMode === 'click',
           detail:
             saved.captureMode === 'blocking'
               ? 'cancels before the first byte (webRequest blocking)'
               : saved.captureMode === 'onCreated'
                 ? 'cancels after the browser starts it'
-                : 'this browser gave no hook — capture cannot work here',
+                : saved.captureMode === 'onDeterminingFilename'
+                  ? 'holds the browser’s download until the app answers'
+                  : saved.captureMode === 'click'
+                    ? 'asks before any download exists (the click guard)'
+                    : 'this browser gave no hook — capture cannot work here',
         });
         if (up) {
           const url = `https://example.com/getwort-selftest-${Date.now()}.bin`;
