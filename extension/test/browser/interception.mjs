@@ -267,12 +267,6 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
     // and the `Referer` and `Cookie` are the only reason it works.
     const fromEngine = fixture.requests.filter((entry) => entry.path === '/file.bin' && /getwort/i.test(entry.userAgent));
     const fromBrowser = fixture.requests.filter((entry) => entry.path === '/file.bin' && !/getwort/i.test(entry.userAgent));
-    evidence.interception.engineRequests = fromEngine.map((entry) => ({
-      userAgent: entry.userAgent.slice(0, 60),
-      referer: entry.referer,
-      cookie: entry.cookie,
-      bytes: entry.bytes,
-    }));
     record(
       'the engine fetched it, not the browser',
       fromEngine.length > 0 && fromEngine.some((entry) => entry.bytes > 0),
@@ -294,6 +288,8 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
       withCookie.length > 0,
       fromEngine.map((entry) => entry.cookie || '(none)').join(' | ').slice(0, 200),
     );
+
+    evidence.interception.afterTakeover = await snapshot('after-takeover', api, page, fixture);
 
     // 4 — hand-back: the engine cannot fetch this one, so nothing may be cancelled.
     const before = (await state(page))?.downloads?.length ?? 0;
@@ -320,20 +316,12 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
       `${handbackDecision?.outcome ?? 'no decision'} — ${handbackDecision?.reason ?? ''}`,
     );
 
+    await snapshot('after-handback', api, page, fixture);
     await tab.close().catch(() => {});
   } finally {
     // What the fixture saw, in full: a missing request is as much evidence as a
     // wrong one, and the next failure should not need another eleven-minute run
     // to discover that nobody fetched a URL at all.
-    evidence.interception.fixtureLog = fixture.requests.map((entry) => ({
-      path: entry.path,
-      method: entry.method,
-      status: entry.status ?? null,
-      fromEngine: /getwort/i.test(entry.userAgent),
-      referer: entry.referer,
-      cookie: entry.cookie,
-      bytes: entry.bytes,
-    }));
     try {
       evidence.interception.engineLogs = await nativeLogs(page);
     } catch {
@@ -345,6 +333,67 @@ export async function runInterceptionWorkflow({ context, worker, page, dir, chec
   if (failed.length) {
     throw new Error(failed.join('; '));
   }
+}
+
+
+/**
+ * Everything the browser and the extension believe, printed to the log.
+ *
+ * The published evidence is the *tail* of `e2e.json` and of `e2e.log`, so a
+ * failure that needs another eleven-minute run to explain itself is a failure
+ * that costs two days. This prints the facts that decide the question: what is in
+ * `chrome.storage`, what `chrome.downloads` remembers, and who asked the fixture
+ * for what.
+ */
+async function snapshot(label, api, page, fixture) {
+  const target = api ?? page;
+  const storage = await target
+    .evaluate(
+      () =>
+        new Promise((resolve) => {
+          const finish = (value) => resolve(value);
+          setTimeout(() => finish({ __timeout: true }), 10_000);
+          try {
+            chrome.storage.local.get(null, (value) => finish(value || {}));
+          } catch (error) {
+            finish({ __error: String(error) });
+          }
+        }),
+    )
+    .catch((error) => ({ __error: String(error) }));
+  const downloads = await target
+    .evaluate(
+      () =>
+        new Promise((resolve) => {
+          const finish = (value) => resolve(value);
+          setTimeout(() => finish([{ __timeout: true }]), 10_000);
+          try {
+            chrome.downloads.search({}, (items) =>
+              finish((items || []).map((item) => ({
+                url: String(item.url || '').replace(/^https?:\/\/127\.0\.0\.1:\d+/, ''),
+                state: item.state,
+                bytes: item.bytesReceived,
+                error: item.error || null,
+              }))),
+            );
+          } catch (error) {
+            finish([{ __error: String(error) }]);
+          }
+        }),
+    )
+    .catch((error) => [{ __error: String(error) }]);
+  const summary = {
+    label,
+    storageKeys: Object.keys(storage || {}),
+    lastDecision: storage?.lastDecision ?? null,
+    captureMode: storage?.captureMode ?? null,
+    downloads,
+    fixture: fixture.requests.map(
+      (entry) => `${entry.method} ${entry.path} ${entry.status ?? ''} ${/getwort/i.test(entry.userAgent) ? 'engine' : 'browser'}`,
+    ),
+  };
+  console.log(`getwort:interception ${JSON.stringify(summary)}`);
+  return summary;
 }
 
 /** The engine's own recent log lines, through the host. */

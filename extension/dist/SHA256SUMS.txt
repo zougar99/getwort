@@ -1,2 +1,2 @@
-b77618173bc444d5d784b448ec7bd7506061414b38ea4ac258c721ae789476ec  dist/GetWort-1.6.0-chrome.zip
-73dcaeba661d6206a66b7bb4e7b54fbacdb31b184c1c5868a0c7f7120e0c81a5  dist/GetWort-1.6.0-firefox.zip
+fc09f8159798e5cf3529ce39e910257a48b6143f2bbe6a883f5dfb2633916eaa  dist/GetWort-1.6.0-chrome.zip
+0bbc2b567e19968f6334ffa004ebf23ae17587bd5cf5787be9c87f240544e2ed  dist/GetWort-1.6.0-firefox.zip
