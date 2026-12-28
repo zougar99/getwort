@@ -1,12 +1,12 @@
 # SHA256 — Stage 1 security completion, 2026-12-20 (round 3)
-# Base 4790ed5 → tree at 1bc12f307635727e0d4e5fa522e95c429dfabd2f (patch cut there;
+# Base 4790ed5 → tree at 6cb96dd562fddf9dd69a12715fd7aebc162a80c9 (patch cut there;
 # this manifest is committed with the patch).
 # Cargo.lock e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2 (unchanged)
 
-8c1380984ab52d688954c9bad3e28b2490c22ef4c90380450601503a36025faf  docs/audit/STAGE1-SEC-COMPLETION-2026-12-20.md
+771f89c9dd0fe4878bbfd15a547eb6502e29df72c4ffcd6b8acc805d4b555abc  docs/audit/STAGE1-SEC-COMPLETION-2026-12-20.md
 e1393ccd9ecc5b0acf6290a1906720992ddd784bf3ca7765ecefcfb912187a86  docs/audit/STAGE1-ACCEPTANCE-MATRIX.md
 072322627df958dd3175b13a16b0c60cadd8a67a3b9e48f4e68c02f58f85ffeb  docs/audit/STAGE1-SEC-REGISTER.md
-5572465dd9f74d38f93f3d92770213fbd61d006c4dda6ad55c863cf2814110a0  docs/audit/patches/STAGE1-CUMULATIVE.patch
+2f0e4bce6dbcef5f4c7b501b107474d06aae657fa3737241e89559ef0ecc9f63  docs/audit/patches/STAGE1-CUMULATIVE.patch
 b5696018f5c9a9620ee524573b9a69f02bda7f1cb6fc8f6913ef3d5b743a2df1  docs/audit/patches/R10-quarantine-wip-2026-12-20.patch
 ccc1c0ee13b662a3b601249377eab05c35db8c074d108041b9144c16365e556a  docs/audit/patches/STAGE1-WP4-SEC-13.patch
 a6a0f6cc4d1c5056dc498efe727b9d4f638300cb058e01dcb91234706af8e9a5  docs/audit/BUILD-REPORT-2026-12-20.md
@@ -49,11 +49,9 @@ eada7b5298336e4b61bc4a0cae75b70b0a533a48e0ae51d4e170f4868d8e0961  docs/offline-v
 e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2  Cargo.lock
 
 # Durable backup — Stage 1, round 3
-# A git bundle of all refs at 1bc12f3 (the docs commit carrying this
-# round's evidence) is regenerated outside Git at
-# build-out/getwort-stage1-2026-12-28.bundle by the same command used in
-# rounds 1-2 (`git bundle create build-out/getwort-stage1-2026-12-28.bundle --all`);
-# verify with `git bundle verify` and `git fsck` — a bundle does not embed
-# its own hash, so none is claimed here. Bundle is regenerated AFTER this
-# commit so it embeds this commit.
+# A git bundle of all refs is regenerated outside Git at
+# build-out/getwort-stage1-2026-12-28.bundle after the commit carrying this
+# manifest, with `git bundle create ... --all`; verify with
+# `git bundle verify` and `git fsck` — a bundle does not embed its own
+# hash, so none is claimed here.
 
