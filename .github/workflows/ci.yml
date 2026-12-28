@@ -28,9 +28,14 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
@@ -76,11 +81,16 @@ jobs:
           # noise gets diagnosed as the wrong failure.
           {
             echo '### Engine · cargo test failed'; echo
+            if [ -s vendor-ci.log ]; then
+              echo '<details><summary>vendor-ci.log (the vendor step output — it failed before cargo ran)</summary>'; echo; echo '```'
+              tail -c 40000 vendor-ci.log || true
+              echo '```'; echo '</details>'; echo
+            fi
             echo 'The failure lines:'; echo '```'
-            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|left:|right:' build.log 2>/dev/null | tail -n 40
+            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|left:|right:' build.log 2>/dev/null | tail -n 40 || true
             echo '```'; echo
             echo '<details><summary>the end of build.log</summary>'; echo; echo '```'
-            tail -c 30000 build.log 2>/dev/null
+            tail -c 30000 build.log 2>/dev/null || echo 'build.log was not written (the vendor step failed before cargo ran)'
             echo '```'; echo '</details>'
           } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
@@ -124,6 +134,15 @@ jobs:
               echo '```'
               echo '</details>'
             fi
+            if [ "${{ job.status }}" = "failure" ] && [ -s vendor-ci.log ]; then
+              echo
+              echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'
+              echo
+              echo '```'
+              tail -c 12000 vendor-ci.log | tail -n 200 || true
+              echo '```'
+              echo '</details>'
+            fi
           } > summary.md
           bash .github/scripts/upsert-comment.sh getwort-test-summary summary.md
       - uses: actions/upload-artifact@v4
@@ -154,9 +173,29 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Workspace · full unpruned build+test — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; the tail of its output is"
+            echo "below. Job logs may not be readable from every network, so the evidence"
+            echo "comes first."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace (all targets)
         shell: bash
@@ -191,9 +230,14 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
@@ -204,7 +248,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          {
+            echo "### App · cargo check failed on ${{ matrix.os }}"; echo
+            if [ -s vendor-ci.log ]; then
+              echo '<details><summary>vendor-ci.log (the vendor step output — it failed before cargo ran)</summary>'; echo; echo '```'
+              tail -c 40000 vendor-ci.log || true
+              echo '```'; echo '</details>'; echo
+            fi
+            echo '```'
+            tail -c 50000 build.log 2>/dev/null || echo 'build.log was not written (the vendor step failed before cargo ran)'
+            echo '```'
+          } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   workflows:
@@ -363,9 +417,28 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Browser · a real browser loads the package and talks to the host — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -494,9 +567,28 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Desktop · the real window — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -619,9 +711,28 @@ jobs:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
+          # Save the tree even when the job fails. The vendor script rebuilds
+          # whatever is missing on the next run, and verify.py re-checks every
+          # file it lists before any cargo command runs — so a partial cache is
+          # repaired incrementally instead of re-cloning ~700 crates each run.
+          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/ci-vendor.sh
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Windows · registration — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
