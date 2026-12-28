@@ -65,6 +65,22 @@ async fn engine(root: &PathBuf) -> getwort_engine::RunningServer {
     .expect("engine should start")
 }
 
+/// A client that presents the engine's API token when this install has one
+/// (the mandatory-auth candidate build mints one at startup; the committed
+/// default mints none). Same channel the CLI uses — the token file — never a
+/// test-only shortcut.
+fn authed_client(root: &PathBuf) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder();
+    if let Some(token) = getwort_engine::store::read_token(&root.join("data")) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        builder = builder.default_headers(headers);
+    }
+    builder.build().expect("client builds")
+}
+
 fn add_download(shared: &Arc<Shared>, url: String, dir: &PathBuf) -> getwort_engine::types::Download {
     shared
         .add(AddInput {
@@ -131,7 +147,7 @@ async fn a_completion_command_runs_only_after_an_explicit_approval() {
     let root = work_dir("approve");
     let base = spawn_source(payload(64 * 1024)).await;
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
     let api = server.url.trim_end_matches('/').to_string();
 
     // Arm the hook through the same API a browser tab uses.
@@ -236,7 +252,7 @@ async fn a_denied_completion_command_never_runs() {
     let root = work_dir("deny");
     let base = spawn_source(payload(64 * 1024)).await;
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
     let api = server.url.trim_end_matches('/').to_string();
 
     let sentinel = root.join("sentinel-deny-ran");

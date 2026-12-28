@@ -145,12 +145,31 @@ fn minted_token(root: &PathBuf) -> String {
         .expect("flipping auth on must mint a token at the data directory")
 }
 
+/// Seed a data directory with an explicit gate state, exactly what an install
+/// upgraded to this build carries (or a fresh one does not). Persisted settings
+/// override the build-time default, so every test that starts an engine pins the
+/// mode it needs instead of depending on the default the binary was compiled
+/// with — the suite is then green in both the committed default and the
+/// mandatory-auth candidate build.
+fn seed_state(root: &PathBuf, auth_required: bool) {
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("state.json"),
+        format!(
+            r#"{{"version":1,"settings":{{"authRequired":{auth_required}}},"downloads":[],"all_time_downloaded":0}}"#,
+        ),
+    )
+    .unwrap();
+}
+
 /// Flip the gate on a fresh (open) engine, and verify every rule the mandatory
 /// mode promises — including that the caller who flips it cannot be locked out
 /// and cannot silently flip it back off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn flipping_auth_on_mints_a_token_and_locks_the_api() {
     let root = work_dir("flip");
+    seed_state(&root, false);
     let server = engine(&root).await;
     let client = reqwest::Client::new();
     let api = api(&server);
@@ -256,6 +275,7 @@ async fn flipping_auth_on_mints_a_token_and_locks_the_api() {
 async fn the_completion_command_flow_holds_in_mandatory_mode() {
     let root = work_dir("flow");
     let base = spawn_source(payload(64 * 1024)).await;
+    seed_state(&root, false);
     let server = engine(&root).await;
     let client = reqwest::Client::new();
     let api = api(&server);
@@ -374,6 +394,7 @@ async fn the_completion_command_flow_holds_in_mandatory_mode() {
 async fn concurrent_decisions_resolve_exactly_once() {
     let root = work_dir("race");
     let base = spawn_source(payload(64 * 1024)).await;
+    seed_state(&root, false);
     let server = engine(&root).await;
     let client = reqwest::Client::new();
     let api = api(&server);
@@ -464,6 +485,7 @@ async fn concurrent_decisions_resolve_exactly_once() {
 async fn unauthenticated_arming_is_refused_and_nothing_persists() {
     let root = work_dir("f20");
     let base = spawn_source(payload(64 * 1024)).await;
+    seed_state(&root, false);
     let server = engine(&root).await;
     let client = reqwest::Client::new();
     let api = api(&server);

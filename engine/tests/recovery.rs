@@ -325,8 +325,8 @@ fn wait_for_port(dir: &Path) -> u16 {
 /// Everything a failure needs to explain itself: what the engine says about the
 /// download, what it wrote in its own log, and what is on disk.
 fn diagnose(port: u16, dir: &Path) -> String {
-    let (_, downloads) = request(port, "GET", "/api/downloads", None);
-    let (_, logs) = request(port, "GET", "/api/logs", None);
+    let (_, downloads) = request(port, "GET", "/api/downloads", None, dir);
+    let (_, logs) = request(port, "GET", "/api/logs", None, dir);
     let err = std::fs::read_to_string(dir.join("engine-err.log")).unwrap_or_default();
     let out = std::fs::read_to_string(dir.join("engine-out.log")).unwrap_or_default();
     let db = std::fs::metadata(dir.join("getwort.db"))
@@ -359,7 +359,7 @@ fn tail(text: &str, limit: usize) -> String {
 
 // ------------------------------------------------------------- a small client
 
-fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+fn request(port: u16, method: &str, path: &str, body: Option<&str>, dir: &Path) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the engine answers");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -369,6 +369,16 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, Str
     if let Some(body) = body {
         head.push_str("content-type: application/json\r\n");
         head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    // The engine under these tests may be running the mandatory-auth candidate
+    // build, whose startup migration mints a token in the data folder. Read it
+    // the same way the CLI does (the file is the supported channel) and present
+    // it; under the committed default no token exists and this sends no header.
+    if let Ok(token) = std::fs::read_to_string(dir.join("api_token")) {
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            head.push_str(&format!("authorization: Bearer {token}\r\n"));
+        }
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).unwrap();
@@ -419,8 +429,8 @@ fn decode_chunks(payload: &[u8]) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn only(port: u16) -> Value {
-    let (status, body) = request(port, "GET", "/api/downloads", None);
+fn only(port: u16, dir: &Path) -> Value {
+    let (status, body) = request(port, "GET", "/api/downloads", None, dir);
     assert!(status == 200, "GET /api/downloads answered {status}: {body}");
     let value: Value = serde_json::from_str(&body).expect("downloads is JSON");
     let list = value
@@ -453,7 +463,7 @@ fn wait_for_progress(engine: &Engine, dir: &Path, threshold: u64) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut last = String::new();
     while Instant::now() < deadline {
-        let record = only(engine.port);
+        let record = only(engine.port, dir);
         last = record.to_string();
         let status = status_of(&record);
         let downloaded = downloaded_of(&record);
@@ -483,7 +493,7 @@ fn wait_for_outcome(engine: &Engine, dir: &Path, what: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut last = String::new();
     while Instant::now() < deadline {
-        let record = only(engine.port);
+        let record = only(engine.port, dir);
         last = record.to_string();
         match status_of(&record).as_str() {
             "completed" | "failed" | "canceled" => return record,
@@ -511,7 +521,7 @@ fn add(port: u16, url: &str, dir: &Path, checksum: Option<&str>, limit: Option<u
     if let Some(limit) = limit {
         body["limit"] = json!(limit);
     }
-    let (status, text) = request(port, "POST", "/api/downloads", Some(&body.to_string()));
+    let (status, text) = request(port, "POST", "/api/downloads", Some(&body.to_string()), dir);
     assert!(
         status == 200 || status == 201,
         "POST /api/downloads answered {status}: {text}"

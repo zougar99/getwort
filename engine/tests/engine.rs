@@ -124,6 +124,38 @@ async fn engine_with_store(root: &PathBuf, store: Option<&str>) -> getwort_engin
     .expect("engine should start")
 }
 
+/// A client that presents the engine's API token when this install has one
+/// (the mandatory-auth candidate build mints one at startup; the committed
+/// default mints none). Same channel the CLI uses — the token file — never a
+/// test-only shortcut.
+fn authed_client(root: &PathBuf) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder();
+    if let Some(token) = getwort_engine::store::read_token(&root.join("data")) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        builder = builder.default_headers(headers);
+    }
+    builder.build().expect("client builds")
+}
+
+/// Seed a data directory with an explicit gate state so a test does not depend
+/// on the build-time default the binary was compiled with. Persisted settings
+/// override the default, and a seeded gate-down install mints no token at
+/// startup.
+fn seed_auth_gate(root: &PathBuf, auth_required: bool) {
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("state.json"),
+        format!(
+            r#"{{"version":1,"settings":{{"authRequired":{auth_required}}},"downloads":[],"all_time_downloaded":0}}"#,
+        ),
+    )
+    .unwrap();
+}
+
 fn add_download(
     shared: &Arc<Shared>,
     url: String,
@@ -349,7 +381,7 @@ async fn reports_http_errors_without_crashing() {
     );
 
     // The engine must still answer after a failed download.
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
     let response = client
         .get(format!("{}/api/state", server.url))
         .send()
@@ -395,8 +427,9 @@ async fn rejects_a_checksum_mismatch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_api_serves_state_and_the_embedded_ui() {
     let root = work_dir("api");
+    seed_auth_gate(&root, false);
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
 
     let health = client
         .get(format!("{}/api/health", server.url))
@@ -482,7 +515,7 @@ async fn the_probe_carries_the_session_it_was_given() {
     let root = work_dir("probe");
     let server = engine(&root).await;
     let base = spawn_locked_source().await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
     let check = format!("{}/api/tools/check", server.url);
 
     let anonymous = client
@@ -697,7 +730,7 @@ async fn mission_control_dna_and_autopilot_follow_a_finished_file() {
     let server = engine(&root).await;
     let shared = server.shared.clone();
     let target = work_dir("mission-out");
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
 
     let record = add_download(
         &shared,
@@ -836,8 +869,9 @@ async fn mission_control_dna_and_autopilot_follow_a_finished_file() {
 #[tokio::test]
 async fn a_pair_code_is_single_use_and_guesses_are_capped() {
     let root = work_dir("pairing");
+    seed_auth_gate(&root, false);
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
 
     // Audit S3: the code is not on the wire any more, so the test reads it the way
     // the desktop shell does — in-process.
@@ -958,7 +992,7 @@ async fn a_pair_code_is_single_use_and_guesses_are_capped() {
 async fn too_many_wrong_pair_codes_are_refused() {
     let root = work_dir("pairing-limit");
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
     let code = server.shared.settings().pairing_code;
 
     for attempt in 0..20 {
@@ -1107,7 +1141,7 @@ async fn a_finished_file_is_scanned_and_its_verdict_kept() {
 async fn every_route_in_the_table_is_still_registered() {
     let root = work_dir("routes");
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
 
     let routes: &[(&str, &str)] = &[
         ("GET", "/api/health"),
@@ -1179,7 +1213,7 @@ async fn every_route_in_the_table_is_still_registered() {
 async fn a_foreign_host_header_never_reaches_a_handler() {
     let root = work_dir("host-gate");
     let server = engine(&root).await;
-    let client = reqwest::Client::new();
+    let client = authed_client(&root);
 
     let forged = client
         .get(format!("{}/api/health", server.url))
