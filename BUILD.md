@@ -7,6 +7,20 @@ releases were marked pre-release answered `404` to the update check, and the
 extension cancelled the browser's copy of a download *before* asking the app
 whether it wanted it.
 
+## Offline builds (Rust)
+
+`vendor.sh setup` creates `.cargo/config.toml` (not committed) that replaces
+crates.io with a `vendor/` directory which is **not** in git. On a fresh
+clone, run this once before any offline cargo command:
+
+```bash
+tools/vendor/vendor.sh setup
+```
+
+then use `--locked --offline` as usual. Verification, regeneration, recovery
+and the durable vendor backup are documented in
+[docs/offline-vendor.md](docs/offline-vendor.md).
+
 Pick a path.
 
 ---

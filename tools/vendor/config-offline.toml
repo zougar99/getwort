@@ -1,0 +1,21 @@
+# GetWort offline source replacement (managed by tools/vendor/vendor.sh).
+#
+# crates.io is replaced by the `vendor/` directory (NOT committed to git),
+# which tools/vendor/vendor.sh regenerates from the git sources pinned by
+# Cargo.lock. Cargo cannot switch source replacement on and off per
+# invocation, so this replacement is unconditional: if vendor/ is absent,
+# every cargo command fails fast with a "failed to load source" error.
+#
+#   - fresh clone:      tools/vendor/vendor.sh setup   (one command; network)
+#   - online fallback:  tools/vendor/vendor.sh uninstall
+#                       (restores the stock config that talks to crates.io)
+#   - back to offline:  tools/vendor/vendor.sh install
+#
+# Cargo.lock is never modified by any of these commands.
+# See docs/offline-vendor.md for regeneration, verification and recovery.
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

@@ -26,3 +26,15 @@ sidecar/node_modules/
 
 # Local build output (Stage 2 execution): never committed.
 /build-out/
+
+# Offline vendor tooling: the vendor tree is generated, never committed
+/vendor/
+
+# vendor backup artifacts
+build-out/archive/
+tools/vendor/MANIFEST.sha256
+.cargo/config.toml
+
+# Python tooling (vendor tooling, manifest)
+__pycache__/
+*.pyc

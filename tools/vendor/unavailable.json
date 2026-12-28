@@ -1,0 +1,30 @@
+[
+  {
+    "name": "soup3",
+    "version": "0.9.0",
+    "source": "https://gitlab.gnome.org/World/Rust/soup3-rs",
+    "checksum": "92d38b59ff6d302538efd337e15d04d61c5b909ec223c60ae4061d74605a962a",
+    "reason": "gtk-rs migrated soup3-rs to GNOME's GitLab; no GitHub mirror exists and gitlab.gnome.org is outside the hosts reachable from this build environment. Needs either host access to gitlab.gnome.org or the crates.io .crate file supplied out of band."
+  },
+  {
+    "name": "soup3-sys",
+    "version": "0.9.0",
+    "source": "https://gitlab.gnome.org/World/Rust/soup3-rs",
+    "checksum": "79d5d25225bb06f83b78ff8cc35973b56d45fcdd21af6ed6d2bbd67f5a6f9bea",
+    "reason": "Same as soup3: GNOME GitLab only, no GitHub mirror."
+  },
+  {
+    "name": "cargo_toml",
+    "version": "1.0.1",
+    "source": "https://gitlab.com/lib.rs/cargo_toml",
+    "checksum": "82f4b26e751e711a5302649417f2da046dce6391b2ea30a4820f37462314f0b9",
+    "reason": "cargo_toml moved to lib.rs's GitLab; no GitHub mirror exists and gitlab.com is outside the hosts reachable from this build environment."
+  },
+  {
+    "name": "dunce",
+    "version": "1.0.5",
+    "source": "https://gitlab.com/kornelski/dunce",
+    "checksum": "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813",
+    "reason": "The canonical dunce repository moved to GitLab (gitlab.com/kornelski/dunce), which is outside the hosts reachable from this build environment. The GitHub mirror rivy-t/rs.dunce has no tags and its master tops out at dunce 1.0.4, so 1.0.5 cannot be reconstructed from GitHub \u2014 substituting 1.0.4 is not acceptable for a pinned dependency."
+  }
+]

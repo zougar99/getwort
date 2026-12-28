@@ -22,18 +22,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor-
+      - name: Rebuild vendor/ if missing (offline setup)
+        run: tools/vendor/vendor.sh setup
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
       - name: cargo test
         shell: bash
-        run: cargo test --locked -p getwort-engine -p getwort-host --all-targets 2>&1 | tee build.log
+        run: cargo test --locked --offline -p getwort-engine -p getwort-host --all-targets 2>&1 | tee build.log
       # The recovery tests kill a real process, so they print what they measured:
       # a number in a passing run is evidence, and a number nobody can read is a
       # claim. `--nocapture` is what puts those lines in the log.
       - name: Recovery · kill, resume, checksum
         shell: bash
-        run: cargo test --locked -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
+        run: cargo test --locked --offline -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -116,10 +124,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor-
+      - name: Rebuild vendor/ if missing (offline setup)
+        shell: bash
+        run: tools/vendor/vendor.sh setup
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
-        run: cargo check --locked -p getwort-app --all-targets 2>&1 | tee build.log
+        run: cargo check --locked --offline -p getwort-app --all-targets 2>&1 | tee build.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: bash
@@ -279,6 +296,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor-
+      - name: Rebuild vendor/ if missing (offline setup)
+        shell: bash
+        run: tools/vendor/vendor.sh setup
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -286,7 +312,7 @@ jobs:
       - run: npm ci
       - run: npm run build --workspace extension
       - name: Build the programs the browser will actually start
-        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath host-build.log
+        run: cargo build --locked --offline --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath host-build.log
       - name: Register the host exactly as the installer does
         shell: pwsh
         run: |
@@ -401,13 +427,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor-
+      - name: Rebuild vendor/ if missing (offline setup)
+        shell: bash
+        run: tools/vendor/vendor.sh setup
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - name: Build the window the users get
-        run: cargo build --locked --release -p getwort-app 2>&1 | Tee-Object -FilePath build.log
+        run: cargo build --locked --offline --release -p getwort-app 2>&1 | Tee-Object -FilePath build.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -517,6 +552,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor-
+      - name: Rebuild vendor/ if missing (offline setup)
+        shell: bash
+        run: tools/vendor/vendor.sh setup
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -524,7 +568,7 @@ jobs:
       - run: npm ci
       - run: npm run build --workspace extension
       - name: Build every executable Windows ships
-        run: cargo build --locked --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath build.log
+        run: cargo build --locked --offline --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath build.log
       - name: The host registers itself, in the registry, and says so
         shell: pwsh
         run: |
@@ -728,6 +772,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+      # This job installs the tauri-cli from crates.io, so it stays online.
+      # `vendor.sh` creates .cargo/config.toml on demand (it is not committed);
+      # `uninstall` ensures this job has none, so cargo uses crates.io.
+      # Everything else in CI runs `vendor.sh setup` and uses vendor/.
+      - name: Switch this job to online (crates.io)
+        run: tools/vendor/vendor.sh uninstall
       - uses: Swatinem/rust-cache@v2
       - run: cargo install tauri-cli --version "^2" --locked
       # `tauri.conf.json` runs `npm run build` before compiling, so the UI in the

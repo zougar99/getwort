@@ -29,6 +29,11 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           ref: ${{ github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
+      # This job exists to talk to crates.io: make sure no offline source
+      # replacement is configured. `vendor.sh uninstall` is a no-op when
+      # .cargo/config.toml does not exist (it is never committed).
+      - name: Switch this job to online (crates.io)
+        run: tools/vendor/vendor.sh uninstall
       - name: Resolve the workspace (this writes Cargo.lock)
         # `cargo metadata` resolves the full graph and writes the lock file,
         # keeping every version that is already pinned. Deliberately *not*
