@@ -25,6 +25,7 @@ pub mod secrets;
 pub mod native;
 pub mod net;
 pub mod pilot;
+pub mod policy;
 pub mod probe;
 pub mod ratelimit;
 pub mod single;

@@ -411,6 +411,13 @@ pub struct Settings {
     /// AutoPilot pipelines: what happens to a file after it finishes.
     #[serde(default)]
     pub pipelines: Vec<crate::pilot::Pipeline>,
+    /// Destination confinement (R-05 / SEC-05, gate **not armed** until a UI
+    /// lands): absolute directories downloads may be pointed at. Empty = no
+    /// confinement — exactly like `authRequired` ships false until its
+    /// compatibility matrix passes. Armed by an authenticated settings write;
+    /// an empty list is "gate open", never "broken".
+    #[serde(default)]
+    pub approved_download_roots: Vec<String>,
     /// Mandatory authentication (SEC-01 / P7, default **off** until the P7
     /// compatibility matrix is complete and the flip is explicitly authorized).
     /// When set, every `/api` call except the discovery surface requires
@@ -487,6 +494,7 @@ impl Default for Settings {
             pairing_code: String::new(),
             paired_extension_origin: String::new(),
             auth_required: false,
+            approved_download_roots: Vec::new(),
             pairing_expires_at: 0,
             yt_dlp_bin: String::new(),
             category_dirs: HashMap::new(),

@@ -1516,7 +1516,13 @@ impl Shared {
             settings.sound_on_add = value;
         }
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
+            let before = settings.api_token.clone();
             settings.api_token = value.trim().to_string();
+            if settings.api_token.is_empty() && !before.is_empty() {
+                self.toast("API token removed — the loopback API is open again", "error");
+            } else if settings.api_token != before {
+                self.toast("API token updated — every call now needs it", "info");
+            }
         }
         if let Some(value) = patch.get("pairingCode").and_then(|value| value.as_str()) {
             let code = normalise_pairing_code(value);
@@ -1542,12 +1548,18 @@ impl Shared {
             if trimmed.is_empty() {
                 if let Err(error) = crate::secrets::delete(crate::secrets::HF_TOKEN) {
                     log::warn!("SEC-06: the secret store refused to delete hf_token ({error})");
+                    self.toast("The token was cleared from the UI but the secret store refused to delete it", "error");
+                } else {
+                    self.toast("Hugging Face token removed from the secret store", "info");
                 }
             } else if let Err(error) = crate::secrets::set(crate::secrets::HF_TOKEN, trimmed) {
                 log::warn!(
                     "SEC-06: the secret store refused to write hf_token ({error}); keeping it in state.json unprotected until the store works"
                 );
                 settings.hf_token = trimmed.to_string();
+                self.toast("The secret store refused the token — kept unprotected in state.json; fix the store", "error");
+            } else {
+                self.toast("Hugging Face token stored in the OS credential store / secrets file", "info");
             }
             if trimmed.is_empty() || crate::secrets::get(crate::secrets::HF_TOKEN).as_deref() == Some(trimmed) {
                 settings.hf_token.clear();
@@ -1627,7 +1639,55 @@ impl Shared {
         // SEC-01 / P7 (candidate): the mandatory-auth gate itself. The default
         // flip stays behind the P7 compatibility matrix; this is how it gets
         // turned on for a candidate install.
+        if let Some(value) = patch.get("approvedDownloadRoots").and_then(|value| value.as_array()) {
+            // Absolute paths only, no NUL bytes, bounded — an armed confinement
+            // is a real boundary and must not carry a junk root that silently
+            // means "nowhere" either.
+            let mut roots: Vec<String> = Vec::new();
+            let mut valid = true;
+            for item in value {
+                let Some(text) = item.as_str() else {
+                    valid = false;
+                    continue;
+                };
+                let trimmed = text.trim();
+                let path = std::path::Path::new(trimmed);
+                if trimmed.is_empty()
+                    || trimmed.as_bytes().contains(&0)
+                    || !path.is_absolute()
+                    || roots.len() >= 32
+                {
+                    valid = false;
+                    continue;
+                }
+                if !roots.iter().any(|existing: &String| existing == trimmed) {
+                    roots.push(trimmed.to_string());
+                }
+            }
+            if valid {
+                let count = roots.len();
+                if count == 0 {
+                    self.toast("Destination confinement off — downloads may point anywhere", "error");
+                } else {
+                    self.toast(&format!("Download destinations confined to {count} approved root(s)"), "info");
+                }
+                settings.approved_download_roots = roots;
+            } else {
+                log::warn!("SEC-05: approvedDownloadRoots update refused (needs absolute paths, <= 32 entries, no NUL)");
+                self.toast("Approved roots refused — every entry must be an absolute path", "error");
+            }
+        }
         if let Some(value) = patch.get("authRequired").and_then(|value| value.as_bool()) {
+            if value != settings.auth_required {
+                self.toast(
+                    if value {
+                        "Authentication required — every /api call now needs the Bearer token"
+                    } else {
+                        "Authentication disabled — the loopback API is open again"
+                    },
+                    if value { "info" } else { "error" },
+                );
+            }
             settings.auth_required = value;
         }
         // Flipping it on (or any write while it is on) must never strand the

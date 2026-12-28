@@ -15,6 +15,11 @@ use serde_json::{json, Value};
 
 use crate::manager::Shared;
 
+/// SEC-14: the most verbose a denial ever gets is one toast a minute per
+/// process. A failed check is always logged; the UI hears about it too, but a
+/// port scanner must not turn the toast area into its own billboard.
+static LAST_AUTH_TOAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Optional API token. The UI sends it as `Authorization: Bearer …`. The event
 /// stream cannot set a header, so it trades the Bearer for a single-use,
 /// 30-second ticket (`POST /api/events/ticket`) and sends that as `?ticket=`.
@@ -90,6 +95,24 @@ pub(super) async fn require_token(
         }
     }
 
+    log::warn!("auth.denied {path} (mandatory={mandatory})");
+    let now = crate::util::now_ms();
+    let previous = LAST_AUTH_TOAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(previous) >= 60_000
+        && LAST_AUTH_TOAST_MS
+            .compare_exchange(
+                previous,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        shared.toast(
+            "A call to the engine was refused (missing or wrong API token)",
+            "error",
+        );
+    }
     let mut response = Json(json!({ "error": "Missing or wrong API token" })).into_response();
     *response.status_mut() = StatusCode::UNAUTHORIZED;
     response

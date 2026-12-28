@@ -157,6 +157,13 @@ export interface Settings {
   security?: SecuritySummary;
   /** Where yt-dlp lives; empty means "on PATH". */
   ytDlpBin: string;
+  /**
+   * Destination confinement (R-05/SEC-05): absolute roots downloads may be
+   * pointed at. Empty means the gate is open (nothing confined). Armed by an
+   * authenticated PATCH; never silently weakened by the editor (kept in sync
+   * with the engine's `approvedDownloadRoots`).
+   */
+  approvedDownloadRoots: string[];
   /** Hugging Face token, for gated repositories. */
   // SEC-06: never sent to the page (the backing store owns it). Absent on
   // the wire; the Settings field starts empty and re-enters to rotate.

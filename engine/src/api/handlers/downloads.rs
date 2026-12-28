@@ -44,6 +44,29 @@ pub(crate) async fn create_download(
         .get("dir")
         .and_then(|value| value.as_str())
         .map(|value| value.to_string());
+    if let Some(dir) = &dir {
+        // SEC-05 / A3: an armed confinement (approvedDownloadRoots non-empty)
+        // refuses destinations outside the approved roots. Unarmed = the
+        // documented open gate; never silent — the verdict says which.
+        let settings = shared.settings();
+        let verdict = crate::policy::Policy::decide(
+            crate::policy::Action::RetargetDir,
+            &crate::policy::Context {
+                principal: crate::policy::Principal::User,
+                resource: "download",
+                destination: Some(std::path::Path::new(dir)),
+                approved_roots: &settings.approved_download_roots,
+                automation_rule_ok: false,
+            },
+        );
+        if let crate::policy::Verdict::Deny { reason } = verdict {
+            shared.log("warn", format!("policy.denied retarget-dir: {reason} ({dir:?})"));
+            shared.toast(&format!("Destination refused — {reason}"), "error");
+            return Err(ApiError::bad_request(format!(
+                "destination refused: {reason}"
+            )));
+        }
+    }
     let file_name = body
         .get("fileName")
         .and_then(|value| value.as_str())

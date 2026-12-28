@@ -132,7 +132,25 @@ pub(crate) async fn open_path(
         }
         Some("folder") => {
             if let Some(path) = body.get("path").and_then(|value| value.as_str()) {
-                crate::manager::open_external(path);
+                let settings = shared.settings();
+                let verdict = crate::policy::Policy::decide(
+                    crate::policy::Action::OpenPath,
+                    &crate::policy::Context {
+                        principal: crate::policy::Principal::User,
+                        resource: path,
+                        destination: Some(std::path::Path::new(path)),
+                        approved_roots: &settings.approved_download_roots,
+                        automation_rule_ok: false,
+                    },
+                );
+                match verdict {
+                    crate::policy::Verdict::Deny { reason } => {
+                        shared.log("warn", format!("policy.denied open-path: {reason} ({path:?})"));
+                        shared.toast(&format!("Path refused — {reason}"), "error");
+                        return Err(ApiError::bad_request(format!("path refused: {reason}")));
+                    }
+                    _ => crate::manager::open_external(path),
+                }
             }
         }
         Some("url") => {

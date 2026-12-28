@@ -92,6 +92,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [section, setSection] = useState<SectionId>('general');
   const [query, setQuery] = useState('');
   const [dir, setDir] = useState(settings.downloadDir);
+  const [rootsDraft, setRootsDraft] = useState((settings.approvedDownloadRoots ?? []).join('\n'));
   const [picking, setPicking] = useState(false);
   const [concurrent, setConcurrent] = useState(settings.maxConcurrent);
   const [connections, setConnections] = useState(settings.connections);
@@ -204,6 +205,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
   useEffect(() => {
     setDir(settings.downloadDir);
+    setRootsDraft((settings.approvedDownloadRoots ?? []).join('\n'));
     setConcurrent(settings.maxConcurrent);
     setConnections(settings.connections);
     setLimitMb(settings.speedLimit > 0 ? Math.max(0.1, Number((settings.speedLimit / (1024 * 1024)).toFixed(1))) : 0);
@@ -395,6 +397,14 @@ export function SettingsModal({ settings, system, onClose }: Props) {
     }
   }, [matches, query, section]);
 
+  const cleanRoots = (value: string): string[] => {
+    return value
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .slice(0, 32);
+  };
+
   const saveDir = (value: string) => {
     setDir(value);
     change({ downloadDir: value });
@@ -468,6 +478,28 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
             {section === 'general' ? (
               <>
+                <div className="settings-card">
+                  <div className="card-title">Approved roots</div>
+                  <div className="card-field">
+                    <textarea
+                      className="input mono"
+                      rows={3}
+                      spellCheck={false}
+                      placeholder="one absolute path per line — empty means every folder is allowed"
+                      aria-label="Approved download roots"
+                      value={rootsDraft}
+                      onChange={(event) => setRootsDraft(event.target.value)}
+                      onBlur={() => change({ approvedDownloadRoots: cleanRoots(rootsDraft) })}
+                    />
+                    <small className="hint-text">
+                      Where downloads are allowed to be pointed at. One directory per line, e.g.{' '}
+                      <code>/srv/downloads</code> or <code>D:\Downloads</code>. Empty keeps the default behaviour —
+                      any folder. Arming this refuses any <code>dir</code> outside the list with a 400, and the same
+                      check guards “open folder”. Changes apply immediately.
+                    </small>
+                  </div>
+                </div>
+
                 <div className="settings-card">
                   <div className="card-title">Save location</div>
                   <div className="card-row">
