@@ -338,7 +338,12 @@ export async function pair(code: string): Promise<string> {
     method: 'POST',
     cache: 'no-store',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code: String(code || '').trim() }),
+    // The engine pins this to the one origin it will serve once pairing succeeds
+    // (F-03 / SEC-03); without it the engine keeps the legacy scheme-prefix grant.
+    body: JSON.stringify({
+      code: String(code || '').trim(),
+      origin: typeof chrome !== 'undefined' && chrome?.runtime?.getURL ? chrome.runtime.getURL('').replace(/\/$/, '') : '',
+    }),
   });
   const data = (await response.json().catch(() => ({}))) as { token?: string; error?: string };
   if (!response.ok) throw new Error(data.error || 'That pairing code was refused');
