@@ -77,3 +77,13 @@ latest run. macOS: **not run** — no runner, 15 minutes, twice.
 The two test defects this round existed because of path spelling on
 case-sensitive/sandboxed platforms, not because of behavior; both fixes are
 test-only and the confinement semantics are untouched.
+
+## Addendum — third consecutive macOS no-runner cancellation (run `52384629012`, head `d95f7b1`)
+
+Triggered by this document's own commit. Result: **12 success, 1 skipped,
+1 cancelled** — the only cancelled job is macOS workspace again, created
+21:00:48Z, cancelled 21:15:49Z (900 s), `steps: []`, `runner_id: 0`. Ubuntu
+workspace green 21:00:48→21:03:19Z, Windows workspace green 21:00:48→21:04:07Z,
+Windows runtime green 21:01:31→21:07:04Z. The account-side macOS runner
+unavailability is confirmed three times in a row; the fix for the macOS
+`quarantine.rs:155` failure remains unproven on that platform alone.
