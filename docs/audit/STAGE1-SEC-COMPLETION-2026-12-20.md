@@ -1,0 +1,148 @@
+# Stage 1 — Security Completion Report (2026-12-20)
+
+**Branch** `arena/8bc443ee-getwort` · **Base for this round** `4790ed5` · **HEAD after this report's commits** `HEAD` (see `git log`) · **Cargo.lock:** byte-identical, SHA-256 `e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2` — **unchanged, no dependency substitution, no new deps.**
+
+**Scope executed:** authentication first, then desktop-runtime verification groundwork. No new features. Push/merge/release/deploy: **not approved, not done. LAN: blocked. Stage 2: BLOCKED.** The `authRequired` default is **not flipped** — see §4. Stage 1 is **not accepted** (§9).
+
+Scratch toolchain: Rust 1.101.0 (`/tmp/rustvenv`), `--locked --offline`, scratch copy at `/tmp/gw-engine-check` (sources copied from the working tree; `target/` excluded), ZIG cc-as-linker workaround (`/tmp/zigcc`). F-20/P7 flipped-default probe build: `/tmp/gw-flip` (throwaway, **not** committed, sources = the committed ones with exactly one constant changed, `types.rs` `auth_required: false → true`).
+
+---
+
+## 1. What landed (commits this round)
+
+| Commit | Subject |
+|---|---|
+| `76ca177` | Engine security: SEC-08 approval workflow, SEC-11 shell-free exec, SEC-01/P7 candidate |
+| `67351bf` | Web: desktop shell single-invoke fallback, approvals dock, tickets |
+| `d4d0ffb` | Extension: transport token lifecycle (expiry-stamped pairing, native-host proxy first) |
+| `09f21da` | Build: offline vendor tooling, CI cache, checksum-verified import path |
+| `2a0be68` | Register: Stage 1 security-completion addendum |
+
+Engine before this round had **never been compiled or executed** in this environment; it now has, and `tests/` proves the paths below.
+
+### SEC-01 / P7 — mandatory authentication (candidate only; gate held)
+
+`authRequired` settings flag, **default `false`, committed default unchanged**. When `true`:
+
+- Discovery surface stays open (all modes): `/api/health`, `/api/pair`, redacted `GET /api/settings` — the F-20 baseline for unpaired installs is preserved, credentials never ride in responses (`apiToken`, `pairingCode` stripped in `settings_for_client`; `authRequired` itself is not a secret and is visible).
+- Every other `/api` call requires `Authorization: Bearer <api_token>`; an empty/absent token never satisfies `header_ok`.
+- A ticket is accepted **only** for `GET /api/events` (stream-only) — never a mutation, never another method (this tightening applies to mandatory and legacy modes alike; it is the F-07b follow-through).
+- `PATCH /api/settings {authRequired:true}` mints a token atomically in the same call when none exists (safe migration); an install with a persisted `authRequired:true` and no token mints one at startup. Flip-off requires a credential: the caller must already be authenticated.
+- Unauthenticated callers receive redacted settings and 401/403 on everything else; 409 on replay.
+
+### SEC-11 — no caller-influenced string ever reaches a shell
+
+Every exec site in the engine is argv-array. `shelltok.rs` tokenizes command strings (no shell), and completion/AutoPilot command steps queue an explicit approval instead of executing. Exec happens only **after** an approved approval, using the exact argv that was hashed at approval time.
+
+### SEC-08 — approvals, real
+
+`approval.rs`: explicit; bound `(action, resource, argv-hash)`; single-use; 5-minute expiry; cap 10; in-memory (fail-closed across restarts). `GET /api/approvals` lists pending; `POST /api/approvals/:id/approve|deny` decides; replay/double-decision → 409. **Concurrent decisions resolve exactly once** (200|409), proven by test. UI: `ApprovalsDock.tsx` renders argv/resource; approve/deny go through the desktop shell (or paired credential path).
+
+### SEC-03/04/07
+
+Exact paired-origin match in `guard.rs` (prefix fallback only until first pairing). `open_external` argv-array only. Tickets stream-only (above).
+
+### Route-table coverage (Section C, first half)
+
+`tests/engine.rs` now registers `GET /api/approvals`, `POST /api/approvals/:id/approve`, `POST /api/approvals/:id/deny` semantics (22/22 green, control 404 still refused).
+
+---
+
+## 2. Test evidence (fresh, this round, exit codes)
+
+**Engine** — `cd /tmp/gw-engine-check && cargo test --locked --offline` (ZIG-linker): **11 test binaries, every `test result: ok`, 0 failed**:
+
+| Binary | Result |
+|---|---|
+| lib unit (`src/lib.rs`) | 225 passed, 0 failed |
+| `getwort` bin | 3 passed, 0 failed |
+| mz1-bench | 12 passed, 0 failed |
+| `tests/approvals.rs` | 2 passed, 0 failed |
+| `tests/engine.rs` (route table, incl. new approval routes) | 22 passed, 0 failed |
+| `tests/f20_tripwire.rs` | 0 run by default (opt-in) — see §3 |
+| `tests/mandatory_auth.rs` (**new**) | 5 passed, 0 failed |
+| `tests/recovery.rs` | 2 passed, 0 failed |
+| getwort-host unit | 2 passed, 0 failed |
+| main | 0 passed, 0 failed |
+
+Sum: **273 passed, 0 failed. Exit code 0.** New tests added this round: 5 (mandatory_auth) + 2 route-table probes folded into `tests/engine.rs` counts.
+
+**Web** — `node test/smoke.mjs` → **48 passed, 0 failed (exit 0)**; `node test/ipc.mjs` → **15 passed, 0 failed (exit 0)**.
+**Extension** — `node test/run.mjs` → **6/6 suites, 169 assertions, failed: 0 (exit 0)** (compat suite included: every extension-called path exists in the engine route table; host name agrees; zips rebuilt).
+**Vendor** — `tools/vendor/vendor.sh verify` → **rc=1** (four crates unreachable); `--allow-unavailable` → rc=0 for 455 crates — **never presented as strict verification.**
+
+---
+
+## 3. F-20 (SEC-01/SEC-11 acceptance tripwire) — honest result
+
+`tests/f20_tripwire.rs` (opt-in, `--features open-test -- --ignored --nocapture`):
+
+- **Shipped default (this commit state, gate held):** `PATCH /api/settings {onCompleteCommand: SENTINEL}` → **accepted; sentinel persisted=true → F-20 REPRODUCES → RESULT: FAIL.** This is the documented, deliberate state — the finding is **open by design** until the default flips, and the assertions were **not weakened** (the test was not modified).
+- **Flipped-default throwaway build (`/tmp/gw-flip`, `auth_required: true`):** same probe → **"sentinel persisted -> false", "RESULT: PASS (refused, nothing landed)", exit 0.**
+
+Writing that PASS into the shipped default is exactly what the P7 gate forbids before the compatibility matrix in §4 passes with explicit user authorization.
+
+---
+
+## 4. P7 gate — the compatibility matrix does NOT pass today (exact blocker)
+
+Forcing `auth_required: true` in the throwaway build (`/tmp/gw-flip`) fails the committed suite — the tests encode the open-loopback baseline and must be migrated to authenticate before any flip is even a candidate:
+
+| Suite (flipped build) | Failing tests |
+|---|---|
+| `tests/approvals.rs` | `a_completion_command_runs_only_after_an_explicit_approval`, `a_denied_completion_command_never_runs` |
+| `tests/engine.rs` | `a_pair_code_is_single_use_and_guesses_are_capped`, `every_route_in_the_table_is_still_registered`, `mission_control_dna_and_autopilot_follow_a_finished_file`, `reports_http_errors_without_crashing`, `the_api_serves_state_and_the_embedded_ui`, `the_probe_carries_the_session_it_was_given` |
+| `tests/recovery.rs` | `a_file_that_changed_while_the_app_was_closed_is_taken_from_the_start`, `a_download_survives_the_process_being_killed` |
+| `tests/mandatory_auth.rs` | `flipping_auth_on_mints_a_token_and_locks_the_api`, `the_completion_command_flow_holds_in_mandatory_mode`, `unauthenticated_arming_is_refused_and_nothing_persists`, `concurrent_decisions_resolve_exactly_once` |
+| Total | **14 failing tests / 4 files** (unit suites unaffected: 225 green) |
+
+**Exact blocker for the default flip (all required, none met yet):**
+1. The 14 failing tests are migrated so the engine's loopback test harness authenticates (token mint/inject), and the flipped build runs **fully green**, including F-20 = PASS.
+2. This compatibility matrix (below) is verified **end-to-end on real desktop builds** — the Tauri shell has never been built here (vendor blocker, §6), so desktop runtime behavior under mandatory auth is code-evidence only, not verified.
+3. Explicit user authorization to flip the persisted default.
+
+Until all three: **the gate is preserved, `authRequired` ships defaulting to `false`, and this is reported, not silently flipped.**
+
+### Authentication compatibility matrix (evidence level, not opinion)
+
+| Client surface | Mechanism today | Under `authRequired=true` (analysis of committed code) | Evidence |
+|---|---|---|---|
+| **Desktop Tauri shell ↔ engine** | Page holds no token; `api_request` IPC → shell adds `Bearer` in-process; SSE rides the shell channel (`getwort-event`) or a single-use ticket; fallback HTTP path holds no standing credential | **Works** (shell injects credential in-process, page never sees it) | **Code evidence only — shell never built here (vendor blocker). R: not verified.** |
+| **Native messaging host (`getwort-server --native-messaging`)** | Browser ↔ host over stdio; host finds engine (port file / `5178…5197` scan / launches app); proxy adds `Authorization` from the 0600 token file; a caller-supplied token (paired browser) wins when present | **Works** (host injects in-process; browser never holds a standing credential) | Code + unit tests (`read_frame`/`write_frame`, host unit tests green). Windows/macOS runtime: **not verified** |
+| **Browser extension (native-host path)** | `connectNative`; host proxies; zero tokens in extension storage on this path | **Works** | Extension suites green (169/169); browser runtime: **not verified** |
+| **Browser extension (paired HTTP fallback)** | Pairing flow (`/api/pair` → expiry-stamped 30-day token stored locally); port scan fallback; refused/401 token dropped and pairing expired is surfaced | **Works with a credential** — the browser holds a TTL'd token by design (F-10-shaped residual, documented) | Extension pairing/diagnose suites green; runtime: **not verified** |
+| **CLI (`getwort` bin)** | `GETWORT_TOKEN` env > 0600 token file; `Authorization: Bearer` on every request; resolution unit-tested | **Works** | Unit tests (`resolve_token` trimming/precedence/file) green |
+| **MCP (`mcp::Rest`)** | Token passed to `Rest::new` | **Works when configured with token** | Code evidence |
+| **Embedded UI in plain browser over loopback** | Discovery + redacted settings open; everything else 401; page prompts the user for the token (`window.prompt`) and adopts it in memory | **Works, degraded** (user pastes token once per browser) | Code evidence; not exercised against a live browser |
+| **Embedded UI in Tauri webview** | Tokenless (see desktop shell) | **Works** | Not runtime-verified |
+| **`curl`/REST scripting (stateless)** | Discovery only until a token is presented; must read the 0600 token file or `GETWORT_TOKEN` | **Works with token** | Covered implicitly by mandatory-auth suite (Bearer paths) |
+| **SSE consumers** | Ticket (`POST /api/events/ticket` minted via authenticated call) | **Works — GET `/api/events` only** | **T** (`tests/mandatory_auth.rs` stream case) |
+| **Unauthenticated anything else** | — | **401/403; nothing persists** | **T** (5/5 mandatory-auth tests) |
+
+---
+
+## 5. Approval endpoints in the route table (Section C)
+
+`tests/engine.rs::every_route_in_the_table_is_still_registered` now includes `GET /api/approvals`, `POST /api/approvals/route-table-probe/approve`, `POST /api/approvals/route-table-probe/deny`; control route still 404. 22/22 green. **Desktop-UI approve/deny round-trip: NOT runtime-verified** (shell never built). Replay (409) and concurrent-decision (200|409 exactly once): **T** via `tests/approvals.rs` + `tests/mandatory_auth.rs`. Unauthorized approve/deny: **T** in mandatory mode.
+
+## 6. Vendor status (Section D) — unchanged, blocker stands
+
+`tools/vendor/vendor.sh verify` (strict): **rc=1** — four crates cannot be fetched from this environment (`cargo_toml 1.0.1`, `dunce 1.0.5`, `soup3 0.9.0`, `soup3-sys 0.9.0`; `OpenSSL SSL_ERROR_SYSCALL`). `--allow-unavailable`: rc=0 for 455 crates — recorded, **not** a substitute. No reproducibility or desktop-build claim is made. `build-out/vendor-drop/` is empty and git-ignored; `vendor.sh import-crates <dir>` SHA-256-verifies each `.crate` against `Cargo.lock` before import (all-or-nothing); `docs/offline-vendor.md` documents the path. **Import is pending on a crates.io-reachable machine.** `Cargo.lock` byte-identical (`e804ae94…`).
+
+## 7. Deliverables / Section E
+
+- Register updated with the 2026-12-20 addendum (`docs/audit/STAGE1-SEC-REGISTER.md`).
+- WP1–WP7 acceptance matrix rewritten with honest tiers and the exact flip blockers (`docs/audit/STAGE1-ACCEPTANCE-MATRIX.md`).
+- This report. Incremental patch = commits `76ca177`…`2a0be68`; **cumulative** patch `docs/audit/patches/STAGE1-CUMULATIVE.patch` (diff `4790ed5..HEAD`, SHA-256 in the manifest).
+- R-10 preserved untouched: `R10-quarantine-wip-2026-12-20.patch` (SHA-256 `b5696018f5c9a9620ee524573b9a69f02bda7f1cb6fc8f6913ef3d5b743a2df1`) — quarantine stays parked; no quarantine setting; SEC-15 PARTIAL.
+- SHA-256 manifest: `docs/audit/SHA256-STAGE1-2026-12-20.txt`.
+- Durable backup: `git bundle` of all refs at `build-out/getwort-stage1-2026-12-20.bundle` (outside Git; verify with `git bundle verify`).
+- SEC-13 (WP4) — **not accepted**; parked via Option A as above.
+
+## 8. Not done (explicit)
+
+OS-store secrets (WP1/WP6) · SEC-05 `dir` confinement · SEC-06 login-state secrets path · SEC-09 (Windows shell opener — `cmd`-free path audited, runtime unverified) · SEC-12 in-process archive extraction · SEC-14 runtime CSP · SEC-15 quarantine (parked) · R-07 notifications · R-14 unified `Policy::decide` · SEC-03/02 runtime pairing exercise · Desktop shell runtime · default flip (P7, §4) · strict vendor verify · push/merge/release/deploy · LAN.
+
+## 9. Verdict
+
+**Stage 1: NOT ACCEPTED.** SEC-08/SEC-11 and the SEC-01 candidate are implemented, connected and tested at the engine level in this environment; the committed product remains the documented open-loopback default behind the P7 gate, F-20 stays open by design, and every desktop-runtime claim is explicitly unverified. Acceptance requires §4's three conditions, the vendor import (or reachable hosts) for a real desktop build, and the remaining WP items in §8.
