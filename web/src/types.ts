@@ -486,6 +486,38 @@ export interface Approval {
   expiresMs: number;
 }
 
+/** The manifest the engine keeps for one quarantined file (Issue #56). */
+export interface QuarantineEntry {
+  version: number;
+  /** <32 lowercase hex> for real entries; `orphan-*`/`orphanmeta-*` for what the store could not account for. */
+  id: string;
+  originalPath: string;
+  originalName: string;
+  size: number;
+  sha256: string;
+  /** 'antivirus' | 'user' | 'unknown' — why the file was moved in. */
+  reason: string;
+  sourceId?: string;
+  /** The scanner's words, when the reason is 'antivirus'. */
+  detail?: string;
+  quarantinedAt: number;
+}
+
+/** What the desktop renders: the manifest plus the store's honest verdict on the bytes. */
+export interface QuarantineStatus extends QuarantineEntry {
+  sizeOk: boolean;
+  orphan: boolean;
+  problem?: string;
+}
+
+/** The answer to "is this entry still what its manifest claims". */
+export interface QuarantineIntegrity {
+  sizeOk: boolean;
+  sha256Ok: boolean;
+  actualSize: number;
+  actualSha256: string;
+}
+
 export type ServerEvent =
   | {
       type: 'hello';

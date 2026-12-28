@@ -314,6 +314,21 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
           </button>
         )}
 
+        {isDone && download.scan?.result === 'infected' ? (
+          <button
+            className="icon-btn danger"
+            title="Move the file to quarantine"
+            aria-label={`Move ${download.fileName} to quarantine`}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void actions.quarantineDownload(download.id);
+            }}
+          >
+            <Archive size={15} />
+          </button>
+        ) : null}
+
         <button
           className="icon-btn"
           title="Show in folder"

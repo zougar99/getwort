@@ -1174,6 +1174,13 @@ async fn every_route_in_the_table_is_still_registered() {
         ("POST", "/api/open"),
         ("POST", "/api/turbo"),
         ("POST", "/api/watchers/check"),
+        // The quarantine surface (Issue #56): these routes are exercised
+        // end-to-end by tests/quarantine.rs; this table guards against them
+        // vanishing from the router.
+        ("GET", "/api/quarantine"),
+        ("POST", "/api/quarantine/verify"),
+        ("POST", "/api/quarantine/restore"),
+        ("POST", "/api/quarantine/delete"),
         // The SEC-08 approval surface (Stage 1 security completion): these
         // routes are exercised end-to-end by tests/approvals.rs; this table
         // guards against them vanishing from the router.

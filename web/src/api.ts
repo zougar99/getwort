@@ -21,6 +21,9 @@ import type {
   Stats,
   StatsReport,
   SystemInfo,
+  QuarantineEntry,
+  QuarantineIntegrity,
+  QuarantineStatus,
   UpdateReport,
   WebhookResult,
 } from './types';
@@ -420,6 +423,34 @@ export const api = {
   denyApproval: (id: string) =>
     request<{ ok: boolean; id: string }>(`/api/approvals/${encodeURIComponent(id)}/deny`, {
       method: 'POST',
+    }),
+
+  // Issue #56 — quarantine is always a human decision; the engine never moves
+  // or deletes a file on its own.
+  quarantineList: () => request<{ entries: QuarantineStatus[] }>('/api/quarantine'),
+
+  quarantineAdd: (downloadId: string) =>
+    request<{ ok: boolean; entry: QuarantineEntry }>('/api/quarantine', {
+      method: 'POST',
+      body: JSON.stringify({ downloadId }),
+    }),
+
+  quarantineVerify: (id: string) =>
+    request<{ ok: boolean; integrity: QuarantineIntegrity }>('/api/quarantine/verify', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+
+  quarantineRestore: (id: string, dest?: string) =>
+    request<{ ok: boolean; path: string }>('/api/quarantine/restore', {
+      method: 'POST',
+      body: JSON.stringify(dest ? { id, dest } : { id }),
+    }),
+
+  quarantineDelete: (id: string) =>
+    request<{ ok: boolean; id: string }>('/api/quarantine/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
     }),
 
   savePipelines: (pipelines: Pipeline[]) =>

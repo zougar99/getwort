@@ -28,6 +28,7 @@ pub mod net;
 pub mod pilot;
 pub mod policy;
 pub mod probe;
+pub mod quarantine;
 pub mod ratelimit;
 pub mod single;
 pub mod sqlite_store;

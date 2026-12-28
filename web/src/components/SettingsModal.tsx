@@ -20,6 +20,7 @@ import { LANGUAGES, useT } from '../i18n';
 import { BINDINGS, SCOPED_BINDINGS, keyLabel } from '../shortcuts';
 import { Modal } from './Modal';
 import { Row, Switch } from './settings/controls';
+import { QuarantineCard } from './settings/QuarantineCard';
 import { SECTIONS, type SectionId } from './settings/sections';
 import { FolderPicker } from './FolderPicker';
 import { desktopCredentials, isDesktopShell, type Credentials } from '../desktop';
@@ -979,6 +980,8 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     />
                   </div>
                 </div>
+
+                <QuarantineCard />
 
                 <div className="settings-card">
                   <div className="card-title">Reliability</div>

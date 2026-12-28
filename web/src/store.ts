@@ -574,4 +574,32 @@ export const actions = {
       await api.denyApproval(id);
       set({ approvals: state.approvals.filter((entry) => entry.id !== id) });
     }),
+
+  // Issue #56 — quarantine. Every one of these is a human decision; there is
+  // no automatic path from a scanner's exit code to the store.
+  quarantineList: () => api.quarantineList(),
+
+  quarantineVerify: (id: string) => api.quarantineVerify(id),
+
+  /** Move one finished download's file into the store. */
+  quarantineDownload: (id: string) =>
+    guard(async () => {
+      await api.quarantineAdd(id);
+      pushToast('File moved to quarantine — see Settings → Downloads', 'info');
+    }),
+
+  /** Move one entry back out (original path, or an explicit destination). */
+  quarantineRestore: (id: string, dest?: string) =>
+    guard(async () => {
+      const result = await api.quarantineRestore(id, dest);
+      pushToast(`Restored to ${result.path}`, 'success');
+      return result;
+    }),
+
+  /** Delete one entry permanently. The UI asks before calling this. */
+  quarantineDelete: (id: string) =>
+    guard(async () => {
+      await api.quarantineDelete(id);
+      pushToast('Quarantine entry deleted', 'info');
+    }),
 };
