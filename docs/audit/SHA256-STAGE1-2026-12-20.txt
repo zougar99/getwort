@@ -32,3 +32,9 @@ af2d676b066b33ce6d4036d878a78e30464d440eef33dec95a9a3092dcf15e5b  tools/vendor/v
 eada7b5298336e4b61bc4a0cae75b70b0a533a48e0ae51d4e170f4868d8e0961  docs/offline-vendor.md
 890db2daa4c61eb21235966c05622f1c0d5c2e4b9794ff4f9e3a999c34f90310  BUILD.md
 e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2  Cargo.lock
+# Durable backup — Stage 1, 2026-12-20
+git bundle: build-out/getwort-stage1-2026-12-20.bundle (gitignored, outside Git)
+note: the bundle embeds all refs at the commit that produced it; regenerating it after
+later doc commits changes its SHA-256. Authenticity is checked with
+`git bundle verify build-out/getwort-stage1-2026-12-20.bundle` (passed) and
+`git fsck` — a bundle does not embed its own hash, so none is claimed here.
