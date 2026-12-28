@@ -22,20 +22,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
@@ -167,20 +177,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -200,6 +220,26 @@ jobs:
       - name: cargo test --workspace (all targets)
         shell: bash
         run: cargo test --locked --offline --workspace --all-targets 2>&1 | tee workspace.log
+      - name: Publish the workspace failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Workspace · full unpruned build+test (${{ matrix.os }}) — the tests failed"; echo
+            echo 'The failure lines:'; echo '```'
+            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|failures:|^test result: ' workspace.log 2>/dev/null | tail -n 60 || true
+            echo '```'; echo
+            echo '<details><summary>the end of workspace.log</summary>'; echo; echo '```'
+            tail -c 40000 workspace.log 2>/dev/null || echo 'workspace.log was not written'
+            echo '```'; echo '</details>'
+            if [ -s host-doctor.log ]; then
+              echo; echo '<details><summary>host-doctor.log</summary>'; echo; echo '```'
+              tail -c 8000 host-doctor.log || true
+              echo '```'; echo '</details>'
+            fi
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       # The native host speaks the browser's protocol; prove the binary runs.
       - name: Native host · --doctor runs (all platforms)
         shell: bash
@@ -224,20 +264,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
@@ -411,20 +461,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -561,20 +621,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -705,20 +775,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cache the offline vendor tree
-        uses: actions/cache@v4
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
         with:
           path: vendor
           key: vendor2-${{ hashFiles('Cargo.lock') }}
           restore-keys: vendor2-
-          # Save the tree even when the job fails. The vendor script rebuilds
-          # whatever is missing on the next run, and verify.py re-checks every
-          # file it lists before any cargo command runs — so a partial cache is
-          # repaired incrementally instead of re-cloning ~700 crates each run.
-          save-always: true
       - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
         run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
