@@ -233,7 +233,29 @@ pub fn run(shared: &std::sync::Arc<crate::manager::Shared>, pipeline: &Pipeline,
                     lines.push("move: no folder, skipped".to_string());
                     continue;
                 }
-                let folder = PathBuf::from(folder);
+                let mut folder = PathBuf::from(folder);
+                // SEC-05/SEC-09: when the roots gate is armed, a pipeline may
+                // not move bytes outside the approved roots either — where a
+                // file lands is an A3-class decision regardless of which door
+                // asked. The pipeline rule is user-authored, but the landing
+                // zone is not the rule's to widen.
+                match crate::policy::confine(&folder, &shared.settings().approved_download_roots) {
+                    crate::policy::Confinement::GateOpen => {}
+                    crate::policy::Confinement::Inside(resolved) => folder = resolved,
+                    crate::policy::Confinement::Outside => {
+                        failures += 1;
+                        shared.log(
+                            "warn",
+                            format!("policy.denied move: {folder:?} is outside the approved download roots"),
+                        );
+                        shared.toast(
+                            "Pipeline move refused — the folder is outside the approved download roots",
+                            "error",
+                        );
+                        lines.push(format!("move: refused — {folder:?} is outside the approved download roots"));
+                        continue;
+                    }
+                }
                 if let Err(error) = std::fs::create_dir_all(&folder) {
                     failures += 1;
                     lines.push(format!("move: cannot create {folder:?} — {error}"));

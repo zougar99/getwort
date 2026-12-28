@@ -292,7 +292,27 @@ export interface NativeStatus {
   problems: string[];
 }
 
-export interface NativeInstallReport {
+/**
+ * What `/api/native/install` answers. Since Stage 1 (A6) installing is a user
+ * decision: the endpoint queues an approval and writes **nothing** until it is
+ * approved in the Approvals dock. `pending`/`approvalId` are present in that
+ * case; the full report appears only in the legacy immediate path, which the
+ * engine no longer produces.
+ */
+export type NativeInstallReport = NativeInstallPending | NativeInstallImmediate;
+
+export interface NativeInstallPending {
+  pending: true;
+  approvalId: string;
+  extensionId: string;
+  action: string;
+  resource: string;
+  expiresMs: number;
+  message: string;
+}
+
+export interface NativeInstallImmediate {
+  pending?: false;
   host: string;
   binary: string;
   written: string[];

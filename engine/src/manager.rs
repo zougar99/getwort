@@ -468,12 +468,29 @@ impl Shared {
         if argv.is_empty() {
             return Err("command is empty".to_string());
         }
+        self.request_approval(source, "exec", argv, env, resource)
+    }
+
+    /// The general approval request; `action` is "exec" (A5) or
+    /// "native-install" (A6). Nothing executes until a decision consumes the
+    /// record — see `approve_exec_approval`.
+    pub fn request_approval(
+        &self,
+        source: &str,
+        action: &str,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        resource: String,
+    ) -> Result<Approval, String> {
+        if argv.is_empty() {
+            return Err("approval request is empty".to_string());
+        }
         let now = now_ms();
         self.sweep_expired_approvals(now);
         let hash = Self::argv_sha256(&argv);
         let approval = Approval::new(
             uuid::Uuid::new_v4().simple().to_string(),
-            "exec".to_string(),
+            action.to_string(),
             argv,
             hash,
             env,
@@ -492,7 +509,8 @@ impl Shared {
                 self.log(
                     "info",
                     format!(
-                        "exec.requested id={} source={} argv={}",
+                        "{}.requested id={} source={} argv={}",
+                        approval.action,
                         approval.id,
                         approval.source,
                         approval.argv.join(" ")
@@ -502,7 +520,7 @@ impl Shared {
                 Ok(approval)
             }
             Err(error) => {
-                self.log("warn", format!("exec.not-queued source={source} reason={error}"));
+                self.log("warn", format!("{action}.not-queued source={source} reason={error}"));
                 Err(error)
             }
         }
@@ -532,12 +550,40 @@ impl Shared {
             Ok(approval) => {
                 self.log(
                     "info",
-                    format!("exec.started id={} argv={}", approval.id, approval.argv.join(" ")),
+                    format!(
+                        "{}.started id={} argv={}",
+                        approval.action,
+                        approval.id,
+                        approval.argv.join(" ")
+                    ),
                 );
                 self.emit(json!({ "type": "approval_resolved", "id": approval.id, "outcome": "started" }));
                 let shared = Arc::clone(self);
                 let task = approval.clone();
                 std::thread::spawn(move || {
+                    if task.action == "native-install" {
+                        // A6: consenting to the install *is* the decision; the id
+                        // was validated before the approval was queued, and the
+                        // manifest content is built by `native::install` — never
+                        // caller-supplied.
+                        let extension_id = task.argv.get(1).cloned().unwrap_or_default();
+                        match crate::native::install(&extension_id) {
+                            Ok(report) => shared.log(
+                                "info",
+                                format!(
+                                    "native.installed id={} files={} failed={}",
+                                    task.id,
+                                    report.written.len(),
+                                    report.failed.len()
+                                ),
+                            ),
+                            Err(error) => shared.log(
+                                "warn",
+                                format!("native.install-failed id={} error={error}", task.id),
+                            ),
+                        }
+                        return;
+                    }
                     let env = task
                         .env
                         .iter()
@@ -586,7 +632,7 @@ impl Shared {
         match &result {
             Ok(approval) => self.log(
                 "info",
-                format!("exec.denied id={} argv={}", approval.id, approval.argv.join(" ")),
+                format!("{}.denied id={} argv={}", approval.action, approval.id, approval.argv.join(" ")),
             ),
             Err(error) => self.log("warn", format!("exec.refused id={id} reason={error}")),
         }
@@ -746,7 +792,53 @@ impl Shared {
         })
     }
 
+    /// The start boundary (matrix A2). Every entry point funnels into
+    /// [`Self::add_with_consent`]; the plain `add` is the interactive-caller
+    /// path (the human's click is the consent). Automation (inbox scan,
+    /// watchers) must pass its own principal and whether the user actually
+    /// authored the rule.
     pub fn add(self: &Arc<Self>, input: AddInput) -> Result<Download, String> {
+        self.add_with_consent(
+            input,
+            crate::policy::Principal::User,
+            false,
+        )
+    }
+
+    pub fn add_with_consent(
+        self: &Arc<Self>,
+        input: AddInput,
+        principal: crate::policy::Principal,
+        automation_rule_ok: bool,
+    ) -> Result<Download, String> {
+        // A2: automation may start only through a user-authored rule;
+        // unauthenticated starts are refused outright. The interactive
+        // caller's click on "Download" (and the capture -> queue gesture) IS
+        // the dialog — see the matrix and `policy::Policy::decide`.
+        let verdict = crate::policy::Policy::decide(
+            crate::policy::Action::Start,
+            &crate::policy::Context {
+                principal,
+                resource: input.url.trim(),
+                destination: None,
+                approved_roots: &[],
+                automation_rule_ok,
+            },
+        );
+        if let crate::policy::Verdict::Allow { .. } = verdict {
+            // fall through — the decision is recorded in the log below
+        } else {
+            let reason = match &verdict {
+                crate::policy::Verdict::Deny { reason }
+                | crate::policy::Verdict::RequireApproval { reason } => reason,
+                crate::policy::Verdict::Allow { .. } => unreachable!(),
+            };
+            self.log(
+                "warn",
+                format!("policy.denied start: {reason} (url={:?})", input.url.trim()),
+            );
+            return Err(format!("start refused: {reason}"));
+        }
         let parsed = reqwest::Url::parse(input.url.trim())
             .map_err(|_| format!("Invalid link: {}", input.url))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -1837,7 +1929,10 @@ impl Shared {
                     headers: None,
                     start: true,
                 };
-                if self.add(input).is_ok() {
+                if self
+                    .add_with_consent(input, crate::policy::Principal::Automation, true)
+                    .is_ok()
+                {
                     added += 1;
                 }
             }
@@ -1955,7 +2050,7 @@ impl Shared {
                 headers: None,
                 start: true,
             };
-            match self.add(input) {
+            match self.add_with_consent(input, crate::policy::Principal::Automation, true) {
                 Ok(download) => {
                     added += 1;
                     seen.push(url);

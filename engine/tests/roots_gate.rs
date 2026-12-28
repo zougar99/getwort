@@ -158,6 +158,70 @@ async fn approved_roots_gate_retargets_and_opens() {
         .expect("request completes");
     assert_eq!(response.status().as_u16(), 400, "open outside root must be refused");
 
+    // 5b) SEC-09: the same armed gate covers the fs surfaces.
+    let response = client
+        .get(api("/api/browse?path=/etc"))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 403, "browse outside root refused");
+
+    let response = client
+        .get(api(&format!("/api/browse?path={}", inner.to_string_lossy())))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 200, "browse inside root allowed");
+
+    let response = client
+        .get(api("/api/space?path=/etc"))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 403, "space outside root refused");
+
+    let inner_file = inner.join("probe.txt");
+    std::fs::write(&inner_file, b"getwort").unwrap();
+    let response = client
+        .post(api("/api/tools/hash"))
+        .json(&json!({ "path": "/etc/passwd", "algorithm": "sha256" }))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 403, "hash outside root refused");
+
+    let response = client
+        .post(api("/api/tools/hash"))
+        .json(&json!({ "path": inner_file.to_string_lossy(), "algorithm": "sha256" }))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 200, "hash inside root allowed");
+
+    // 5c) SEC-14/R-07: the refusal is pushed on the event stream, not just
+    //     returned as a 400.
+    let mut events = server.shared.events.subscribe();
+    let response = client
+        .post(api("/api/downloads"))
+        .json(&json!({ "url": url, "dir": "/etc", "start": false }))
+        .send()
+        .await
+        .expect("request completes");
+    assert_eq!(response.status().as_u16(), 400);
+    let mut saw_toast = false;
+    for _ in 0..12 {
+        match tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
+            Ok(Ok(message)) => {
+                if message.contains("Destination refused") {
+                    saw_toast = true;
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    assert!(saw_toast, "the armed refusal must be toasted on the event stream");
+
     // 6) Disarm: the open gate returns. (The armed state must never strand
     //    the user — removing the roots is an authenticated settings write.)
     let response = client

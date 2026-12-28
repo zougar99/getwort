@@ -16,6 +16,7 @@ function useNow(stepMs: number, enabled: boolean): number {
 
 const SOURCE_LABELS: Record<string, string> = {
   'on-complete-command': 'When a download finishes',
+  'native-install': 'Browser extension — native messaging host',
 };
 
 function sourceLabel(source: string): string {

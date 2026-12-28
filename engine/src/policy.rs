@@ -32,7 +32,7 @@
 //!   path forward is a human decision on exactly this argv.
 
 use serde::Serialize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Principal {
@@ -101,20 +101,31 @@ impl Policy {
                 },
             },
             Action::Start => {
-                if ctx.principal == Principal::Unauthenticated {
-                    return Verdict::Deny {
+                // The boundary check runs at `Shared::add` — every start flows
+                // through it. The human's click on "Download" (or the capture
+                // → queue gesture) *is* the dialog for an interactive caller;
+                // a bearer-holding caller is indistinguishable from the user
+                // at the HTTP boundary, and that credential is the consent
+                // signal by design (P7). Automation may start only through a
+                // user-authored rule; anything else is refused, loudly.
+                match ctx.principal {
+                    Principal::Unauthenticated => Verdict::Deny {
                         reason: "a download may not start without a principal",
-                    };
-                }
-                if ctx.automation_rule_ok {
-                    // Only reachable via a user-authored rule the runner marked;
-                    // the matrix records it as decidedBy=user.
-                    return Verdict::Allow {
+                    },
+                    Principal::User => Verdict::Allow {
                         decided_by: "user",
-                    };
-                }
-                Verdict::RequireApproval {
-                    reason: "turning a record into bytes is a decision (matrix A2)",
+                    },
+                    Principal::Automation => {
+                        if ctx.automation_rule_ok {
+                            Verdict::Allow {
+                                decided_by: "user", // a user-authored rule — recorded as user consent (matrix §A2)
+                            }
+                        } else {
+                            Verdict::RequireApproval {
+                                reason: "automation may start a download only through a user-authored rule",
+                            }
+                        }
+                    }
                 }
             }
             Action::RetargetDir => match ctx.destination {
@@ -180,6 +191,128 @@ impl Policy {
     }
 }
 
+/// Filesystem-aware destination check — the heart of SEC-05/SEC-09.
+///
+/// The earlier lexical check refused `..` but was blind to symlinks: an
+/// approved root containing a symlink to `/etc` turned "inside the root" into
+/// "anywhere the symlink pointed". This version resolves the candidate the
+/// way the kernel does — component by component, left to right, collapsing
+/// each existing prefix with `canonicalize` (which resolves symlinks *and*
+/// Windows junctions) and applying `..` to the *resolved* path rather than
+/// the lexical one. That ordering is what keeps `root/link/../x` honest:
+/// the `..` pops whatever `link` actually resolved to.
+///
+/// `ParentDir` never erases anything past the candidate's own prefix, and a
+/// dangling symlink fails the per-component canonicalize and is carried as a
+/// literal component — the OS will refuse to create below it.
+///
+/// Residual, documented: this resolves at check time, not at open time — a
+/// TOCTOU window remains between a canonicalize and the eventual `open()`.
+/// Closing it fully means openat2/RESOLVE_BENEATH-style handles on Linux or
+/// opening-by-handle on Windows; no userspace string check closes it.
+///
+/// `GateOpen` when `roots` is empty (the documented disarmed gate),
+/// `Inside(path)` with the resolved path otherwise, `Outside` when anything
+/// about the candidate fails — including relative paths and NUL bytes.
+pub enum Confinement {
+    /// The gate is not armed (`approvedDownloadRoots` empty).
+    GateOpen,
+    /// The destination resolves inside an approved root. Carries the
+    /// filesystem-resolved path (the tail components are lexical).
+    Inside(PathBuf),
+    Outside,
+}
+
+pub fn confine(candidate: &Path, roots: &[String]) -> Confinement {
+    if roots.is_empty() {
+        return Confinement::GateOpen;
+    }
+    let raw = candidate.as_os_str();
+    if raw.is_empty() || raw.as_encoded_bytes().contains(&0) {
+        return Confinement::Outside;
+    }
+    if !candidate.is_absolute() {
+        // Approved roots are absolute; a relative candidate has no meaning
+        // against them and must not be silently allowed.
+        return Confinement::Outside;
+    }
+    let resolved = match resolve_kernel_style(candidate) {
+        Some(resolved) => resolved,
+        None => return Confinement::Outside,
+    };
+    for root in roots {
+        let canonical_root = match resolve_kernel_style(Path::new(root)) {
+            Some(canonical) => canonical,
+            None => continue,
+        };
+        if path_within(&resolved, &canonical_root) {
+            return Confinement::Inside(resolved);
+        }
+    }
+    Confinement::Outside
+}
+
+/// Resolve an absolute path the way the kernel resolves it: components left
+/// to right, each existing prefix collapsed through `canonicalize` (resolving
+/// symlinks and Windows junctions), `..` applied to the *resolved* prefix,
+/// `.` skipped. Non-existent components are carried literally — they cannot
+/// be symlinks yet, and the OS will refuse to create below a dangling one.
+/// Returns `None` only when even the root/prefix cannot be honored.
+fn resolve_kernel_style(candidate: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(name) => {
+                resolved.push(name);
+            }
+        }
+        // Collapse symlinks in the prefix just built. A component that does
+        // not exist fails canonicalize and stays literal, which is exactly
+        // the property needed for not-yet-created tails.
+        if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+            resolved = canonical;
+        }
+    }
+    Some(resolved)
+}
+
+#[cfg(not(windows))]
+fn path_within(candidate: &Path, root: &Path) -> bool {
+    candidate == root || candidate.starts_with(root)
+}
+
+/// Windows: the comparison is component-wise and case-insensitive. `Path`
+/// equality comparison in std would be byte-based on the components, which
+/// gets `C:\X` vs `c:\x` wrong in the one dimension that matters here.
+#[cfg(windows)]
+fn path_within(candidate: &Path, root: &Path) -> bool {
+    let mut candidate = candidate.components();
+    for root_component in root.components() {
+        let Some(actual) = candidate.next() else {
+            return false;
+        };
+        let a = actual.as_os_str().to_string_lossy().to_lowercase();
+        let b = root_component.as_os_str().to_string_lossy().to_lowercase();
+        if a != b {
+            return false;
+        }
+    }
+    true
+}
+
 enum WithinRoots {
     /// `approvedDownloadRoots` is empty — the confinement gate is not armed.
     GateOff,
@@ -187,58 +320,14 @@ enum WithinRoots {
     Outside,
 }
 
-/// Lexically normalize (`.`, `..` without touching the filesystem) and decide
-/// whether `candidate` sits inside one of `roots`.
+/// Decide whether `candidate` sits inside one of `roots`. Thin wrapper over
+/// [`confine`] so `decide` keeps its small two-way answer.
 fn within_roots(candidate: &Path, roots: &[String]) -> WithinRoots {
-    if roots.is_empty() {
-        return WithinRoots::GateOff;
+    match confine(candidate, roots) {
+        Confinement::GateOpen => WithinRoots::GateOff,
+        Confinement::Inside(_) => WithinRoots::Inside,
+        Confinement::Outside => WithinRoots::Outside,
     }
-    if candidate.as_os_str().is_empty() || candidate.as_os_str().as_encoded_bytes().contains(&0) {
-        return WithinRoots::Outside;
-    }
-    let Some(candidate) = lexically_normalize(candidate) else {
-        return WithinRoots::Outside;
-    };
-    for root in roots {
-        let root_path = Path::new(root);
-        if !root_path.is_absolute() {
-            // A relative root can never confine anything; refusing is safer
-            // than silently ignoring it.
-            continue;
-        }
-        let Some(root) = lexically_normalize(root_path) else {
-            continue;
-        };
-        if candidate == root || candidate.starts_with(&root) {
-            return WithinRoots::Inside;
-        }
-    }
-    WithinRoots::Outside
-}
-
-/// Resolve `.` and `..` without touching the filesystem. `None` when the path
-/// tries to climb above its prefix (which absolute paths here never should).
-fn lexically_normalize(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(Path::new("/")),
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                if part.as_encoded_bytes().contains(&0) {
-                    return None;
-                }
-                out.push(part)
-            }
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -343,6 +432,123 @@ mod tests {
         assert_eq!(
             Policy::decide(Action::RetargetDir, &ctx(Principal::Unauthenticated, Some(Path::new("/x")), &roots)),
             Verdict::Deny { reason: "an unauthenticated caller may not retarget a download" }
+        );
+    }
+
+    #[test]
+    fn an_interactive_start_is_allowed_automation_needs_a_rule() {
+        let roots = roots(&[]);
+        assert_eq!(
+            Policy::decide(Action::Start, &ctx(Principal::User, None, &roots)),
+            Verdict::Allow { decided_by: "user" }
+        );
+        assert_eq!(
+            Policy::decide(Action::Start, &ctx(Principal::Unauthenticated, None, &roots)),
+            Verdict::Deny { reason: "a download may not start without a principal" }
+        );
+        let ctx_auto = Context {
+            principal: Principal::Automation,
+            resource: "watcher",
+            destination: None,
+            approved_roots: &roots,
+            automation_rule_ok: false,
+        };
+        assert!(matches!(
+            Policy::decide(Action::Start, &ctx_auto),
+            Verdict::RequireApproval { .. }
+        ));
+        let ctx_ruled = Context { automation_rule_ok: true, ..ctx_auto };
+        assert_eq!(
+            Policy::decide(Action::Start, &ctx_ruled),
+            Verdict::Allow { decided_by: "user" }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_resolves_symlinks_not_just_lexically() {
+        use std::os::unix::fs as unix_fs;
+        let base = std::env::temp_dir().join(format!(
+            "getwort-confine-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        let evil = inside.join("doorway");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        unix_fs::symlink(&outside, &evil).unwrap();
+        let roots = roots(&[inside.to_str().unwrap()]);
+
+        // The symlink lives inside the root and points outside: refused.
+        let verdict = Policy::decide(
+            Action::RetargetDir,
+            &ctx(Principal::User, Some(&evil.join("file.bin")), &roots),
+        );
+        assert_eq!(
+            verdict,
+            Verdict::Deny { reason: "destination is outside the approved roots" }
+        );
+
+        // A plain path inside the root (even through '.') still works.
+        let verdict = Policy::decide(
+            Action::RetargetDir,
+            &ctx(Principal::User, Some(&inside.join("sub/../file.bin")), &roots),
+        );
+        assert_eq!(verdict, Verdict::Allow { decided_by: "user" });
+
+        // A dangling symlink is not a way out either: it fails exists() and
+        // the OS will refuse to create below it.
+        let dangling = inside.join("dangling");
+        unix_fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
+        let verdict = Policy::decide(
+            Action::RetargetDir,
+            &ctx(Principal::User, Some(&dangling.join("file.bin")), &roots),
+        );
+        assert_eq!(verdict, Verdict::Allow { decided_by: "user" }); // resolved path stays inside the root
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_walks_up_to_the_deepest_existing_ancestor() {
+        use std::os::unix::fs as unix_fs;
+        let base = std::env::temp_dir().join(format!(
+            "getwort-confine2-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let link = root.join("sub");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        unix_fs::symlink(&outside, &link).unwrap();
+        // root/sub/a/b/c must be caught via the symlink at `sub`.
+        let roots = roots(&[root.to_str().unwrap()]);
+        let verdict = Policy::decide(
+            Action::RetargetDir,
+            &ctx(Principal::User, Some(&root.join("sub/a/b/c")), &roots),
+        );
+        assert_eq!(
+            verdict,
+            Verdict::Deny { reason: "destination is outside the approved roots" }
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_root_that_does_not_exist_never_confines_anything() {
+        let roots = roots(&["/definitely/not/a/real/dir-getwort-test"]);
+        let verdict = Policy::decide(
+            Action::RetargetDir,
+            &ctx(Principal::User, Some(Path::new("/etc/passwd")), &roots),
+        );
+        assert_eq!(
+            verdict,
+            Verdict::Deny { reason: "destination is outside the approved roots" }
         );
     }
 

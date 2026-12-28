@@ -161,11 +161,21 @@ export function SettingsModal({ settings, system, onClose }: Props) {
     setNativeBusy(true);
     try {
       const report = await api.installNative(nativeId.trim());
-      setNative(await api.native());
-      setNativeHint(
-        `${report.written.length} manifest(s) written${report.failed.length ? `, ${report.failed.length} failed` : ''} — restart the browser.`,
-      );
-      pushToast(`Native host installed for ${report.extensionId}`, 'success');
+      // A6: the engine writes nothing until the human approves the request in
+      // the Approvals dock — saying "installed" here would be a lie.
+      if ('pending' in report && report.pending) {
+        setNativeHint(
+          'Approval requested — nothing is written until you approve it in the Approvals dock.',
+        );
+        pushToast('Approval requested in the Approvals dock — nothing written yet', 'info');
+      } else {
+        const immediate = report as Exclude<typeof report, { pending: true }>;
+        setNative(await api.native());
+        setNativeHint(
+          `${immediate.written.length} manifest(s) written${immediate.failed.length ? `, ${immediate.failed.length} failed` : ''} — restart the browser.`,
+        );
+        pushToast(`Native host installed for ${immediate.extensionId}`, 'success');
+      }
     } catch (error) {
       setNativeHint((error as Error).message);
       pushToast((error as Error).message, 'error');

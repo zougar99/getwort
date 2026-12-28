@@ -84,7 +84,7 @@ pub(crate) async fn daily_stats(State(shared): State<Arc<Shared>>) -> Json<Value
 
 /// Hash a file on this machine (the checksum helper in Settings → Tools).
 pub(crate) async fn tool_hash(
-    State(_shared): State<Arc<Shared>>,
+    State(shared): State<Arc<Shared>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let path = body
@@ -93,6 +93,20 @@ pub(crate) async fn tool_hash(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::bad_request("Choose a file first"))?;
+    // SEC-09: when the confinement gate is armed, hashing arbitrary paths is
+    // an information-disclosure primitive; it is refused outside the roots.
+    let roots = shared.settings().approved_download_roots.clone();
+    if !roots.is_empty() {
+        match crate::policy::confine(std::path::Path::new(&path), &roots) {
+            crate::policy::Confinement::Inside(_) => {}
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "that file is outside the approved download roots",
+                ))
+            }
+        }
+    }
     let algorithm = body
         .get("algorithm")
         .and_then(|value| value.as_str())
@@ -283,21 +297,48 @@ pub(crate) async fn native_install(
         .get("extensionId")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
+        .trim()
         .to_string();
-    match crate::native::install(&extension_id) {
-        Ok(report) => {
-            shared.log(
-                "info",
-                format!(
-                    "native messaging host installed for {} ({})",
-                    report.extension_id,
-                    report.written.len()
-                ),
-            );
-            Ok(Json(json!(report)))
-        }
-        Err(error) => Err(ApiError::bad_request(error.to_string())),
+    // A6 boundary: validate the id before anything is queued, so an approval
+    // can never be acted on that could not possibly have been meant.
+    let id_ok = extension_id.is_empty()
+        || crate::native::looks_like_chrome_id(&extension_id)
+        || crate::native::looks_like_gecko_id(&extension_id);
+    if !id_ok {
+        return Err(ApiError::bad_request(
+            "That does not look like an add-on id: Chrome uses 32 letters a-p, Firefox uses name@example",
+        ));
     }
+    // A6: the decision to register a native messaging host is a user
+    // decision. This endpoint no longer writes anything; it queues an
+    // approval bound to exactly this id, and the manifest write happens only
+    // after the human approves (single-use, expiring — see approval.rs).
+    let effective_id = if extension_id.is_empty() {
+        "the ids this repository builds".to_string()
+    } else {
+        extension_id.clone()
+    };
+    let resource = format!(
+        "native messaging host for {effective_id} — writes browser manifests (and registry keys on Windows); the id was chosen by the caller of this endpoint"
+    );
+    let public = shared
+        .request_approval(
+            "native-install",
+            "native-install",
+            vec!["getwort-native-install".to_string(), extension_id.clone()],
+            Vec::new(),
+            resource,
+        )
+        .map_err(ApiError::from_message)?;
+    Ok(Json(json!({
+        "pending": true,
+        "approvalId": public.id,
+        "extensionId": extension_id,
+        "action": public.action,
+        "resource": public.resource,
+        "expiresMs": public.expires_ms,
+        "message": "Nothing is written until you approve this in the Approvals dock.",
+    })))
 }
 
 /// Remove the manifests this app wrote. An uninstaller that leaves them behind

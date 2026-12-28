@@ -17,6 +17,11 @@
 //! * limits bound the blast radius: entry count, per-entry bytes, total
 //!   uncompressed bytes — see [`ExtractLimits`]; a "zip bomb" is a
 //!   `decompressed > cap` error, not a full disk;
+//! * the destination must exist and be empty, and files are created with
+//!   `create_new` — an archive never overwrites an existing file, even one
+//!   planted inside the destination after the check (atomic refuse at the OS);
+//! * reserved Windows device names and names with trailing dots/spaces are
+//!   rejected before they reach the filesystem;
 //! * every file's declared sizes must match what is actually decoded, and
 //!   CRC-32 (zip) is verified; gzip members verify CRC-32 and ISIZE too;
 //! * on any error the caller is told, and the partially extracted folder is
@@ -91,6 +96,22 @@ fn safe_components(name: &str) -> Result<SafePath, String> {
                 if component.len() > 255 {
                     return Err(format!("archive member component exceeds 255 bytes ({component:?})"));
                 }
+                // Windows device names and trailing dots/spaces: on Windows
+                // these resolve to devices, not files; elsewhere they shadow
+                // names the user may expect. Refusing costs nothing.
+                let stem = component.trim_end_matches(['.', ' ']);
+                let device = stem.to_ascii_uppercase();
+                let is_device = matches!(
+                    device.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL"
+                        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+                );
+                if is_device || stem.len() != component.len() {
+                    return Err(format!(
+                        "archive member component is a reserved name ({component:?})"
+                    ));
+                }
                 parts.push(component.to_string());
             }
         }
@@ -158,6 +179,18 @@ pub fn extract_with_limits(
     folder: &Path,
     limits: &ExtractLimits,
 ) -> Result<(), String> {
+    // SEC-05/SEC-12: the destination must exist and be EMPTY. This is the
+    // no-overwrite contract: nothing already on disk is silently replaced,
+    // and a hostile archive cannot ride a pre-planted file into a merge.
+    // The check happens before the failure path that removes `folder`, so a
+    // refusal here can never delete a folder that was not ours to begin with.
+    let mut entries = fs::read_dir(folder)
+        .map_err(|error| format!("cannot read the destination {folder:?}: {error}"))?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "the destination {folder:?} is not empty; refusing to extract into it"
+        ));
+    }
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_ascii_lowercase())
@@ -446,8 +479,11 @@ fn extract_zip(
         let target = join_under(folder, &parts);
         create_parent_dir(&target, canonical_folder)?;
         guard_inside(canonical_folder, &target)?;
-        let mut out = File::create(&target)
-            .map_err(|error| format!("cannot create {target:?}: {error}"))?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| format!("cannot create {target:?} (exists already?): {error}"))?;
         out.write_all(&decoded)
             .map_err(|error| format!("cannot write {target:?}: {error}"))?;
     }
@@ -649,8 +685,11 @@ fn extract_tar_bytes(
         let target = join_under(folder, &parts);
         create_parent_dir(&target, canonical_folder)?;
         guard_inside(canonical_folder, &target)?;
-        let mut out = File::create(&target)
-            .map_err(|error| format!("cannot create {target:?}: {error}"))?;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| format!("cannot create {target:?} (exists already?): {error}"))?;
         out.write_all(data)
             .map_err(|error| format!("cannot write {target:?}: {error}"))?;
     }
@@ -877,6 +916,83 @@ mod tests {
         }]);
         let error = extract_zip_bytes(&archive, &ExtractLimits::default()).unwrap_err();
         assert!(error.contains("symlink"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn extraction_into_a_non_empty_folder_is_refused_and_keeps_the_folder() {
+        let archive = build_zip(&[ZipEntry {
+            name: "hello.txt",
+            data: b"hi",
+            method: 0,
+            unix_mode: 0,
+        }]);
+        let source = std::env::temp_dir().join(format!(
+            "getwort-archive-preexisting-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::write(&source, &archive).unwrap();
+        let dest = temp_dir("nonempty");
+        let sentinel = dest.join("keep-me.txt");
+        std::fs::write(&sentinel, b"precious").unwrap();
+        let result = extract_into(&source, &dest);
+        assert!(result.is_err(), "a non-empty destination must be refused");
+        assert!(
+            sentinel.exists(),
+            "a refused extraction must never delete a folder that was not ours"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn reserved_device_names_are_refused() {
+        let archive = build_zip(&[ZipEntry {
+            name: "NUL",
+            data: b"hi",
+            method: 0,
+            unix_mode: 0,
+        }]);
+        let source = std::env::temp_dir().join(format!(
+            "getwort-archive-device-{}-{}.zip",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::write(&source, &archive).unwrap();
+        let dest = temp_dir("device");
+        let result = extract_into(&source, &dest);
+        let message = result.err().unwrap_or_default();
+        assert!(
+            message.contains("reserved name"),
+            "the refusal must say why: {message}"
+        );
+        assert!(!dest.join("NUL").exists(), "a device name must never reach the disk");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn a_trailing_dot_component_is_refused() {
+        let archive = build_zip(&[ZipEntry {
+            name: "folder./trailing.txt",
+            data: b"hi",
+            method: 0,
+            unix_mode: 0,
+        }]);
+        let source = std::env::temp_dir().join(format!(
+            "getwort-archive-trailingdot-{}-{}.zip",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::write(&source, &archive).unwrap();
+        let dest = temp_dir("trailingdot");
+        assert!(extract_into(&source, &dest).is_err());
+        assert!(
+            !dest.join("folder.").exists(),
+            "a name with a trailing dot must never reach the disk"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

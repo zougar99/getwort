@@ -29,12 +29,36 @@ pub(crate) async fn patch_settings(
 pub(crate) async fn folder_space(
     State(shared): State<Arc<Shared>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Result<Json<Value>, ApiError> {
+    let roots = shared.settings().approved_download_roots.clone();
     let requested = params
         .get("path")
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| shared.settings().download_dir);
+        .unwrap_or_else(|| {
+            // Armed with no explicit path: probe the first usable approved
+            // root rather than the unconfined download dir.
+            if roots.is_empty() {
+                shared.settings().download_dir
+            } else {
+                roots
+                    .iter()
+                    .find(|root| std::path::Path::new(root.as_str()).is_dir())
+                    .cloned()
+                    .unwrap_or_else(|| shared.settings().download_dir)
+            }
+        });
+    if !roots.is_empty() {
+        match crate::policy::confine(std::path::Path::new(&requested), &roots) {
+            crate::policy::Confinement::Inside(_) => {}
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "that folder is outside the approved download roots",
+                ))
+            }
+        }
+    }
     // A folder that does not exist yet borrows its parent's numbers.
     let mut probe = std::path::PathBuf::from(&requested);
     while !probe.exists() {
@@ -44,10 +68,11 @@ pub(crate) async fn folder_space(
         }
     }
     let (free, total) = crate::config::disk_space(&probe.to_string_lossy());
-    Json(json!({ "path": requested, "free": free, "total": total }))
+    Ok(Json(json!({ "path": requested, "free": free, "total": total })))
 }
 
 pub(crate) async fn browse(
+    State(shared): State<Arc<Shared>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let target = params
@@ -56,6 +81,40 @@ pub(crate) async fn browse(
         .unwrap_or_default()
         .trim()
         .to_string();
+    let roots = shared.settings().approved_download_roots.clone();
+
+    if target.is_empty() && !roots.is_empty() {
+        // Armed: the picker defaults to the first usable approved root
+        // instead of the user's whole home directory.
+        let usable = roots.iter().find(|root| std::path::Path::new(root.as_str()).is_dir());
+        let Some(usable) = usable else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "no approved download root is usable on this system",
+            ));
+        };
+        let path = PathBuf::from(usable);
+        let parent = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string());
+        return Ok(Json(json!({
+            "path": path.to_string_lossy(),
+            "parent": parent,
+            "dirs": list_dirs(&path),
+        })));
+    }
+
+    if !target.is_empty() && !roots.is_empty() {
+        match crate::policy::confine(std::path::Path::new(&target), &roots) {
+            crate::policy::Confinement::Inside(_) => {}
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "that folder is outside the approved download roots",
+                ))
+            }
+        }
+    }
 
     if target.is_empty() {
         #[cfg(windows)]

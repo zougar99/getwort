@@ -469,7 +469,7 @@ fn firefox_ids(asked: &str) -> Vec<String> {
 }
 
 /// A Chrome extension id: 16-32 characters, a-p or a digit.
-fn looks_like_chrome_id(id: &str) -> bool {
+pub(crate) fn looks_like_chrome_id(id: &str) -> bool {
     id.len() >= 16
         && id
             .chars()
@@ -478,7 +478,7 @@ fn looks_like_chrome_id(id: &str) -> bool {
 
 /// A Firefox add-on id, which is what `allowed_extensions` is matched against:
 /// `name@domain`, no spaces, no slashes.
-fn looks_like_gecko_id(id: &str) -> bool {
+pub(crate) fn looks_like_gecko_id(id: &str) -> bool {
     let mut parts = id.split('@');
     let name = parts.next().unwrap_or_default();
     let domain = parts.next().unwrap_or_default();
