@@ -1,5 +1,6 @@
 # SHA256 — Stage 1 security completion, 2026-12-20 (round 2)
-# Base 4790ed5 → HEAD 78a08c20bd282e1db22667ca3f64ef4dc4c5732e
+# Base 4790ed5 → tree at 78a08c20bd282e1db22667ca3f64ef4dc4c5732e (patch cut there;
+# committed along with this manifest at 3354b31e5305e8346e588d41a1f41fef4cbd15f)
 # Cargo.lock e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2 (unchanged)
 
 b309f6c76c59c23c0e80a89e0c3aff4560f35e5b10f92382bea65684dd44ff85  docs/audit/STAGE1-SEC-COMPLETION-2026-12-20.md
