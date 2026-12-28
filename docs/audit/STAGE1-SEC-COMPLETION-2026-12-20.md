@@ -146,3 +146,67 @@ OS-store secrets (WP1/WP6) · SEC-05 `dir` confinement · SEC-06 login-state sec
 ## 9. Verdict
 
 **Stage 1: NOT ACCEPTED.** SEC-08/SEC-11 and the SEC-01 candidate are implemented, connected and tested at the engine level in this environment; the committed product remains the documented open-loopback default behind the P7 gate, F-20 stays open by design, and every desktop-runtime claim is explicitly unverified. Acceptance requires §4's three conditions, the vendor import (or reachable hosts) for a real desktop build, and the remaining WP items in §8.
+
+---
+
+## 10. Round 2 addendum (2026-12-20, HEAD `487d37a`) — SEC-06, SEC-05, SEC-12, R-07, R-14
+
+Scope this round: the remaining Stage 1 items that did not need the vendor crates — secret storage (SEC-06), destination confinement (SEC-05), in-process archive extraction (SEC-12), security notifications (R-07) and the unified `Policy::decide` (R-14). **Not done / not claimed:** SEC-09 (browse/space/hash confinement), SEC-15 quarantine (parked, Option A), SEC-14 webview-runtime verification, A2/A6 enforcement, desktop shell runtime, default flip (P7 — compatibility matrix still vendor-blocked), push/merge/release/deploy, LAN.
+
+### Commits (local, unpushed)
+
+| Commit | Subject |
+|---|---|
+| `a35aa38` | Engine SEC-12: in-process archive extraction with traversal checks |
+| `5734b82` | Engine SEC-06: OS-backed secret storage for the Hugging Face token |
+| `487d37a` | Engine SEC-05 + unified Policy::decide + SEC-14 security notifications *(R-07 — see register note; commit message uses the plan's shorthand)* |
+
+### Toolchain and evidence method (changed this round — read this first)
+
+`/tmp/gw-engine-check` and `/tmp/gw-flip` are re-created from the working tree each run. **The full workspace no longer resolves offline**: `src-tauri`'s locked dependency set includes four crates unreachable from this environment (documented: `cargo_toml 1.0.1`, `dunce 1.0.5`, `soup3 0.9.0`, `soup3-sys 0.9.0`). As of this round the scratch trees therefore contain only `engine/`, `host/`, a pruned `members = ["engine", "host"]` root `Cargo.toml`, a **locally pruned copy of `Cargo.lock`** (so the four unreachable crates and their dependents — nothing the engine needs — drop out), `.cargo/config.toml` pointing at a **symlink** to the workspace `vendor/` (1.3 GB, not copied), and `web/dist/` (the `include_dir!` build requirement). **The repository's `Cargo.lock` is byte-identical** (SHA-256 `e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2`) — the prune exists only in the throwaway trees. Earlier scratch evidence in this report was produced against a full-workspace tree; this round's evidence is the pruned one. Both trees' tests were run in **both configurations** (default `authRequired: false`; and a flip of exactly `types.rs` `auth_required: false` → `true`).
+
+Command: `cd /tmp/gw-engine-check && PATH=/tmp/rustvenv/bin:$PATH RUSTFLAGS="-C linker=/tmp/zigcc -C linker-flavor=gcc -C link-self-contained=no" cargo test --offline` (default) and the same in `/tmp/gw-flip` (candidate). **`--locked` cannot be used with the pruned tree** (the lock legitimately differs); the repo lock is untouched and CI exercises the full workspace with network. Exit 0 both trees.
+
+**Results, both configurations, repeated runs (counts listed exactly as the harness reported them):** lib **258 passed / 0 failed**; `getwort` bin unit tests **3/0**; `getwort_server` bin **0/0**; `mz1-bench` **12/0**; integration: `approvals.rs` **2/2**, `engine.rs` **22/22**, `mandatory_auth.rs` **5/5**, `recovery.rs` **2/2**, `roots_gate.rs` **1/1**, `f20_tripwire.rs` 0/0 (opt-in); `getwort-host` unit tests **2/0**. **Total = 307 tests, 0 failed, in each configuration** (default and flipped-default). The mandatory-auth candidate suite runs fully green — the 14 tests migrated in `15b1fa0` authenticate via the engine's token file, and F-20 behaves as documented in both configurations.
+
+An earlier flake appeared in this round (`archive::tests::duplicate_entries_are_refused`, `traversal_in_a_zip_is_refused`): root-caused to `temp_dir` allocating dirs with millisecond resolution shared across parallel tests; fixed by monotonic nanos + atomic counter (committed with SEC-12/this round). Archive suite then green across repeated runs in both trees.
+
+### SEC-06 — secret storage (honest tiers)
+
+`engine/src/secrets.rs`: `SecretStore` trait (`get`/`set`/`delete`); `FileSecretStore` (atomic temp+rename; temp explicitly chmod 0600 before rename; `secrets.json` in `data_dir`); Windows backend via `advapi32` FFI (`CredWriteW`/`CredReadW`/`CredDeleteW`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, target `com.getwort.hf_token`, `ERROR_NOT_FOUND=1168`). `default_store()`: Windows → Credential Manager; everything else → the 0600 file. One-way startup migration moves a persisted `hf_token` into the store and blanks it; on failure the token stays in `state.json` with a **loud** log line and a **loud toast** (never silent). `PATCH hfToken` writes the store (loud fallback); the client-facing settings payload **strips `hfToken`** (`settings_for_client`) so even a legacy leak path is closed. Settings UI: write-only field, re-enter to rotate.
+
+**Not claimed:** the Windows backend has never executed on this machine (rustvenv targets only `x86_64-unknown-linux-gnu`); it is compile-checked by CI's `windows-latest` job only. Linux Secret Service and macOS Keychain are **not built** — the 0600 file is **not** OS-backed and is documented as a residual. `api_token`/`pairing_code` intentionally remain in `state.json` + the 0600 `api_token` file: the CLI and the native messaging host authenticate with them, and moving them requires a channel redesign (recorded as an open decision, not solved silently).
+
+### SEC-05 — destination confinement (honest tiers)
+
+New `approvedDownloadRoots` setting (default empty = disarmed, P7-style). Persisted as absolute paths only; NULs, relative entries, >32 entries or duplicates → the whole list update is refused (previous list kept) with a loud toast. Enforcement through `Policy::decide` at two points: `POST /api/downloads` (refusal happens **before** a download record is created; dot-dot escapes resolved lexically) and `POST /api/open` (`folder` targets). Disarming is an authenticated settings write and restores open behaviour — proven by test step 6.
+
+**Not claimed:** lexical confinement only — **symlink-based escapes are not detected** (no filesystem canonicalization, because destinations may not exist yet); the armed gate has never run on a real desktop; the UI textarea is untested in a browser (web smoke/ipc green only: 48/0, 15/0).
+
+### SEC-12 — in-process archives
+
+Extraction is in-process (`archive.rs` + `inflate.rs`, no inflate dependency). Path escapes and duplicate entries are refused **before** bytes are written. The external `unzip`/`tar` invocation path is eliminated from the engine. By design refused: tar.xz, encrypted archives, multi-volume sets, symlinks, hardlinks, devices, absolute paths, `..`. These refusals are features, recorded in the register — they are not silent failures.
+
+### R-07 — security notifications
+
+Refusals (Bearer/ticket) are logged and, rate-limited to **≤ 1 toast per minute per process**, surfaced in the UI (a scanner must not weaponize the toast area). A3/A4 policy denials toast the reason. Security-relevant settings writes toast their meaning: `apiToken` set/removed, `authRequired` on/off, `approvedDownloadRoots` armed/emptied/junk, `hfToken` stored/refused — including the plaintext-fallback case, which is always an error-level toast.
+
+### R-14 — unified `Policy::decide` (partial matrix)
+
+`engine/src/policy.rs` implements one decision function for the six matrix actions with `Allow{decidedBy} | RequireApproval{reason} | Deny{reason}`. Enforced: **A3** (retarget) and **A4** (open path). Always-`RequireApproval`: **A5** (execution — the SEC-08 argv-hash-bound approval store is the only exit). Automation denied: **A1** (capture). **A2** (start) and **A6** (native install) return verdicts only — **not enforced**; the module doc says so explicitly. This is deliberately not "the matrix is done"; it is the matrix as one function, with the unenforced cells marked as such.
+
+### Evidence summary for this round
+
+| Item | Level | Notes |
+|---|---|---|
+| SEC-05 | **T** | new `tests/roots_gate.rs` 1/1 ×2 configs; unit (policy) 7/7 |
+| SEC-06 | **T (engine), U** | secrets 3 unit tests; payload redaction covered by mandatory_auth suite; Windows FFI **not executed** |
+| SEC-12 | **T** | archive unit tests green ×2 configs; run repeatedly |
+| R-07 | **T** | toast/log paths exercised in the running engine via HTTP flows; desktop shell **unverified** |
+| R-14 | **T (unit) + enforced A3/A4** | 7 unit tests; integration via roots_gate |
+| Web | **R-ish (manual)** | tsc clean; vite build ok; smoke 48/0; ipc 15/0; browser/desktop runtime not exercised |
+| F-20 | unchanged | committed default FAIL (by design) / mandatory candidate PASS |
+
+### Stage 1 remains NOT ACCEPTED
+
+Blockers unchanged in kind, reduced in count: vendor import for strict verification + real desktop build (4 crates) · mandatory-auth compatibility matrix on real desktop builds · explicit user authorization for the default flip · SEC-09 · SEC-15 (parked, Option A) · SEC-14 webview runtime · A2/A6 enforcement · SEC-05 symlink residual · SEC-06 Linux/macOS OS-store backend. Push/merge/release/deploy not approved. LAN blocked. Stage 2 blocked.
