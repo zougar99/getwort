@@ -171,10 +171,10 @@ index 0000000..e3b08b1
 +          if-no-files-found: ignore
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 new file mode 100644
-index 0000000..989c2a0
+index 0000000..6a50bc5
 --- /dev/null
 +++ b/.github/workflows/ci.yml
-@@ -0,0 +1,969 @@
+@@ -0,0 +1,1030 @@
 +name: ci
 +
 +on:
@@ -203,10 +203,11 @@ index 0000000..989c2a0
 +        uses: actions/cache@v4
 +        with:
 +          path: vendor
-+          key: vendor-${{ hashFiles('Cargo.lock') }}
-+          restore-keys: vendor-
-+      - name: Rebuild vendor/ if missing (offline setup)
-+        run: tools/vendor/vendor.sh setup
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
++        shell: bash
++        run: tools/vendor/ci-vendor.sh
 +      - uses: Swatinem/rust-cache@v2
 +        with:
 +          workspaces: engine
@@ -219,6 +220,29 @@ index 0000000..989c2a0
 +      - name: Recovery · kill, resume, checksum
 +        shell: bash
 +        run: cargo test --locked --offline -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
++      # A process-level smoke check on the runner: the engine binary is started
++      # against a throwaway data dir and must answer /api/health over loopback.
++      # This is process execution, not a claim about any desktop or browser UI.
++      - name: Engine · process smoke (Linux)
++        shell: bash
++        run: |
++          cargo build --locked --offline -p getwort-engine --bin getwort-server 2>&1 | tee smoke-build.log
++          SMOKE=$(mktemp -d)
++          GETWORT_PORT=5197 GETWORT_DATA_DIR="$SMOKE/data" HOME="$SMOKE/home" \
++            ./target/debug/getwort-server > smoke-server.log 2>&1 &
++          SERVER_PID=$!
++          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
++          for i in $(seq 1 50); do
++            if curl -fsS --max-time 2 http://127.0.0.1:5197/api/health > smoke-health.json 2>/dev/null; then break; fi
++            sleep 0.2
++          done
++          cat smoke-health.json
++          python3 - <<'PY'
++          import json
++          body = json.load(open('smoke-health.json'))
++          assert body.get('ok') is True and body.get('engine') == 'rust', body
++          print('engine process smoke OK:', body.get('version'))
++          PY
 +      - name: Explain the failure on the pull request
 +        if: failure() && github.event_name == 'pull_request'
 +        env:
@@ -286,6 +310,43 @@ index 0000000..989c2a0
 +          path: Cargo.lock
 +          if-no-files-found: ignore
 +
++  workspace:
++    name: Workspace · full unpruned build+test (${{ matrix.os }})
++    strategy:
++      fail-fast: false
++      matrix:
++        os: [ubuntu-latest, windows-latest, macos-latest]
++    runs-on: ${{ matrix.os }}
++    steps:
++      - uses: actions/checkout@v4
++      - name: Linux webview dependencies
++        if: runner.os == 'Linux'
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev
++      - uses: dtolnay/rust-toolchain@stable
++      - name: Cache the offline vendor tree
++        uses: actions/cache@v4
++        with:
++          path: vendor
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
++        shell: bash
++        run: tools/vendor/ci-vendor.sh
++      - uses: Swatinem/rust-cache@v2
++      - name: cargo test --workspace (all targets)
++        shell: bash
++        run: cargo test --locked --offline --workspace --all-targets 2>&1 | tee workspace.log
++      # The native host speaks the browser's protocol; prove the binary runs.
++      - name: Native host · --doctor runs (all platforms)
++        shell: bash
++        run: |
++          BIN=target/debug/getwort-host
++          if [ ! -f "$BIN" ] && [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
++          "$BIN" --doctor 2>&1 | tee host-doctor.log || true
++          grep -q "getwort-host" host-doctor.log
++
 +  app:
 +    name: App · compile (${{ matrix.os }})
 +    strategy:
@@ -305,11 +366,11 @@ index 0000000..989c2a0
 +        uses: actions/cache@v4
 +        with:
 +          path: vendor
-+          key: vendor-${{ hashFiles('Cargo.lock') }}
-+          restore-keys: vendor-
-+      - name: Rebuild vendor/ if missing (offline setup)
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
 +        shell: bash
-+        run: tools/vendor/vendor.sh setup
++        run: tools/vendor/ci-vendor.sh
 +      - uses: Swatinem/rust-cache@v2
 +      - name: cargo check
 +        shell: bash
@@ -477,11 +538,11 @@ index 0000000..989c2a0
 +        uses: actions/cache@v4
 +        with:
 +          path: vendor
-+          key: vendor-${{ hashFiles('Cargo.lock') }}
-+          restore-keys: vendor-
-+      - name: Rebuild vendor/ if missing (offline setup)
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
 +        shell: bash
-+        run: tools/vendor/vendor.sh setup
++        run: tools/vendor/ci-vendor.sh
 +      - uses: actions/setup-node@v4
 +        with:
 +          node-version: 22
@@ -608,11 +669,11 @@ index 0000000..989c2a0
 +        uses: actions/cache@v4
 +        with:
 +          path: vendor
-+          key: vendor-${{ hashFiles('Cargo.lock') }}
-+          restore-keys: vendor-
-+      - name: Rebuild vendor/ if missing (offline setup)
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
 +        shell: bash
-+        run: tools/vendor/vendor.sh setup
++        run: tools/vendor/ci-vendor.sh
 +      - uses: actions/setup-node@v4
 +        with:
 +          node-version: 22
@@ -733,11 +794,11 @@ index 0000000..989c2a0
 +        uses: actions/cache@v4
 +        with:
 +          path: vendor
-+          key: vendor-${{ hashFiles('Cargo.lock') }}
-+          restore-keys: vendor-
-+      - name: Rebuild vendor/ if missing (offline setup)
++          key: vendor2-${{ hashFiles('Cargo.lock') }}
++          restore-keys: vendor2-
++      - name: Rebuild vendor/ incl. canonical crates (network CI)
 +        shell: bash
-+        run: tools/vendor/vendor.sh setup
++        run: tools/vendor/ci-vendor.sh
 +      - uses: actions/setup-node@v4
 +        with:
 +          node-version: 22
@@ -14676,6 +14737,61 @@ index 0000000..7e77106
 +2a33efe27836eb190a874c58f0d0c55d9284bb77f21b3d70b433dc1fd0dfd3d9  STAGE1-ACCEPTANCE-MATRIX.md
 +28d20aac1d009cbdd1307ed9c229a62471ab7530433a49c05e0353a6fe31162b  STAGE1-IMPLEMENTATION-REPORT.md
 +ccc1c0ee13b662a3b601249377eab05c35db8c074d108041b9144c16365e556a  patches/STAGE1-WP4-SEC-13.patch
+diff --git a/docs/audit/STAGE1-SHA256-CUMULATIVE-2026-12-28-r4.txt b/docs/audit/STAGE1-SHA256-CUMULATIVE-2026-12-28-r4.txt
+new file mode 100644
+index 0000000..062bab1
+--- /dev/null
++++ b/docs/audit/STAGE1-SHA256-CUMULATIVE-2026-12-28-r4.txt
+@@ -0,0 +1,49 @@
++0c028a6424e0512b417508a9759e16484acae3acfaf9e3721e134b7f88eae95f  ./AUDIT-2026-12-20.md
++a6a0f6cc4d1c5056dc498efe727b9d4f638300cb058e01dcb91234706af8e9a5  ./BUILD-REPORT-2026-12-20.md
++8418713aba04833f1f858c4a3077dc3ce1c31497d8debd123466e6a781ad5200  ./BUILD-STRATEGY.md
++90bca56f05cac43282e1141d2ca046180f304d4416f679399e623332274c4646  ./ECC-SKILLS.md
++42514280e779e57acfe579b938fc83fd084ce2c2d263fd9d38404171ebe4e193  ./EXTENSION-ARCHITECTURE.md
++f8c0d5e01d2f87faf47b24c88b48862afc2eee1aadc10cb980d0407291857cfe  ./FEATURE-PARITY.md
++3e2ce558a73304d93234f0d6c3046e6f2c42c95869a1d3ecc2d08778a571479b  ./GETWORT-AUTHORIZATION-MATRIX.md
++9016b1485eb6614354262d009d7fa1b5830923f6d2dadc42b2f4be10a26eedd9  ./GETWORT-COMPLETE-AUDIT.md
++c90765ed7daa0e09397412068abcd3ac277354bea3f31c36f35d0af30278161e  ./GETWORT-REMEDIATION-PLAN.md
++1994b5a99e2e5222ba99465db3491016949fd154281887b934908939f0627342  ./GETWORT-SECURITY-ARCHITECTURE.md
++5c6b501413e1befcfca331c4b6e36e289185aa1884efc7a3cf583dc94d957453  ./GETWORT-TEST-STRATEGY.md
++481bbd31c0a1c90ec04d7e57f81e816bb9c3b230c4722bf037877fa37df858a6  ./LICENSE-REVIEW.md
++b085df43c709ce7135dfc357eab69901f8f0048a5e7d09a5399edf8cca8368b6  ./NEXT-FEATURES-2026-12-20.md
++de38b683fcd887a1df85b53fb30bea83962ad1c84748100ae2018a72331f150d  ./PRISM-COMPARISON.md
++c38d0c8e41901f7cc7ceca8760f1e91681f9a6e2a5d71df222e8c3567fa05fdd  ./REBUILD-ROADMAP.md
++d1c2be3cd1a3471cee2fbc3584fd3a0d20506b2987e53bcc3c660477de32e45a  ./RESTRICTIONS.md
++d5ea85b4c120888d664922dc55e86193c8093dab6decf2100a5d0968f14ee358  ./ROOT-CAUSE-ANALYSIS.md
++82fa236d5e1cf8ed9cdb137a11d89bd8c693ac57329417c01dacc7b0604f92a0  ./RUNTIME-EVIDENCE-2026-12-28-r4.md
++86c1be287fdcc2060d1a1f5b23853ee7cb91b1871bf229b0266df596bd3ed4f2  ./SHA256-STAGE1-2026-12-20-r3.txt
++d6bdabf9f592eda4d9afc9cf02fb3af094d7dfddb5d0e84374b695d357872fa3  ./SHA256-STAGE1-2026-12-20.txt
++ec85781a6fcc19c7136bdaa56c229b87b13972e456334dd84ef522907c126521  ./SHA256-STAGE1-2026-12-27.txt
++cfc62ab73b4a38b6b506638f17647561c624dd1b159f602bc58e62d3b9c7987c  ./STAGE1-ACCEPTANCE-MATRIX.md
++28d20aac1d009cbdd1307ed9c229a62471ab7530433a49c05e0353a6fe31162b  ./STAGE1-IMPLEMENTATION-REPORT.md
++e327d4863f83c450668328ab6c4eb0ac91d311482fcd0f072ac78410509b2922  ./STAGE1-RECONCILIATION.md
++771f89c9dd0fe4878bbfd15a547eb6502e29df72c4ffcd6b8acc805d4b555abc  ./STAGE1-SEC-COMPLETION-2026-12-20.md
++11edbb013e5e6c0c0786f5f0a5ffbd3f42c1e8ad15571f24b2201cc2b7cea5cc  ./STAGE1-SEC-REGISTER.md
++89a3c90ff2c682c48ae5310af524e6df6f774f95b02ff8f862f86c98892d6323  ./STAGE1-SHA256-CUMULATIVE-2026-12-27.txt
++ba124ffc44c9d5d81f3841997eae466ab9c22c504dc03ebf70c30cdd4ad863fa  ./STAGE2-ARCHITECTURE.md
++f9a9b58df214a4285c9e0aca15aac6d981af1c39bce9d65cff33d5e1ea9038f6  ./STAGE2-REPORT.md
++a3b0a60bd2ce5ad9f104538c48b613b6b928ae6d1462af9da34d049dd78de7e0  ./STAGE2A-SECURITY.md
++11f3c570929be7aa2c7d9eb3dc8f16682241f067a2992c6d0d4734299ecafe5d  ./TARGET-ARCHITECTURE.md
++59550f68a63045e7bab1b4d6a1fed49c2a5f1312aa0152e8fccfb42a21cdbbd5  ./TECHNOLOGY-EVALUATION.md
++c195162bac810f05a987b366f07c811182e6193061bf871f029571da431f7a88  ./VERIFY.md
++efa17c7b8b52141dded583b910f6535d650d8822fc87b00c2f19972d49c59edb  ./model/RUN-2026-12-20.txt
++a452ec47c4faf9d42aab11e3933fd8cd2e63af61ce8e3209a72dcb3d64e61e6b  ./model/__pycache__/authz_model.cpython-311.pyc
++f9e2f9256e4a75851bebe0b502b238cdf1a0bd6bdb1a44c047dac0f4c38c1a2a  ./model/authz_model.py
++82ebc91d4553807154934fedcb87fe4672167065c21c1818eaaf47da9ac00e09  ./patches/R10-quarantine-wip-2026-12-20.md
++b5696018f5c9a9620ee524573b9a69f02bda7f1cb6fc8f6913ef3d5b743a2df1  ./patches/R10-quarantine-wip-2026-12-20.patch
++d49713e8a18d4b0759532c18ec7cd9db02cb1b1029e22e9e23f5c91a366a780b  ./patches/R10-quarantine-wip-2026-12-20.patch.sha256
++c95700d94385269732ba270f059abba9b285db38e7b1d429a6ad9466222fabfd  ./patches/STAGE1-CUMULATIVE.patch
++ad1aa9db00be3eaba54858b35b79e01507252f5d872f14e266814b989a6c4022  ./patches/STAGE1-ROUND4.patch
++ccc1c0ee13b662a3b601249377eab05c35db8c074d108041b9144c16365e556a  ./patches/STAGE1-WP4-SEC-13.patch
++e853582146f0795bea54342b0e0ab2ef596352bc30569629373a957a631401af  ./results/CI-BLOCKED-2026-12-20.txt
++e4caee0652f6d5211aff66048c14169c64f464b1e59085ff5987c9e7fb99cf7c  ./results/build-20261226T152557Z.txt
++94e519d1b29e27f9541f76a5ad51e6983ba93d526d4ca63fa48f68d3af4acb88  ./results/stage2b-20261226T151923Z.log
++d9daf50c502d3a267713bfe3520d8cafb133628ec13cd693970a1dfb3760bf0f  ./results/verify-20261222T114353Z-5438.log
++78ff51eb01a63605b660835cb34395c2d877f0b381e646af9228cf1312f24bee  ./results/verify-20261222T114822Z-5528.log
++ead642416414879ffafbbb3cd4d012672af3629b0ed1699f28500b027488c8b1  ./results/verify-20261222T115012Z-5663.log
++f30e46d8d7a997081dd343fd23082328d02ce582a6cc334b081a1fa4e9a85983  ./verify.sh
 diff --git a/docs/audit/STAGE2-ARCHITECTURE.md b/docs/audit/STAGE2-ARCHITECTURE.md
 new file mode 100644
 index 0000000..aaeb1db
@@ -67620,6 +67736,71 @@ index 0000000..0835de7
 +    return null;
 +  }
 +}
+diff --git a/tools/vendor/ci-vendor.sh b/tools/vendor/ci-vendor.sh
+new file mode 100755
+index 0000000..cdfc322
+--- /dev/null
++++ b/tools/vendor/ci-vendor.sh
+@@ -0,0 +1,59 @@
++#!/usr/bin/env bash
++# Network-enabled CI vendor setup.
++#
++# The local build environment reaches only github.com (see tools/vendor/unavailable.json),
++# so four canonical crates could not be vendored there. GitHub-hosted runners reach
++# the open internet, which lets this script do the job honestly, without weakening
++# any check:
++#
++#   1. rebuild vendor/ from the git sources pinned by Cargo.lock (resolve.py
++#      already tries the canonical GitLab sources opportunistically);
++#   2. for any of the four still missing, download the canonical crates.io
++#      .crate artifacts and import them — every file is SHA-256-verified
++#      against Cargo.lock by crate-import.py (all-or-nothing; a mismatch
++#      fails the job and nothing is imported);
++#   3. run the strict verifier (no --allow-unavailable) — job fails otherwise;
++#   4. switch .cargo/config.toml to the offline vendored-sources replacement.
++#
++# Cargo.lock is never touched. The .crate downloads themselves are printed with
++# their SHA-256 so the run log shows exactly what entered the tree.
++
++set -euo pipefail
++REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
++cd "$REPO_ROOT"
++
++echo "== 1/4 resolve from pinned git sources =="
++python3 tools/vendor/resolve.py || echo "resolve.py could not vendor everything — importing the canonical crates.io artifacts next"
++
++echo "== 2/4 import the canonical crates.io .crate files (if missing) =="
++mkdir -p build-out/vendor-drop
++MISSING="$(python3 - <<'PY'
++import json, os
++missing = []
++for e in json.load(open('tools/vendor/unavailable.json')):
++    if not os.path.isdir(f"vendor/{e['name']}-{e['version']}"):
++        missing.append(f"{e['name']} {e['version']}")
++print('\n'.join(missing))
++PY
++)"
++if [ -n "$MISSING" ]; then
++  echo "$MISSING" | while read -r name version; do
++    url="https://static.crates.io/crates/${name}/${name}-${version}.crate"
++    echo "downloading $url"
++    curl -fL --retry 3 --retry-delay 2 \
++      -o "build-out/vendor-drop/${name}-${version}.crate" "$url"
++    sha256sum "build-out/vendor-drop/${name}-${version}.crate"
++  done
++  echo "expected checksums (from Cargo.lock via unavailable.json):"
++  cat tools/vendor/unavailable.json
++  python3 tools/vendor/crate-import.py build-out/vendor-drop
++else
++  echo "the four canonical crates resolved from git sources — nothing to import"
++fi
++
++echo "== 3/4 strict verification (no allow-unavailable) =="
++python3 tools/vendor/verify.py
++
++echo "== 4/4 offline source replacement =="
++tools/vendor/vendor.sh install
++echo "CI vendor setup OK."
 diff --git a/tools/vendor/config-offline.toml b/tools/vendor/config-offline.toml
 new file mode 100644
 index 0000000..3257092
