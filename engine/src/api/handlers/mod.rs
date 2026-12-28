@@ -5,6 +5,7 @@
 //! takes `State<Arc<Shared>>` and returns JSON or `ApiError` — the shape the
 //! UI and the extension already depend on, unchanged by the move.
 
+mod approvals;
 mod dna;
 mod downloads;
 mod events;
@@ -21,6 +22,7 @@ mod torrent;
 mod video;
 mod webhook;
 
+pub(crate) use approvals::*;
 pub(crate) use dna::*;
 pub(crate) use downloads::*;
 pub(crate) use events::*;

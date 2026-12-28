@@ -758,6 +758,28 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
 }
 
 
+/// R-05 (SEC-13): the only sanctioned way a completed download reaches its final
+/// path. Fails closed — it never deletes or overwrites the destination, on any
+/// platform. The previous fallback removed a pre-existing file at `file_path` and
+/// retried; that path destroyed data that was not the download's to manage.
+fn finalize_rename(part_path: &str, file_path: &str) -> anyhow::Result<()> {
+    if std::path::Path::new(file_path).exists() {
+        anyhow::bail!(
+            "Destination '{}' already exists — refusing to overwrite it. The completed download is preserved at '{}'.",
+            file_path,
+            part_path
+        );
+    }
+    std::fs::rename(part_path, file_path).map_err(|error| {
+        anyhow::anyhow!(
+            "Could not finalise '{}' ({}). The completed download is preserved at '{}'.",
+            file_path,
+            error,
+            part_path
+        )
+    })
+}
+
 /// Shared tail of every successful download: checksum, rename, status,
 /// hooks, notification and the optional power-off.
 async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
@@ -782,10 +804,7 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
         }
     }
 
-    if std::fs::rename(&record.part_path, &record.file_path).is_err() {
-        let _ = std::fs::remove_file(&record.file_path);
-        std::fs::rename(&record.part_path, &record.file_path)?;
-    }
+    finalize_rename(&record.part_path, &record.file_path)?;
 
     shared.update(id, |record| {
         record.status = Status::Completed;
@@ -830,7 +849,7 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
 
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
-        crate::manager::run_completion_command(&settings.on_complete_command, &finished);
+        crate::manager::run_completion_command(shared, &settings.on_complete_command, &finished);
     }
 
     if shared.settings().notify_on_complete {
@@ -1571,6 +1590,47 @@ mod tests {
             needs_target: false,
             segments,
         }
+    }
+
+    #[test]
+    fn finalize_rename_refuses_to_delete_an_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("getwort-sec13-collide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("file.bin.getwort.part");
+        let dest = dir.join("file.bin");
+        std::fs::write(&part, b"downloaded bytes").unwrap();
+        std::fs::write(&dest, b"pre-existing user data").unwrap();
+
+        let part = part.to_string_lossy().to_string();
+        let dest = dest.to_string_lossy().to_string();
+        let error = finalize_rename(&part, &dest).unwrap_err();
+
+        assert!(error.to_string().contains("already exists"), "unexpected error: {error}");
+        // The privacy-relevant property: neither file was touched.
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing user data");
+        assert_eq!(std::fs::read(&part).unwrap(), b"downloaded bytes");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finalize_rename_moves_when_destination_is_absent() {
+        let dir = std::env::temp_dir().join(format!("getwort-sec13-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("file.bin.getwort.part");
+        let dest = dir.join("file.bin");
+        std::fs::write(&part, b"downloaded bytes").unwrap();
+
+        let part = part.to_string_lossy().to_string();
+        let dest = dest.to_string_lossy().to_string();
+        finalize_rename(&part, &dest).unwrap();
+
+        assert!(!std::path::Path::new(&part).exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"downloaded bytes");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

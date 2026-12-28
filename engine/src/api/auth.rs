@@ -15,24 +15,46 @@ use serde_json::{json, Value};
 
 use crate::manager::Shared;
 
-/// Optional API token. The UI sends it as `Authorization: Bearer …` (or
-/// `?token=` for EventSource, which cannot set headers).
+/// Optional API token. The UI sends it as `Authorization: Bearer …`. The event
+/// stream cannot set a header, so it trades the Bearer for a single-use,
+/// 30-second ticket (`POST /api/events/ticket`) and sends that as `?ticket=`.
+/// The API token itself is never accepted in a query string (F-07b / #63).
+///
+/// SEC-01 / P7: while `authRequired` is off (the default until the P7
+/// compatibility matrix passes and the flip is explicitly authorized) an empty
+/// token means an open loopback engine — that is the documented gate state.
+/// Once it is on, every `/api` call except the redacted discovery surface
+/// requires the Bearer, an install with no token gets one minted at start, and
+/// the unsigned engine stops authenticating everyone by default.
 pub(super) async fn require_token(
     State(shared): State<Arc<Shared>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let token = shared.settings().api_token;
-    if token.trim().is_empty() {
-        return next.run(request).await;
-    }
+    let settings = shared.settings();
+    let token = settings.api_token.clone();
+    let mandatory = settings.auth_required;
     let path = request.uri().path().to_string();
-    // Health is how a client discovers the engine, and pairing is how it gets a
-    // token in the first place: both have to stay reachable without one.
-    if !path.starts_with("/api/") || path == "/api/health" || path == "/api/pair" {
+    let is_read = matches!(
+        request.method(),
+        &axum::http::Method::GET | &axum::http::Method::HEAD | &axum::http::Method::OPTIONS
+    );
+
+    // Discovery surface, open in every mode: health is how a client finds the
+    // engine, and pairing is how it gets a token in the first place. The
+    // redacted settings view is the pairing flow's own read (credentials are
+    // stripped) — the F-20 baseline and the Settings screen depend on it.
+    if !path.starts_with("/api/")
+        || path == "/api/health"
+        || path == "/api/pair"
+        || (path == "/api/settings" && is_read)
+    {
         return next.run(request).await;
     }
 
+    // A Bearer in the header authenticates any mode. A ticket authenticates
+    // only the event stream's own GET — it can never authorize a mutation or
+    // any other route (F-07b tightening).
     let header_ok = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -43,18 +65,29 @@ pub(super) async fn require_token(
                 .map(|rest| rest.trim() == token.trim())
                 .unwrap_or(false)
         })
-        .unwrap_or(false);
-    let query_ok = request.uri().query().map(|query| {
-        query.split('&').any(|pair| {
-            matches!(
-                pair.split_once('='),
-                Some(("token", value)) if value == token.trim()
-            )
+        .unwrap_or(false)
+        // An empty-token legacy engine has no credential to present or check.
+        && !token.trim().is_empty();
+    let ticket_ok = is_read && path == "/api/events" && request.uri().query().map(|query| {
+        query.split('&').any(|pair| match pair.split_once('=') {
+            Some(("ticket", value)) => shared.consume_event_ticket(value),
+            _ => false,
         })
     }).unwrap_or(false);
 
-    if header_ok || query_ok {
-        return next.run(request).await;
+    if mandatory {
+        // Everything else under /api — reads included — needs the Bearer;
+        // the ticket helps the stream and nothing else.
+        if header_ok || ticket_ok {
+            return next.run(request).await;
+        }
+    } else {
+        if token.trim().is_empty() {
+            return next.run(request).await;
+        }
+        if header_ok || ticket_ok {
+            return next.run(request).await;
+        }
     }
 
     let mut response = Json(json!({ "error": "Missing or wrong API token" })).into_response();

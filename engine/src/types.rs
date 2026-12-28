@@ -381,6 +381,14 @@ pub struct Settings {
     /// pair, which made it a permanent password to the API token (audit S4).
     #[serde(default)]
     pub pairing_expires_at: u64,
+    /// The exact origin the paired browser extension presented at pair time
+    /// (e.g. `chrome-extension://<id>`). `""` means "no origin recorded yet" —
+    /// either the extension never sent one (older build) or nobody has paired
+    /// since this field existed; the Host/Origin gate then falls back to the
+    /// legacy scheme prefix and says so in the log. Once a pair records it,
+    /// only this exact origin is served (audit F-03 / SEC-03).
+    #[serde(default)]
+    pub paired_extension_origin: String,
     /// Category → folder, learned by the "remember this folder" checkbox in the
     /// save dialog. Consulted before the auto-sort subfolder.
     #[serde(default)]
@@ -403,6 +411,14 @@ pub struct Settings {
     /// AutoPilot pipelines: what happens to a file after it finishes.
     #[serde(default)]
     pub pipelines: Vec<crate::pilot::Pipeline>,
+    /// Mandatory authentication (SEC-01 / P7, default **off** until the P7
+    /// compatibility matrix is complete and the flip is explicitly authorized).
+    /// When set, every `/api` call except the discovery surface requires
+    /// `Authorization: Bearer <token>`; an install with no token gets one
+    /// minted at start (safe migration), so "required" never means "locked
+    /// out forever" — the pairing flow is the door back in.
+    #[serde(default)]
+    pub auth_required: bool,
     /// Bind on every interface instead of loopback (pair it with a token).
     #[serde(default)]
     pub allow_lan: bool,
@@ -469,6 +485,8 @@ impl Default for Settings {
             scan_command: String::new(),
             scan_extensions: String::new(),
             pairing_code: String::new(),
+            paired_extension_origin: String::new(),
+            auth_required: false,
             pairing_expires_at: 0,
             yt_dlp_bin: String::new(),
             category_dirs: HashMap::new(),

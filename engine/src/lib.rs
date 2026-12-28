@@ -10,6 +10,7 @@
 pub mod aes;
 pub mod antivirus;
 pub mod api;
+pub mod approval;
 pub mod config;
 pub mod desktop;
 pub mod dash;
@@ -35,6 +36,7 @@ pub mod localsend;
 pub mod torrent;
 pub mod mcp;
 pub mod mux;
+pub mod shelltok;
 pub mod util;
 
 use crate::manager::Shared;
@@ -181,6 +183,15 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     if settings.pairing_expires_at == 0 {
         settings.pairing_expires_at = crate::manager::pairing_window_end(crate::util::now_ms());
     }
+    // SEC-01 / P7 (candidate, gated on the compatibility matrix): an install
+    // that persisted `authRequired: true` must never come up without a token —
+    // mint one at start so "mandatory" is never "locked out". The flip of the
+    // persisted default itself stays behind the P7 decision.
+    let mut minted_token = false;
+    if settings.auth_required && settings.api_token.trim().is_empty() {
+        settings.api_token = crate::manager::new_api_token();
+        minted_token = true;
+    }
     let mut downloads = snapshot.downloads;
     let all_time = snapshot.all_time_downloaded;
 
@@ -223,6 +234,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         finished: Mutex::new(store.load_history()),
         dna: Mutex::new(store.load_dna()),
         pilot_runs: Mutex::new(VecDeque::new()),
+        approvals: Mutex::new(crate::approval::ApprovalStore::new()),
         inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
@@ -236,8 +248,13 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         last_save: Mutex::new(Instant::now()),
         remembered: Mutex::new(String::new()),
         pair_attempts: Mutex::new((0, 0)),
+        event_tickets: Mutex::new(Vec::new()),
         store,
     });
+    if minted_token {
+        shared.save();
+        log::info!("auth required: minted an API token for an existing install (SEC-01 migration)");
+    }
 
     // Servers remember: bring back the per-host limits learned before the last
     // shutdown, each with its own age, so the first run is not throttled twice.

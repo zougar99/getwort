@@ -12,7 +12,7 @@
 //! | `move` | Moves the file into the folder in `value`, creating it |
 //! | `extract` | Unpacks a zip/tar/tar.gz next to the file (uses `unzip`/`tar`, best effort) |
 //! | `notify` | A toast in the UI that names the pipeline |
-//! | `command` | Runs `value` through `sh -c` / `cmd /C` with the `GETWORT_*` environment |
+//! | `command` | Requests approval to run `value` as a program with arguments (never a shell); runs only after the human approves |
 //!
 //! Steps never abort the pipeline silently: a failure is recorded in the run log
 //! and the run continues with the next step, because "the archive was not a zip"
@@ -281,11 +281,11 @@ pub fn run(shared: &std::sync::Arc<crate::manager::Shared>, pipeline: &Pipeline,
                     lines.push("command: empty, skipped".to_string());
                     continue;
                 }
-                match run_command(command, &path) {
-                    Ok(status) => lines.push(format!("command: exited {status}")),
+                match request_command_approval(shared, command, &path, &target.name, &pipeline.name) {
+                    Ok(id) => lines.push(format!("command: awaiting approval exec:{id}")),
                     Err(error) => {
                         failures += 1;
-                        lines.push(format!("command: failed — {error}"));
+                        lines.push(format!("command: not queued — {error}"));
                     }
                 }
             }
@@ -363,34 +363,33 @@ fn extract(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn run_command(command: &str, path: &Path) -> Result<i32, String> {
-    let mut builder = if cfg!(windows) {
-        let mut builder = std::process::Command::new("cmd");
-        builder.arg("/C").arg(command);
-        builder
-    } else {
-        let mut builder = std::process::Command::new("sh");
-        builder.arg("-c").arg(command);
-        builder
-    };
-    builder
-        .env("GETWORT_FILE", path.to_string_lossy().to_string())
-        .env(
-            "GETWORT_NAME",
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        )
-        .env(
-            "GETWORT_DIR",
+/// The `command` step builds an argv-vector request and stops there: nothing
+/// runs until the human approves it (SEC-08/SEC-11). The pipeline records the
+/// approval id in its run log; the outcome lands in the engine log as
+/// `exec.started` / `exec.denied` / `exec.expired`.
+fn request_command_approval(
+    shared: &std::sync::Arc<crate::manager::Shared>,
+    command: &str,
+    path: &Path,
+    file_name: &str,
+    pipeline_name: &str,
+) -> Result<String, String> {
+    let argv = crate::shelltok::split_command_line(command)
+        .map_err(|error| format!("command does not parse ({error})"))?;
+    let env = vec![
+        ("GETWORT_FILE".to_string(), path.to_string_lossy().to_string()),
+        ("GETWORT_NAME".to_string(), file_name.to_string()),
+        (
+            "GETWORT_DIR".to_string(),
             path.parent()
                 .map(|dir| dir.to_string_lossy().to_string())
                 .unwrap_or_default(),
-        );
-    match builder.status() {
-        Ok(status) => Ok(status.code().unwrap_or(-1)),
-        Err(error) => Err(error.to_string()),
-    }
+        ),
+    ];
+    let resource = format!("pipeline “{pipeline_name}” on {file_name}");
+    shared
+        .request_exec_approval(&format!("autopilot:{pipeline_name}"), argv, env, resource)
+        .map(|approval| approval.id)
 }
 
 /// Fire every matching pipeline for a finished download, on a detached thread.

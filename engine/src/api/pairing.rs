@@ -15,6 +15,26 @@ use super::auth::pairing_seconds_left;
 use super::ApiError;
 use crate::manager::Shared;
 
+/// `chrome-extension://abc` (optionally with a trailing slash and path) → the
+/// bare `scheme://host` origin, or `None` for anything else. Pairing is the one
+/// moment the browser names itself, so this is where the pin is learned — not a
+/// place to be liberal.
+pub(crate) fn normalise_extension_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !matches!(scheme, "chrome-extension" | "moz-extension" | "safari-web-extension") {
+        return None;
+    }
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || host.contains('@') || host.contains(':') {
+        return None;
+    }
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
 pub(super) async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
     let offered = body
         .get("code")
@@ -62,6 +82,20 @@ pub(super) async fn pair(State(shared): State<Arc<Shared>>, Json(body): Json<Val
             current
         }
     };
+    // If the extension told us its exact origin, pin it: the Host/Origin gate
+    // stops serving every `chrome-extension://*` and serves only this one.
+    // Older extensions send no origin; they pair as before and the gate falls
+    // back to the legacy prefix until one of them records it.
+    if let Some(origin) = body.get("origin").and_then(|value| value.as_str()) {
+        let origin = normalise_extension_origin(origin);
+        match origin {
+            Some(origin) => {
+                let _ = shared.update_settings(&json!({ "pairedExtensionOrigin": origin }));
+                shared.log("info", format!("paired extension origin recorded: {origin}"));
+            }
+            None => shared.log("warn", "the extension sent an unusable origin; it was not recorded".to_string()),
+        }
+    }
     // Single use: the code just spent is replaced, so a second caller holding it
     // is refused on the next attempt rather than paired twice.
     shared.rotate_pairing_code();

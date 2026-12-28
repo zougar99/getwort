@@ -20,7 +20,7 @@ mod auth;
 mod error;
 mod guard;
 mod handlers;
-mod pairing;
+pub(crate) mod pairing;
 mod prelude;
 mod static_files;
 
@@ -44,6 +44,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
+        .route("/api/events/ticket", post(events_ticket))
         .route("/api/state", get(state))
         .route("/api/system", get(system))
         .route("/api/downloads", get(list_downloads).post(create_download))
@@ -67,6 +68,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/pipelines", get(list_pipelines))
         .route("/api/pipelines/run", post(run_pipeline))
         .route("/api/pipelines/runs", get(list_runs))
+        .route("/api/approvals", get(list_approvals))
+        .route("/api/approvals/:id/approve", post(approve_approval))
+        .route("/api/approvals/:id/deny", post(deny_approval))
         .route("/api/native", get(native_status))
         .route("/api/native/install", post(native_install))
         .route("/api/native/repair", post(native_repair))

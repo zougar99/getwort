@@ -243,14 +243,12 @@ pub fn navigation_allowed(target: &str, engine_base: &str) -> bool {
 // --------------------------------------------------------- the events, in process
 //
 // The interface is live: the engine pushes download progress, settings changes and
-// toasts on `/api/events` (Server-Sent Events). A page that opens that stream itself
-// needs the token in the query string — `EventSource` cannot send a header — which
-// is the last credential the document still had to carry.
-//
-// So the shell reads the stream and hands each frame to the window through Tauri's
-// own event channel ([`relay_events`] does the reading; the shell does the
-// emitting). The page then holds no token at all for events, and the SSE endpoint
-// stops being the desktop's dependency: it stays, because a browser tab uses it.
+// toasts on `/api/events` (Server-Sent Events). The shell reads the stream with a
+// Bearer header — `relay_events` does the reading and hands each frame to the
+// window through Tauri's own event channel — so the document holds no credential
+// for the stream. A plain browser tab cannot set a header, so it mints a
+// short-lived, single-use ticket instead and never carries the token either
+// (F-07b / #63).
 
 /// Relay the engine's event stream, one SSE payload at a time, until it ends.
 ///

@@ -571,6 +571,9 @@ pub struct UninstallReport {
 /// nothing, silently".
 pub fn uninstall() -> anyhow::Result<UninstallReport> {
     let binary = host_binary().unwrap_or_else(|| PathBuf::from("getwort-host"));
+    // The `mut` is only exercised on Windows (the registry cleanup); on other
+    // platforms the binding is never mutated.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut report = remove_manifests(manifest_targets(&binary, None, GECKO_ID));
 
     #[cfg(target_os = "windows")]

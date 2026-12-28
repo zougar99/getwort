@@ -129,16 +129,54 @@ fn loopback_hosts_pass_and_rebinding_hosts_fail() {
 
 #[test]
 fn origins_are_the_extension_the_shell_or_loopback() {
-    assert!(origin_ok("moz-extension://abc-123", false));
-    assert!(origin_ok("chrome-extension://abcdef", false));
-    assert!(origin_ok("tauri://localhost", false));
-    assert!(origin_ok("http://tauri.localhost", false));
-    assert!(origin_ok("http://127.0.0.1:7878", false));
-    assert!(origin_ok("http://localhost:7878", false));
-    assert!(origin_ok("", false));
-    assert!(!origin_ok("https://evil.example", false));
-    assert!(!origin_ok("http://192.168.1.7:7878", false));
-    assert!(origin_ok("http://192.168.1.7:7878", true));
-    assert!(!origin_ok("null", false));
-    assert!(!origin_ok("file://", false));
+    assert!(origin_ok("moz-extension://abc-123", false, ""));
+    assert!(origin_ok("chrome-extension://abcdef", false, ""));
+    assert!(origin_ok("tauri://localhost", false, ""));
+    assert!(origin_ok("http://tauri.localhost", false, ""));
+    assert!(origin_ok("http://127.0.0.1:7878", false, ""));
+    assert!(origin_ok("http://localhost:7878", false, ""));
+    assert!(origin_ok("", false, ""));
+    assert!(!origin_ok("https://evil.example", false, ""));
+    assert!(!origin_ok("http://192.168.1.7:7878", false, ""));
+    assert!(origin_ok("http://192.168.1.7:7878", true, ""));
+    assert!(!origin_ok("null", false, ""));
+    assert!(!origin_ok("file://", false, ""));
+}
+
+#[test]
+fn a_paired_extension_origin_is_the_only_extension_origin() {
+    // Nothing paired yet: the legacy prefix stands (documented residual).
+    assert!(origin_ok("chrome-extension://attacker", false, ""));
+    // Once a pair recorded the exact origin, every other extension is refused.
+    let paired = "chrome-extension://abcdefghijklmnop";
+    assert!(origin_ok(paired, false, paired));
+    assert!(origin_ok("chrome-extension://attacker", false, paired) == false);
+    assert!(!origin_ok("moz-extension://abcdefghijklmnop", false, paired));
+    // A trailing slash on either side does not change the answer.
+    assert!(origin_ok("chrome-extension://abcdefghijklmnop/", false, paired));
+    // A hostname is never saved by a paired extension origin.
+    assert!(!origin_ok("https://evil.example", false, paired));
+}
+
+#[test]
+fn extension_origins_normalise_the_way_the_pair_handler_stores_them() {
+    use crate::api::pairing::normalise_extension_origin;
+
+    assert_eq!(
+        normalise_extension_origin("chrome-extension://abcdefghijklmnopqrstuvwx/").as_deref(),
+        Some("chrome-extension://abcdefghijklmnopqrstuvwx")
+    );
+    assert_eq!(
+        normalise_extension_origin("moz-extension://abc123").as_deref(),
+        Some("moz-extension://abc123")
+    );
+    assert_eq!(
+        normalise_extension_origin("chrome-extension://abc123/popup.html").as_deref(),
+        Some("chrome-extension://abc123")
+    );
+    // Not extension origins: refused, never pinned.
+    assert_eq!(normalise_extension_origin("https://evil.example"), None);
+    assert_eq!(normalise_extension_origin("chrome-extension://us er@host"), None);
+    assert_eq!(normalise_extension_origin("chrome-extension://host:8080"), None);
+    assert_eq!(normalise_extension_origin("chrome-extension://"), None);
 }

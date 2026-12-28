@@ -1140,6 +1140,12 @@ async fn every_route_in_the_table_is_still_registered() {
         ("POST", "/api/open"),
         ("POST", "/api/turbo"),
         ("POST", "/api/watchers/check"),
+        // The SEC-08 approval surface (Stage 1 security completion): these
+        // routes are exercised end-to-end by tests/approvals.rs; this table
+        // guards against them vanishing from the router.
+        ("GET", "/api/approvals"),
+        ("POST", "/api/approvals/route-table-probe/approve"),
+        ("POST", "/api/approvals/route-table-probe/deny"),
     ];
 
     for (method, path) in routes {

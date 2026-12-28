@@ -4,6 +4,18 @@
 
 use crate::api::prelude::*;
 
+/// `POST /api/events/ticket` — mint a 30-second, single-use ticket for the
+/// stream. Requires the normal Bearer/IPC credential like every other route;
+/// only the stream itself may be opened with a ticket.
+pub(crate) async fn events_ticket(
+    State(shared): State<Arc<Shared>>,
+) -> Json<serde_json::Value> {
+    Json(json!({
+        "ticket": shared.issue_event_ticket(),
+        "expires_ms": crate::manager::EVENT_TICKET_TTL_MS,
+    }))
+}
+
 pub(crate) async fn events(
     State(shared): State<Arc<Shared>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
@@ -16,6 +28,9 @@ pub(crate) async fn events(
         "security": security_summary(&shared),
         "system": shared.system(),
         "stats": shared.stats(),
+        // A page that loads while something is waiting to be decided still
+        // sees it — the dock is not fed by the event stream alone.
+        "approvals": shared.pending_approvals_json(),
     })
     .to_string();
 

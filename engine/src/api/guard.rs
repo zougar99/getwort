@@ -39,12 +39,13 @@ pub(crate) async fn require_local_authority(
         }
     }
 
+    let paired = shared.settings().paired_extension_origin;
     if let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     {
-        if !origin_ok(origin, allow_lan) {
+        if !origin_ok(origin, allow_lan, &paired) {
             shared.log("warn", format!("refused request from origin {origin}"));
             return refuse("Origin");
         }
@@ -109,17 +110,25 @@ pub(crate) fn authority_ok(host: &str, allow_lan: bool) -> bool {
     allow_lan && is_private_literal(name)
 }
 
-pub(crate) fn origin_ok(origin: &str, allow_lan: bool) -> bool {
+pub(crate) fn origin_ok(origin: &str, allow_lan: bool, paired_extension_origin: &str) -> bool {
     let origin = origin.trim();
     if origin.is_empty() {
         return true;
     }
-    // The extension itself. Browsers set this; a web page cannot fake it.
-    if origin.starts_with("chrome-extension://")
+    // The extension itself. Browsers set this; a web page cannot fake it — but
+    // *any* extension on the machine could mint the same scheme, so once a
+    // pair has recorded the exact origin, only it is served. Before then (or
+    // for extensions that never send one) the scheme prefix stands, and the
+    // residual risk is documented in the audit instead of hidden here.
+    let is_extension = origin.starts_with("chrome-extension://")
         || origin.starts_with("moz-extension://")
-        || origin.starts_with("safari-web-extension://")
-    {
-        return true;
+        || origin.starts_with("safari-web-extension://");
+    if is_extension {
+        let paired = paired_extension_origin.trim();
+        if paired.is_empty() {
+            return true;
+        }
+        return origin.trim_end_matches('/') == paired;
     }
     // The Tauri shell: it loads the UI from the engine's own URL, and on Windows
     // the custom protocol origin is `tauri.localhost`.

@@ -2,6 +2,7 @@
 
 use crate::config;
 use crate::job;
+use crate::approval::Approval;
 use crate::ratelimit::SpeedLimiter;
 use crate::types::{
     Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
@@ -73,6 +74,9 @@ pub struct Shared {
     pub dna: Mutex<crate::dna::Dna>,
     /// The last AutoPilot runs, newest first (in memory: it is a feed, not a log).
     pub pilot_runs: Mutex<std::collections::VecDeque<crate::pilot::Run>>,
+    /// SEC-08: pending user approvals (in-memory by design — consent does not
+    /// survive the process that asked for it). Single-use, 5-minute TTL, capped.
+    pub approvals: Mutex<crate::approval::ApprovalStore>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -91,6 +95,10 @@ pub struct Shared {
     /// (failed pairing attempts, window start in unix ms) — audit S4: the code
     /// was 40 bits with no rate limit, so it had to be guessed rather than met.
     pub pair_attempts: Mutex<(u32, u64)>,
+    /// Short-lived single-use tickets for the event stream (F-07b / #63): the API
+    /// token must never ride in a URL, so the browser trades a Bearer request for
+    /// one of these first. `(ticket, issued_ms)`.
+    pub event_tickets: Mutex<Vec<(String, u64)>>,
     /// Every persisted document goes through this (Stage 1, #34). `data_dir` stays
     /// for paths the user sees — downloads, the native host manifest — but nothing
     /// imports a `store::save_*` function any more.
@@ -117,6 +125,34 @@ impl Shared {
         // The twentieth wrong code is still answered as "wrong"; the next one is
         // the one that says "stop asking" — a human mistyping is not an attack.
         made <= PAIR_MAX_ATTEMPTS
+    }
+
+    /// Mint a single-use ticket for `/api/events`, valid for 30 seconds.
+    /// Expired entries are dropped on every mint and use.
+    pub fn issue_event_ticket(&self) -> String {
+        let now = now_ms();
+        let mut guard = self.event_tickets.lock().unwrap();
+        guard.retain(|(_, issued)| now.saturating_sub(*issued) < EVENT_TICKET_TTL_MS);
+        if guard.len() + 1 > EVENT_TICKET_LIMIT {
+            let excess = guard.len() + 1 - EVENT_TICKET_LIMIT;
+            guard.drain(..excess);
+        }
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        guard.push((ticket.clone(), now));
+        ticket
+    }
+
+    /// Spend a ticket. `true` exactly once per ticket, and only within its
+    /// lifetime.
+    pub fn consume_event_ticket(&self, ticket: &str) -> bool {
+        let now = now_ms();
+        let mut guard = self.event_tickets.lock().unwrap();
+        guard.retain(|(_, issued)| now.saturating_sub(*issued) < EVENT_TICKET_TTL_MS);
+        if let Some(position) = guard.iter().position(|(known, _)| known == ticket) {
+            guard.remove(position);
+            return true;
+        }
+        false
     }
 
     /// Clear the attempt counter — a successful pair, or a freshly generated code.
@@ -353,6 +389,211 @@ impl Shared {
         while logs.len() > 300 {
             logs.pop_front();
         }
+    }
+
+    // -------------------------------------------------------------- approvals
+    //
+    // SEC-08 (A5). The engine never executes a command on its own behalf: a
+    // requester builds the argv, the human decides in the UI, and only the
+    // decision consumes the approval. Single-use, five minutes, capped.
+
+    /// SHA-256 of the argv, NUL-separated. The full hash is the binding; the UI
+    /// shows a slice of it.
+    pub(crate) fn argv_sha256(argv: &[String]) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for part in argv {
+            hasher.update(part.as_bytes());
+            hasher.update([0u8]);
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// POSIX-ish quoting for the *display* of an argument vector. Never fed
+    /// back to a shell — there is no shell.
+    fn shell_quote_display(part: &str) -> String {
+        if part.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+            format!("'{}'", part.replace('\'', "'\\''"))
+        } else {
+            part.to_string()
+        }
+    }
+
+    /// What the UI sees. The argv is shown whole: the human is being asked to
+    /// authorize exactly this, so hiding part of it would defeat the point.
+    fn approval_public(approval: &Approval) -> Value {
+        let env: std::collections::BTreeMap<String, String> =
+            approval.env.iter().cloned().collect();
+        json!({
+            "id": approval.id,
+            "action": approval.action,
+            "argv": approval.argv,
+            "argvDisplay": approval.argv.iter().map(|part| Self::shell_quote_display(part)).collect::<Vec<_>>().join(" "),
+            "argvHash": &approval.argv_hash[..approval.argv_hash.len().min(16)],
+            "resource": approval.resource,
+            "source": approval.source,
+            "env": env,
+            "createdMs": approval.created_ms,
+            "expiresMs": approval.expires_ms,
+        })
+    }
+
+    /// Sweep and report expired approvals. Every access point calls this first,
+    /// so a pending question can never rot into a standing grant.
+    fn sweep_expired_approvals(&self, now: u64) {
+        let mut store = self.approvals.lock().unwrap();
+        for old in store.sweep_expired(now) {
+            self.log(
+                "info",
+                format!("exec.expired id={} argv={}", old.id, old.argv.join(" ")),
+            );
+        }
+    }
+
+    /// Turn a configured command into a pending approval. Never executes
+    /// anything; the human decides through `/api/approvals/:id/approve|deny`.
+    pub fn request_exec_approval(
+        &self,
+        source: &str,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        resource: String,
+    ) -> Result<Approval, String> {
+        if argv.is_empty() {
+            return Err("command is empty".to_string());
+        }
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let hash = Self::argv_sha256(&argv);
+        let approval = Approval::new(
+            uuid::Uuid::new_v4().simple().to_string(),
+            "exec".to_string(),
+            argv,
+            hash,
+            env,
+            resource,
+            source.to_string(),
+            now,
+        );
+        let outcome = {
+            let mut store = self.approvals.lock().unwrap();
+            store
+                .request(now, approval)
+                .map(|stored| (stored.clone(), Self::approval_public(stored)))
+        };
+        match outcome {
+            Ok((approval, public)) => {
+                self.log(
+                    "info",
+                    format!(
+                        "exec.requested id={} source={} argv={}",
+                        approval.id,
+                        approval.source,
+                        approval.argv.join(" ")
+                    ),
+                );
+                self.emit(json!({ "type": "awaiting_approval", "approval": public }));
+                Ok(approval)
+            }
+            Err(error) => {
+                self.log("warn", format!("exec.not-queued source={source} reason={error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Pending (unexpired) approvals, oldest first — what the UI renders.
+    pub fn pending_approvals_json(&self) -> Vec<Value> {
+        self.sweep_expired_approvals(now_ms());
+        let store = self.approvals.lock().unwrap();
+        store.list().iter().map(Self::approval_public).collect()
+    }
+
+    /// Consume an approval by deciding yes, then exec the bound argv — no shell,
+    /// detached thread, exit logged. Refused (loudly) when the grant is gone or
+    /// the argv no longer hashes to what the human saw.
+    pub fn approve_exec_approval(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<Approval, String> {
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let result = {
+            let mut store = self.approvals.lock().unwrap();
+            store.approve(now, id, Self::argv_sha256)
+        };
+        match result {
+            Ok(approval) => {
+                self.log(
+                    "info",
+                    format!("exec.started id={} argv={}", approval.id, approval.argv.join(" ")),
+                );
+                self.emit(json!({ "type": "approval_resolved", "id": approval.id, "outcome": "started" }));
+                let shared = Arc::clone(self);
+                let task = approval.clone();
+                std::thread::spawn(move || {
+                    let env = task
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()));
+                    let outcome = Command::new(&task.argv[0])
+                        .args(&task.argv[1..])
+                        .envs(env)
+                        .status();
+                    match outcome {
+                        Ok(status) => shared.log(
+                            "info",
+                            format!(
+                                "exec.finished id={} code={}",
+                                task.id,
+                                status
+                                    .code()
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "signal".to_string())
+                            ),
+                        ),
+                        Err(error) => shared.log(
+                            "warn",
+                            format!("exec.spawn-failed id={} error={error}", task.id),
+                        ),
+                    }
+                });
+                Ok(approval)
+            }
+            Err(error) => {
+                self.log("warn", format!("exec.refused id={id} reason={error}"));
+                self.emit(json!({ "type": "approval_resolved", "id": id, "outcome": "refused" }));
+                Err(error)
+            }
+        }
+    }
+
+    /// Consume an approval by deciding no. Nothing executes; the refusal is
+    /// logged so the audit trail shows a decision, not just silence.
+    pub fn deny_exec_approval(&self, id: &str) -> Result<Approval, String> {
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let result = {
+            let mut store = self.approvals.lock().unwrap();
+            store.deny(now, id)
+        };
+        match &result {
+            Ok(approval) => self.log(
+                "info",
+                format!("exec.denied id={} argv={}", approval.id, approval.argv.join(" ")),
+            ),
+            Err(error) => self.log("warn", format!("exec.refused id={id} reason={error}")),
+        }
+        let outcome = if result.is_ok() { "denied" } else { "refused" };
+        let resolved_id = result.as_ref().map(|a| a.id.clone()).unwrap_or_else(|_| id.to_string());
+        self.emit(json!({ "type": "approval_resolved", "id": resolved_id, "outcome": outcome }));
+        result
     }
 
     pub fn logs(&self) -> Vec<Value> {
@@ -1182,7 +1423,19 @@ impl Shared {
             settings.shutdown_when_done = value;
         }
         if let Some(value) = patch.get("onCompleteCommand").and_then(|value| value.as_str()) {
-            settings.on_complete_command = value.to_string();
+            // The command never reaches a shell (SEC-11), but refuse to persist
+            // a line that cannot even be tokenized — say so, then keep the old
+            // value rather than storing something that can never run.
+            match crate::shelltok::split_command_line(value) {
+                Ok(_) => settings.on_complete_command = value.to_string(),
+                Err(error) => {
+                    self.log(
+                        "warn",
+                        format!("settings.onCompleteCommand rejected ({error}); keeping previous value"),
+                    );
+                    self.toast(&format!("Completion command not saved: {error}"), "error");
+                }
+            }
         }
         if let Some(value) = patch.get("lowSpeedLimit") {
             let limit = value
@@ -1289,6 +1542,12 @@ impl Shared {
         if let Some(value) = patch.get("ytDlpBin").and_then(|value| value.as_str()) {
             settings.yt_dlp_bin = value.trim().to_string();
         }
+        // The exact extension origin recorded at pair time (F-03 / SEC-03). The
+        // pair handler normalises it before sending; empty clears the pin and
+        // returns the gate to the legacy prefix behaviour.
+        if let Some(value) = patch.get("pairedExtensionOrigin").and_then(|value| value.as_str()) {
+            settings.paired_extension_origin = value.trim().to_string();
+        }
         // AutoPilot pipelines: the UI sends the whole list, so replacing it is
         // the only operation. Invalid entries are dropped instead of failing the
         // whole save.
@@ -1347,6 +1606,18 @@ impl Shared {
                 .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
                 .unwrap_or(settings.min_free_disk);
             settings.min_free_disk = bytes;
+        }
+        // SEC-01 / P7 (candidate): the mandatory-auth gate itself. The default
+        // flip stays behind the P7 compatibility matrix; this is how it gets
+        // turned on for a candidate install.
+        if let Some(value) = patch.get("authRequired").and_then(|value| value.as_bool()) {
+            settings.auth_required = value;
+        }
+        // Flipping it on (or any write while it is on) must never strand the
+        // install without credentials — mint a token in the same breath. The
+        // pairing flow remains the way a second client gets one.
+        if settings.auth_required && settings.api_token.trim().is_empty() {
+            settings.api_token = new_api_token();
         }
 
         let network_changed = settings.user_agent != previous_agent
@@ -2057,6 +2328,15 @@ pub const PAIR_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Wrong codes one window tolerates; the attempt after the twentieth is 429.
 pub const PAIR_MAX_ATTEMPTS: u32 = 20;
 
+/// How long an event-stream ticket lives. Long enough for a page to open the
+/// stream after the request that minted it returns; short enough that a ticket
+/// found in a log a minute later is worthless.
+pub const EVENT_TICKET_TTL_MS: u64 = 30 * 1000;
+
+/// Tickets kept in memory at once. A page opens one stream; a hundred concurrent
+/// tickets is already an abuse signal, so the store is hard-capped.
+pub const EVENT_TICKET_LIMIT: usize = 100;
+
 /// Is `expires_at` in the past? `0` means "no window was ever opened", which is
 /// treated the same way: a code nobody timetabled cannot be trusted.
 pub fn pairing_expired(expires_at: u64, now: u64) -> bool {
@@ -2098,30 +2378,38 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn run_completion_command(command: &str, download: &Download) {
-    let command = command.trim().to_string();
+/// Turn the configured completion hook into a pending approval. Nothing runs
+/// here — the human decides in the UI, and only the approval consumes itself.
+/// The shell is never involved: the command is tokenized into argv and exec'd
+/// directly (audit F-20 / SEC-11).
+pub fn run_completion_command(shared: &std::sync::Arc<Shared>, command: &str, download: &Download) {
+    let command = command.trim();
     if command.is_empty() {
         return;
     }
-    let download = download.clone();
-    std::thread::spawn(move || {
-        let mut process = if cfg!(target_os = "windows") {
-            let mut process = Command::new("cmd");
-            process.arg("/C").arg(&command);
-            process
-        } else {
-            let mut process = Command::new("sh");
-            process.arg("-c").arg(&command);
-            process
-        };
-        let _ = process
-            .env("GETWORT_FILE", &download.file_path)
-            .env("GETWORT_NAME", &download.file_name)
-            .env("GETWORT_DIR", &download.dir)
-            .env("GETWORT_URL", &download.url)
-            .env("GETWORT_SIZE", download.size.to_string())
-            .status();
-    });
+    let argv = match crate::shelltok::split_command_line(command) {
+        Ok(argv) => argv,
+        Err(error) => {
+            shared.log(
+                "warn",
+                format!("exec.invalid onCompleteCommand ({error}); the command was not queued"),
+            );
+            return;
+        }
+    };
+    let env = vec![
+        ("GETWORT_FILE".to_string(), download.file_path.clone()),
+        ("GETWORT_NAME".to_string(), download.file_name.clone()),
+        ("GETWORT_DIR".to_string(), download.dir.clone()),
+        ("GETWORT_URL".to_string(), download.url.clone()),
+        ("GETWORT_SIZE".to_string(), download.size.to_string()),
+    ];
+    let resource = format!("completion of {}", download.file_name);
+    if let Err(error) =
+        shared.request_exec_approval("on-complete-command", argv, env, resource)
+    {
+        shared.log("warn", format!("exec.not-queued ({error})"));
+    }
 }
 
 /// Ask the OS to power off. The caller decides *when* (empty queue only).
@@ -2141,7 +2429,10 @@ pub fn shutdown_machine() {
 /// The `reg` argv for the per-user Run key.
 ///
 /// Pure on purpose: the string is the part that can be wrong, and a test on
-/// another platform can still assert it without touching a registry.
+/// another platform can still assert it without touching a registry. Only the
+/// Windows build calls it outside tests, so it does not exist on other release
+/// targets.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn autostart_run_key_args(exe: &str, enabled: bool) -> Vec<String> {
     let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if enabled {
@@ -2222,9 +2513,12 @@ pub fn apply_autostart(enabled: bool) {
 
 pub fn open_external(path: &str) {
     #[cfg(target_os = "windows")]
+    // `explorer.exe <target>` handles both files and http(s) URLs as a single
+    // argv element. `cmd /c start` re-parsed the target as command lines, which
+    // made a path with `&` or `%` an injection vector (audit F-04).
     let candidates = vec![(
-        "cmd".to_string(),
-        vec!["/c".to_string(), "start".to_string(), "".to_string(), path.to_string()],
+        "explorer.exe".to_string(),
+        vec![path.to_string()],
     )];
     #[cfg(target_os = "macos")]
     let candidates = vec![("open".to_string(), vec![path.to_string()])];
