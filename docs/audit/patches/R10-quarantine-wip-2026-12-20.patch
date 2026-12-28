@@ -1,0 +1,88 @@
+diff --git a/engine/src/antivirus.rs b/engine/src/antivirus.rs
+index 042cc98..9ac9208 100644
+--- a/engine/src/antivirus.rs
++++ b/engine/src/antivirus.rs
+@@ -237,6 +237,70 @@ pub async fn scan(settings: &Settings, path: &Path) -> ScanVerdict {
+     })
+ }
+ 
++/// Move a *positively infected* finished file into `{data_dir}/quarantine/`.
++///
++/// Prism's rule is "nothing is deleted"; this keeps it, because moving is not
++/// deleting: the bytes are renamed (or copied and verified, then removed from
++/// the downloads folder) into a folder the app owns, with a `.json` sidecar
++/// describing what happened and where the file came from. The user can restore
++/// it or delete it themselves. A scan that could not identify the file does not
++/// reach this function at all.
++pub fn quarantine(shared: &Arc<Shared>, file_path: &str, file_name: &str, detail: &str) {
++    let source = PathBuf::from(file_path);
++    let folder = shared.data_dir.join("quarantine");
++    if let Err(error) = std::fs::create_dir_all(&folder) {
++        shared.log("warn", format!("quarantine unavailable ({error}); {} stays where it is", source.display()));
++        return;
++    }
++    let stamp = crate::util::now_ms();
++    let safe_name = Path::new(file_name)
++        .file_name()
++        .map(|name| name.to_string_lossy().to_string())
++        .unwrap_or_else(|| "file".to_string());
++    let target = folder.join(format!("{stamp}-{safe_name}"));
++
++    let write_sidecar = |target: &Path, method: &str| {
++        let sidecar = PathBuf::from(format!("{}.json", target.display()));
++        let meta = serde_json::json!({
++            "originalPath": file_path,
++            "fileName": safe_name,
++            "verdict": "infected",
++            "detail": detail,
++            "quarantinedAtMs": stamp,
++            "method": method,
++            "note": "Moved, not deleted. Restore it or remove it yourself if you disagree with the scanner.",
++        });
++        let _ = std::fs::write(&sidecar, serde_json::to_string_pretty(&meta).unwrap_or_default());
++    };
++
++    match std::fs::rename(&source, &target) {
++        Ok(()) => {
++            write_sidecar(&target, "rename");
++            shared.log("warn", format!("{safe_name} scanned as infected; quarantined to {}", target.display()));
++        }
++        Err(rename_error) => {
++            // Cross-device downloads folder: copy, verify the length, then and
++            // only then move the original out of the way.
++            match std::fs::copy(&source, &target) {
++                Ok(bytes) => {
++                    let same_len = std::fs::metadata(&target).map(|meta| meta.len() == bytes).unwrap_or(false);
++                    if same_len {
++                        let _ = std::fs::remove_file(&source);
++                        write_sidecar(&target, "copy-verified");
++                        shared.log("warn", format!("{safe_name} scanned as infected; quarantined to {}", target.display()));
++                    } else {
++                        let _ = std::fs::remove_file(&target);
++                        shared.log("warn", format!("quarantine copy of {safe_name} could not be verified; the file stays where it is ({rename_error})"));
++                    }
++                }
++                Err(copy_error) => {
++                    shared.log("warn", format!("could not quarantine {safe_name} ({copy_error}); the file stays where it is"));
++                }
++            }
++        }
++    }
++}
++
+ /// Run the hook for a finished download, detached.
+ ///
+ /// The record is updated in place when the verdict arrives, and the row is
+@@ -256,8 +320,12 @@ pub fn dispatch(shared: &Arc<Shared>, record: &Download) {
+     let shared = Arc::clone(shared);
+     let id = record.id.clone();
+     let name = record.file_name.clone();
++    let file_path = record.file_path.clone();
+     tokio::spawn(async move {
+         let verdict = scan(&settings, &path).await;
++        if let ScanVerdict::Infected { detail } = &verdict {
++            quarantine(&shared, &file_path, &name, detail);
++        }
+         shared.log(
+             if matches!(verdict, ScanVerdict::Infected { .. }) {
+                 "warn"
