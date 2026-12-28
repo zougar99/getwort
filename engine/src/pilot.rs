@@ -10,7 +10,7 @@
 //! | `verify` | SHA-256 of the finished file; compares with the download's own checksum when it had one |
 //! | `rename` | Prefixes the name (`value` is the prefix) and renames the file |
 //! | `move` | Moves the file into the folder in `value`, creating it |
-//! | `extract` | Unpacks a zip/tar/tar.gz next to the file (uses `unzip`/`tar`, best effort) |
+//! | `extract` | Unpacks a zip/tar/tar.gz next to the file (in-process, traversal-checked) |
 //! | `notify` | A toast in the UI that names the pipeline |
 //! | `command` | Requests approval to run `value` as a program with arguments (never a shell); runs only after the human approves |
 //!
@@ -330,37 +330,19 @@ fn extract(path: &Path) -> Result<PathBuf, String> {
             .unwrap_or_else(|| name.clone()),
     ));
 
-    let (program, args): (&str, Vec<String>) = if name.ends_with(".zip") {
-        (
-            "unzip",
-            vec![
-                "-o".to_string(),
-                "-q".to_string(),
-                path.to_string_lossy().to_string(),
-                "-d".to_string(),
-                folder.to_string_lossy().to_string(),
-            ],
-        )
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar.xz") || name.ends_with(".tar") {
-        (
-            "tar",
-            vec![
-                "-xf".to_string(),
-                path.to_string_lossy().to_string(),
-                "-C".to_string(),
-                folder.to_string_lossy().to_string(),
-            ],
-        )
-    } else {
+    if !(name.ends_with(".zip")
+        || name.ends_with(".tar")
+        || name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".tar.xz"))
+    {
         return Err("not a zip/tar archive, skipped".to_string());
-    };
-
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    match std::process::Command::new(program).args(&args).status() {
-        Ok(status) if status.success() => Ok(folder),
-        Ok(status) => Err(format!("{program} exited {status}")),
-        Err(error) => Err(format!("{program} is not installed ({error})")),
     }
+    // SEC-12: extraction happens inside the process with per-entry name
+    // validation and hard limits — no `unzip`/`tar` child process and nowhere
+    // to traverse out of. The extractor removes the folder on failure.
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    crate::archive::extract_into(path, &folder).map(|()| folder)
 }
 
 /// The `command` step builds an argv-vector request and stops there: nothing
@@ -597,18 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn a_real_zip_extracts_next_to_itself() {
+    fn a_fake_zip_reports_instead_of_crashing() {
         let dir = temp_dir("zip");
         let file = dir.join("bundle.zip");
         std::fs::write(&file, b"x").unwrap();
-        // Only run the real extraction when the tool is actually installed.
-        if std::process::Command::new("unzip").arg("-v").output().is_err() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-        // A fake zip: unzip will fail, which is exactly what should be reported.
+        // Not a real archive: the extractor must say so, and the destination
+        // folder must be gone again afterwards (fail closed, no litter).
         let error = extract(&file).unwrap_err();
-        assert!(error.contains("unzip exited") || error.contains("not installed"), "got: {error}");
+        assert!(!error.is_empty(), "the error should say why");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|entry| entry.unwrap().file_name() == "bundle.zip"),
+            "a failed extraction must not leave a partial folder behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
