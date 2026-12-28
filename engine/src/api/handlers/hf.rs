@@ -16,11 +16,12 @@ pub(crate) async fn hf_files(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let settings = shared.settings();
+    let hf_token = crate::secrets::get(crate::secrets::HF_TOKEN).unwrap_or_default();
     let input = query.get("input").cloned().unwrap_or_default();
     let target = crate::hf::parse(&input).map_err(ApiError::bad_request)?;
 
     let entries =
-        crate::hf::fetch_tree(&shared.client(), &target, &settings.hf_mirror, &settings.hf_token)
+        crate::hf::fetch_tree(&shared.client(), &target, &settings.hf_mirror, &hf_token)
             .await
             .map_err(ApiError::bad_request)?;
 
@@ -54,7 +55,7 @@ pub(crate) async fn hf_files(
         } else {
             settings.hf_mirror.clone()
         },
-        "gated": settings.hf_token.trim().is_empty() && entries.is_empty(),
+        "gated": hf_token.trim().is_empty() && entries.is_empty(),
         "file": file,
         "files": entries,
     })))
@@ -67,6 +68,7 @@ pub(crate) async fn hf_add(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let settings = shared.settings();
+    let hf_token = crate::secrets::get(crate::secrets::HF_TOKEN).unwrap_or_default();
     let input = body
         .get("input")
         .and_then(|value| value.as_str())
@@ -86,7 +88,7 @@ pub(crate) async fn hf_add(
 
     // The tree call gives the published hash and the real size. It is best
     // effort: a huge repository still downloads if the listing is unavailable.
-    let known = crate::hf::fetch_tree(&shared.client(), &target, &settings.hf_mirror, &settings.hf_token)
+    let known = crate::hf::fetch_tree(&shared.client(), &target, &settings.hf_mirror, &hf_token)
         .await
         .ok()
         .and_then(|entries| crate::hf::pick(&entries, &path));
@@ -115,7 +117,7 @@ pub(crate) async fn hf_add(
             connections: None,
             checksum: known.as_ref().and_then(|entry| entry.sha256.clone()),
             checksum_type: Some("sha256".to_string()),
-            headers: crate::hf::download_headers(&settings.hf_token),
+            headers: crate::hf::download_headers(&hf_token),
             start: body
                 .get("start")
                 .and_then(|value| value.as_bool())

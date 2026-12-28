@@ -1719,15 +1719,16 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     <input
                       className="input mono"
                       type="password"
-                      placeholder="hf_… (optional)"
+                      placeholder="hf_… — stored securely, re-enter to rotate"
                       autoComplete="new-password"
-                      value={settings.hfToken}
+                      value={settings.hfToken ?? ''}
                       aria-label="Hugging Face token"
                       onChange={(event) => change({ hfToken: event.target.value })}
                     />
                     <small className="hint-text">
-                      Sent only to the Hub — as a bearer header on the file listing and on the download itself. Never
-                      stored anywhere else.
+                      Sent only to the Hub — as a bearer header on the file listing and on the download itself.
+                      Stored in the OS credential store (or a 0600 secrets file on Linux), never in state.json and
+                      never shown to this page again — re-enter to rotate.
                     </small>
                   </div>
                   <div className="card-field" style={{ marginTop: 8 }}>

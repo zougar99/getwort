@@ -517,6 +517,10 @@ pub fn settings_for_client(settings: &Settings) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.remove("apiToken");
         object.remove("pairingCode");
+        // SEC-06: the HF token now lives in the backing store, never in
+        // state.json — but if a legacy install still carries one (store
+        // failure at migration), it must not cross HTTP either.
+        object.remove("hfToken");
     }
     value
 }

@@ -1534,7 +1534,24 @@ impl Shared {
             settings.done_dialog = value;
         }
         if let Some(value) = patch.get("hfToken").and_then(|value| value.as_str()) {
-            settings.hf_token = value.trim().to_string();
+            // SEC-06: the token never reaches state.json; secrets live in the
+            // backing store (OS credential store / 0600 secrets file). On store
+            // failure this falls back to plaintext persistence — loudly —
+            // because silently dropping the user's token is worse.
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                if let Err(error) = crate::secrets::delete(crate::secrets::HF_TOKEN) {
+                    log::warn!("SEC-06: the secret store refused to delete hf_token ({error})");
+                }
+            } else if let Err(error) = crate::secrets::set(crate::secrets::HF_TOKEN, trimmed) {
+                log::warn!(
+                    "SEC-06: the secret store refused to write hf_token ({error}); keeping it in state.json unprotected until the store works"
+                );
+                settings.hf_token = trimmed.to_string();
+            }
+            if trimmed.is_empty() || crate::secrets::get(crate::secrets::HF_TOKEN).as_deref() == Some(trimmed) {
+                settings.hf_token.clear();
+            }
         }
         if let Some(value) = patch.get("hfMirror").and_then(|value| value.as_str()) {
             settings.hf_mirror = value.trim().to_string();

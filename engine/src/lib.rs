@@ -21,6 +21,7 @@ pub mod hosts;
 pub mod inflate;
 pub mod job;
 pub mod manager;
+pub mod secrets;
 pub mod native;
 pub mod net;
 pub mod pilot;
@@ -174,6 +175,24 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         }
     };
     let mut settings = snapshot.settings;
+    // SEC-06: a Hugging Face token must not live in state.json — migrate it to
+    // the backing store (OS credential store on Windows, 0600 secrets file
+    // elsewhere) and blank it from the persisted document. One-way, at start.
+    let mut secret_migrated = false;
+    if !settings.hf_token.trim().is_empty() {
+        match crate::secrets::set(crate::secrets::HF_TOKEN, settings.hf_token.trim()) {
+            Ok(()) => {
+                settings.hf_token.clear();
+                secret_migrated = true;
+                log::info!("SEC-06: migrated the Hugging Face token out of state.json into the secret store");
+            }
+            Err(error) => {
+                log::warn!(
+                    "SEC-06: could not migrate the Hugging Face token into the secret store ({error}); it remains in state.json until a store becomes available"
+                );
+            }
+        }
+    }
     // A short code the browser extension can trade for the API token, so the
     // extension never has to guess whether it found *our* engine.
     if settings.pairing_code.trim().is_empty() {
@@ -256,6 +275,9 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
     if minted_token {
         shared.save();
         log::info!("auth required: minted an API token for an existing install (SEC-01 migration)");
+    }
+    if secret_migrated {
+        shared.save();
     }
 
     // Servers remember: bring back the per-host limits learned before the last

@@ -663,10 +663,17 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "getwort-archive-{tag}-{}-{}",
+            "getwort-archive-{tag}-{}-{}-{}",
             std::process::id(),
-            crate::util::now_ms()
+            nanos,
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir

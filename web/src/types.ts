@@ -158,7 +158,9 @@ export interface Settings {
   /** Where yt-dlp lives; empty means "on PATH". */
   ytDlpBin: string;
   /** Hugging Face token, for gated repositories. */
-  hfToken: string;
+  // SEC-06: never sent to the page (the backing store owns it). Absent on
+  // the wire; the Settings field starts empty and re-enters to rotate.
+  hfToken?: string;
   /** Hub base URL (`https://hf-mirror.com`…); empty means huggingface.co. */
   hfMirror: string;
   pipelines?: Pipeline[];
