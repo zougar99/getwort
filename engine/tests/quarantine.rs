@@ -64,6 +64,25 @@ fn payload(size: usize) -> Vec<u8> {
         .collect()
 }
 
+/// The engine stores the *canonical* path of the quarantined file (see
+/// quarantine_in), so the API reports the canonical spelling — which differs
+/// from the engine's `file_path` on platforms where the temp dir is a symlink
+/// (macOS /var → /private/var) or where canonicalize expands short names /
+/// verbatim prefixes (Windows). Compare against the canonical parent joined
+/// with the file name, not against the raw spelling. The file is gone from
+/// `file_path` by then, so canonicalize the parent only.
+fn canonical_string(path: &str) -> String {
+    let path = PathBuf::from(path);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name)
+            .to_string_lossy()
+            .to_string(),
+        _ => path.to_string_lossy().to_string(),
+    }
+}
+
 async fn engine(root: &PathBuf) -> getwort_engine::RunningServer {
     start_server(StartOptions {
         port: 0,
@@ -152,7 +171,14 @@ async fn quarantine_restore_delete_via_http() {
     assert_eq!(response.status().as_u16(), 200, "quarantine accepted");
     let body: serde_json::Value = response.json().await.unwrap();
     let entry_id = body["entry"]["id"].as_str().expect("entry id").to_string();
-    assert_eq!(body["entry"]["originalPath"].as_str().unwrap(), file_path);
+    // The engine stores the canonical spelling of the source path; on macOS and
+    // Windows that differs from `file_path` (see canonical_string).
+    let expected_original = canonical_string(&file_path);
+    assert_eq!(
+        body["entry"]["originalPath"].as_str().unwrap(),
+        expected_original,
+        "originalPath is the canonical spelling"
+    );
     assert!(!std::path::Path::new(&file_path).exists(), "the file is moved, not deleted");
 
     // Listed, hash intact.
@@ -193,7 +219,7 @@ async fn quarantine_restore_delete_via_http() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restore["path"].as_str().unwrap(), file_path);
+    assert_eq!(restore["path"].as_str().unwrap(), expected_original);
     assert!(std::path::Path::new(&file_path).is_file());
     let listing: serde_json::Value = client
         .get(format!("{}/api/quarantine", server.url))
