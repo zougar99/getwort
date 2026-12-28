@@ -5,6 +5,21 @@
 
 Evidence levels: **Implemented** (code exists) → **Connected** (wired into the running path) → **Tested** (automated proof) → **Runtime verified** (actually executed in the app). Nothing in the Rust engine has been compiled or executed in this stage — the engine claims are code-reading only and are marked accordingly.
 
+
+## 2026-12-20 — Stage 1 security completion addendum (supersedes the rows marked ★)
+
+Implemented, connected and **Tested** this round (scratch Rust 1.101.0, `--locked --offline`; engine+host workspace; vendor/ symlinked; counts in `STAGE1-SEC-COMPLETION-2026-12-20.md`). Evidence tiers are honest: T = automated proof, R = runtime (only web/extension), nothing invented.
+
+★ **SEC-01** (P0, F-01) — **CANDIDATE IMPLEMENTED AND TESTED; GATE HELD, DEFAULT UNCHANGED.** `authRequired` settings flag (default `false`): discovery surface open (`/api/health`, `/api/pair`, redacted `/api/settings` — F-20 baseline), everything else under `/api` requires Bearer; tickets are stream-only (`GET /api/events`) and never authorize a mutation. Token minted at start (startup migration) and on flip — an install with no token never locks out. Flip-off requires a credential. **Tested:** `tests/mandatory_auth.rs` 5/5. **F-20:** committed tripwire **PASSES** in a flipped-default throwaway build ("refused, nothing landed"), still **FAILS** in the shipped default (documented, §P7 hold). Flipping the persisted default requires the complete compatibility matrix; it does **not** pass today (11 committed tests assert open-loopback behavior — see completion report §4). Final flip: pending explicit authorization after P7 delivery.
+★ **SEC-03** (P1, F-03) — **Implemented + Tested (unit).** Exact paired-origin match in `guard.rs` (prefix fallback only while unpaired). Runtime exercise of the gate: **not done**.
+★ **SEC-04** (P1, F-04) — **Implemented + Tested (call-site audit).** `open_external` is argv-array (`explorer.exe` / `xdg-open` + fixed flags), no `cmd` re-parse anywhere in the engine. Windows/macOS runtime: **not verified**.
+★ **SEC-07** (P1, F-07/b) — **Tightened.** Tickets now accepted for `GET /api/events` only; any other route or method with a ticket is refused. Unauthenticated callers receive redacted settings (open by design, F-20 baseline). F-07b residual narrowed.
+★ **SEC-08** (P1, F-06/F-20) — **Implemented + Connected + Tested (end-to-end HTTP).** Approvals are explicit, bound `(action, resource, argv-hash)`, single-use, expiring (5 min), capped (10), in-memory (fail-closed on restart). Decided via `/api/approvals/:id/approve|deny` → 409 on replay/double-decision; concurrent decisions resolve exactly once (tested). **Desktop UI dock** renders argv/resource + approve/deny — **runtime not verified** (no Tauri runtime here; the shell was never built — vendor blocker, §6 of the completion report).
+★ **SEC-11** (P0, F-20) — **Implemented + Connected + Tested.** Zero `sh -c`/`cmd /C` with caller-influenced strings remains (all exec sites audited: argv-array). Completion/AutoPilot commands tokenize (`shelltok.rs`) and queue approvals; exec only post-approval. **F-20:** candidate PASS / shipped default FAIL (gate held, same rows as SEC-01).
+SEC-13 — **Parked to R-10, unchanged.** Quarantine WIP preserved as `docs/audit/patches/R10-quarantine-wip-2026-12-20.patch` (SHA-256 `b5696018f5c9a9620ee524573b9a69f02bda7f1cb6fc8f6913ef3d5b743a2df1`); M9 mark-only contract kept; no quarantine ships.
+
+Rows SEC-05, SEC-06, SEC-09, SEC-12, SEC-14, SEC-15, SEC-02, SEC-10: **unchanged** — see the completion report for the current WP verdicts.
+
 | ID | Sev | F-xx | Area · owner | Closure criterion | Status (evidence) |
 |---|---|---|---|---|---|
 | SEC-01 | P0 | F-01 | Engine · API auth (`api/auth.rs`) · **P7 owner** | Bearer auth required **by default** when reachable off-loopback; empty-token state cannot silently authenticate everyone | **OPEN BY GATE.** Empty-token bypass still present (`auth.rs`). Default-on is gated behind P7 migration proof — deliberately not flipped (non-negotiable gate). Issue #47 open, #53 open/blocked. Evidence: code read. |
