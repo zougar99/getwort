@@ -2,24 +2,25 @@
 # Network-enabled CI vendor setup.
 #
 # The local build environment reaches only github.com (see tools/vendor/unavailable.json),
-# so four canonical crates could not be vendored there. GitHub-hosted runners reach
-# the open internet, which lets this script do the job honestly, without weakening
-# any check:
+# which is why vendor/ is rebuilt there from pinned git sources (tools/vendor/resolve.py,
+# used by tools/vendor/vendor.sh). GitHub-hosted runners reach the open internet instead,
+# so CI does the one thing that needs no second source of truth at all:
 #
-#   1. rebuild vendor/ from the git sources pinned by Cargo.lock (resolve.py
-#      already tries the canonical GitLab sources opportunistically); only the
-#      crates absent from the cache are resolved (--missing-only) — the CI
-#      cache step saves vendor/ even when a job fails, so re-runs repair the
-#      tree incrementally instead of re-cloning everything;
-#   2. for any of the four still missing, download the canonical crates.io
-#      .crate artifacts and import them — every file is SHA-256-verified
-#      against Cargo.lock by crate-import.py (all-or-nothing; a mismatch
-#      fails the job and nothing is imported);
-#   3. run the strict verifier (no --allow-unavailable) — job fails otherwise;
-#   4. switch .cargo/config.toml to the offline vendored-sources replacement.
+#   1. for every registry crate in Cargo.lock absent from vendor/, download the
+#      canonical crates.io .crate archive and import it — crate-import.py checks
+#      the SHA-256 of every archive against Cargo.lock before extracting anything
+#      (all-or-nothing per crate) and writes .cargo-checksum.json per crate;
+#   2. run the strict verifier (no --allow-unavailable) — the job fails otherwise;
+#   3. switch .cargo/config.toml to the offline vendored-sources replacement.
 #
-# Cargo.lock is never touched. The .crate downloads themselves are printed with
-# their SHA-256 so the run log shows exactly what entered the tree.
+# Cargo.lock is never touched, and no .crate that fails the lock checksum enters
+# the tree. The vendor/ directory is cached across runs, and the cache step saves
+# it even when a job fails, so re-runs download only what is missing and verify
+# re-checks the rest of the tree file-by-file before cargo ever runs.
+#
+# This script replaces the previous git-clone-based resolve path in CI, which
+# aborted the whole vendor step whenever a single clone failed (run 52320618245:
+# 'Empty reply from server' / 'fatal: could not set core.repositoryformatversion').
 
 set -Eeuo pipefail
 
@@ -31,48 +32,44 @@ trap 'echo "CI-VENDOR-FAIL stage=${CURRENT_STAGE} line=${LINENO}"' ERR
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "== 1/4 resolve from pinned git sources (only what is missing) =="
-CURRENT_STAGE=resolve
-# --missing-only: crates already present in the cache are not re-cloned.
-# verify.py (stage 3) re-checks every file listed in .cargo-checksum.json
-# before cargo runs, so a restored tree is revalidated, not trusted.
-python3 tools/vendor/resolve.py --missing-only || echo "resolve.py could not vendor everything — importing the canonical crates.io artifacts next"
-
-echo "== 2/4 import the canonical crates.io .crate files (if missing) =="
+echo "== 1/3 import every registry crate missing from vendor/ (canonical crates.io .crate) =="
 CURRENT_STAGE=download
 mkdir -p build-out/vendor-drop
+rm -f build-out/vendor-drop/*.crate 2>/dev/null || true
 MISSING="$(python3 - <<'PY'
-import json, os
+import os, re
 missing = []
-for e in json.load(open('tools/vendor/unavailable.json')):
-    if not os.path.isdir(f"vendor/{e['name']}-{e['version']}"):
-        missing.append(f"{e['name']} {e['version']}")
+lock = open('Cargo.lock').read()
+for m in re.finditer(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"\nsource = "registry\+[^"]*"', lock):
+    name, version = m.group(1), m.group(2)
+    if not os.path.isdir(f"vendor/{name}-{version}"):
+        missing.append(f"{name} {version}")
 print('\n'.join(missing))
 PY
 )"
 if [ -n "$MISSING" ]; then
-  echo "$MISSING" | while read -r name version; do
+  count=$(echo "$MISSING" | wc -l)
+  echo "$count lock crate(s) missing; downloading the canonical .crate archives:"
+  # tr -d '\r': Python prints CRLF on Windows runners, which broke the URLs.
+  echo "$MISSING" | tr -d '\r' | while read -r name version; do
     CURRENT_STAGE="download:${name}"
     url="https://static.crates.io/crates/${name}/${name}-${version}.crate"
-    echo "downloading $url"
-    curl -fL --retry 5 --retry-delay 2 --retry-all-errors \
-      -w 'HTTP %{http_code} for %{url_effective}\n' \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -sS \
+      -w "HTTP %{http_code}  " \
       -o "build-out/vendor-drop/${name}-${version}.crate" "$url"
-    sha256sum "build-out/vendor-drop/${name}-${version}.crate"
+    printf '%s\n' "${name}-${version}.crate"
   done
-  echo "expected checksums (from Cargo.lock via unavailable.json):"
-  cat tools/vendor/unavailable.json
   CURRENT_STAGE=import
   python3 tools/vendor/crate-import.py build-out/vendor-drop
 else
-  echo "the four canonical crates resolved from git sources — nothing to import"
+  echo "nothing missing — every lock crate is already vendored"
 fi
 
-echo "== 3/4 strict verification (no allow-unavailable) =="
+echo "== 2/3 strict verification (no allow-unavailable) =="
 CURRENT_STAGE=verify
 python3 tools/vendor/verify.py
 
-echo "== 4/4 offline source replacement =="
+echo "== 3/3 offline source replacement =="
 CURRENT_STAGE=install
 tools/vendor/vendor.sh install
 echo "CI-VENDOR-OK"

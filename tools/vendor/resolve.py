@@ -845,7 +845,15 @@ if __name__ == '__main__':
     # history-dive clones are not safe to run concurrently on a shared cache:
     # resolve sequential-capable history repos in one worker first
     with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(resolve_one, items))
+        def _safe_resolve(item):
+            try:
+                return resolve_one(item)
+            except Exception as e:
+                # One crate's failure must not abort the whole resolve: the crate
+                # becomes a FAIL entry, everything else keeps going, and the summary
+                # at the end names exactly what did not make it.
+                return (item[0], item[1], None, None, 0, f'FAIL: {type(e).__name__}: {e}')
+        results = list(pool.map(_safe_resolve, items))
     # ring: create the empty .git marker required by its build.rs local-hacking path
     ring_dir = os.path.join(VENDOR_DIR, 'ring-0.17.14')
     if os.path.isdir(ring_dir):
