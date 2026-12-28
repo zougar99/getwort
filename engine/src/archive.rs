@@ -37,7 +37,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::inflate::{gunzip, inflate, Crc32};
 
@@ -122,41 +122,6 @@ fn safe_components(name: &str) -> Result<SafePath, String> {
     Ok(parts)
 }
 
-fn join_under(folder: &Path, parts: &SafePath) -> PathBuf {
-    let mut out = folder.to_path_buf();
-    for part in parts {
-        out.push(part);
-    }
-    out
-}
-
-/// Verify the fully formed path cannot escape `folder` — a defense in depth on
-/// top of `safe_components`, for the day someone adds a name form we did not
-/// foresee.
-fn guard_inside(folder: &Path, target: &Path) -> Result<(), String> {
-    if !target.starts_with(folder) {
-        return Err(format!(
-            "archive member resolved outside the destination ({target:?})"
-        ));
-    }
-    Ok(())
-}
-
-fn create_parent_dir(target: &Path, canonical_folder: &Path) -> Result<(), String> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("cannot create {parent:?}: {error}"))?;
-        let canonical = parent
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve {parent:?}: {error}"))?;
-        if !canonical.starts_with(canonical_folder) {
-            return Err(format!(
-                "archive member parent escapes the destination ({parent:?})"
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn unique_case_insensitive(set: &mut HashSet<String>, candidate: &SafePath) -> Result<(), String> {
     let joined = candidate.join("/").to_lowercase();
     if set.contains(&joined) {
@@ -198,14 +163,18 @@ pub fn extract_with_limits(
     let canonical_folder = folder
         .canonicalize()
         .map_err(|error| format!("cannot resolve the destination {folder:?}: {error}"))?;
+    // SEC-05: every extraction write goes through an fd-rooted handle (Linux
+    // openat2 RESOLVE_BENEATH|NO_SYMLINKS) — see engine/src/fsx.rs. Other
+    // platforms keep the create_parent_dir + create_new semantics.
+    let extraction = crate::fsx::ExtractionRoot::open(&canonical_folder)?;
 
     let result = if name.ends_with(".zip") {
-        extract_zip(path, folder, &canonical_folder, limits)
+        extract_zip(path, &extraction, limits)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let raw = fs::read(path).map_err(|error| format!("cannot read {path:?}: {error}"))?;
         let tar = gunzip(&raw, limits.max_total_bytes.max(1))
             .map_err(|error| format!("gzip decoding failed: {error}"))?;
-        extract_tar_bytes(&tar, folder, &canonical_folder, limits)
+        extract_tar_bytes(&tar, &extraction, limits)
     } else if name.ends_with(".tar.xz") {
         Err("tar.xz is not supported by this build (no xz decoder); use .tar or .zip".to_string())
     } else if name.ends_with(".tar") {
@@ -222,7 +191,7 @@ pub fn extract_with_limits(
             ));
         }
         let raw = fs::read(path).map_err(|error| format!("cannot read {path:?}: {error}"))?;
-        extract_tar_bytes(&raw, folder, &canonical_folder, limits)
+        extract_tar_bytes(&raw, &extraction, limits)
     } else {
         Err("not a zip/tar archive".to_string())
     };
@@ -256,8 +225,7 @@ fn le_u16(bytes: &[u8]) -> u16 {
 
 fn extract_zip(
     path: &Path,
-    folder: &Path,
-    canonical_folder: &Path,
+    extraction: &crate::fsx::ExtractionRoot,
     limits: &ExtractLimits,
 ) -> Result<(), String> {
     let mut file = File::open(path).map_err(|error| format!("cannot open {path:?}: {error}"))?;
@@ -401,10 +369,7 @@ fn extract_zip(
         unique_case_insensitive(&mut seen, &parts)?;
 
         if is_dir {
-            let dir_target = join_under(folder, &parts);
-            guard_inside(canonical_folder, &dir_target)?;
-            fs::create_dir_all(&dir_target)
-                .map_err(|error| format!("cannot create {dir_target:?}: {error}"))?;
+            extraction.create_member_dir(&parts)?;
             continue;
         }
 
@@ -476,16 +441,9 @@ fn extract_zip(
             return Err(format!("zip entry {name:?} fails its CRC-32 check"));
         }
 
-        let target = join_under(folder, &parts);
-        create_parent_dir(&target, canonical_folder)?;
-        guard_inside(canonical_folder, &target)?;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|error| format!("cannot create {target:?} (exists already?): {error}"))?;
+        let mut out = extraction.create_member_file(&parts)?;
         out.write_all(&decoded)
-            .map_err(|error| format!("cannot write {target:?}: {error}"))?;
+            .map_err(|error| format!("cannot write archive member: {error}"))?;
     }
 
     Ok(())
@@ -555,8 +513,7 @@ fn tar_name(block: &[u8; 512]) -> Result<String, String> {
 
 fn extract_tar_bytes(
     bytes: &[u8],
-    folder: &Path,
-    canonical_folder: &Path,
+    extraction: &crate::fsx::ExtractionRoot,
     limits: &ExtractLimits,
 ) -> Result<(), String> {
     let mut cursor = 0usize;
@@ -659,10 +616,7 @@ fn extract_tar_bytes(
         unique_case_insensitive(&mut seen, &parts)?;
 
         if is_dir {
-            let dir_target = join_under(folder, &parts);
-            guard_inside(canonical_folder, &dir_target)?;
-            fs::create_dir_all(&dir_target)
-                .map_err(|error| format!("cannot create {dir_target:?}: {error}"))?;
+            extraction.create_member_dir(&parts)?;
             continue;
         }
 
@@ -682,16 +636,9 @@ fn extract_tar_bytes(
             ));
         }
 
-        let target = join_under(folder, &parts);
-        create_parent_dir(&target, canonical_folder)?;
-        guard_inside(canonical_folder, &target)?;
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|error| format!("cannot create {target:?} (exists already?): {error}"))?;
+        let mut out = extraction.create_member_file(&parts)?;
         out.write_all(data)
-            .map_err(|error| format!("cannot write {target:?}: {error}"))?;
+            .map_err(|error| format!("cannot write archive member: {error}"))?;
     }
 
     Ok(())
@@ -700,6 +647,7 @@ fn extract_tar_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -858,7 +806,8 @@ mod tests {
         let target = dir.join("out");
         std::fs::create_dir_all(&target).unwrap();
         let canonical = target.canonicalize().unwrap();
-        match extract_tar_bytes(data, &target, &canonical, limits) {
+        let extraction = crate::fsx::ExtractionRoot::open(&canonical).unwrap();
+        match extract_tar_bytes(data, &extraction, limits) {
             Ok(()) => Ok(target),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -993,6 +942,38 @@ mod tests {
         );
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_inside_the_destination_is_never_followed() {
+        use std::os::unix::fs as unix_fs;
+        let outside = temp_dir("outside");
+        let archive = build_zip(&[ZipEntry {
+            name: "doorway/sentinel.txt",
+            data: b"planted",
+            method: 0,
+            unix_mode: 0,
+        }]);
+        let source = std::env::temp_dir().join(format!(
+            "getwort-archive-doorway-{}-{}.zip",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::write(&source, &archive).unwrap();
+        let dest = temp_dir("doorway");
+        unix_fs::symlink(&outside, dest.join("doorway")).unwrap();
+        // The destination contains a symlink (not ours to remove): the empty-
+        // preflight rejects it outright before any member is processed.
+        let result = extract_into(&source, &dest);
+        assert!(result.is_err());
+        assert!(
+            !outside.join("sentinel.txt").exists(),
+            "nothing may be written through a symlink inside the destination"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

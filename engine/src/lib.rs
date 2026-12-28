@@ -16,6 +16,7 @@ pub mod config;
 pub mod desktop;
 pub mod dash;
 pub mod dna;
+pub mod fsx;
 pub mod history;
 pub mod hosts;
 pub mod inflate;
