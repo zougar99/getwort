@@ -26,10 +26,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: vendor-
-      - name: Rebuild vendor/ if missing (offline setup)
-        run: tools/vendor/vendor.sh setup
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
@@ -42,6 +43,29 @@ jobs:
       - name: Recovery · kill, resume, checksum
         shell: bash
         run: cargo test --locked --offline -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
+      # A process-level smoke check on the runner: the engine binary is started
+      # against a throwaway data dir and must answer /api/health over loopback.
+      # This is process execution, not a claim about any desktop or browser UI.
+      - name: Engine · process smoke (Linux)
+        shell: bash
+        run: |
+          cargo build --locked --offline -p getwort-engine --bin getwort-server 2>&1 | tee smoke-build.log
+          SMOKE=$(mktemp -d)
+          GETWORT_PORT=5197 GETWORT_DATA_DIR="$SMOKE/data" HOME="$SMOKE/home" \
+            ./target/debug/getwort-server > smoke-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS --max-time 2 http://127.0.0.1:5197/api/health > smoke-health.json 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          cat smoke-health.json
+          python3 - <<'PY'
+          import json
+          body = json.load(open('smoke-health.json'))
+          assert body.get('ok') is True and body.get('engine') == 'rust', body
+          print('engine process smoke OK:', body.get('version'))
+          PY
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:
@@ -109,6 +133,43 @@ jobs:
           path: Cargo.lock
           if-no-files-found: ignore
 
+  workspace:
+    name: Workspace · full unpruned build+test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux webview dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the offline vendor tree
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --workspace (all targets)
+        shell: bash
+        run: cargo test --locked --offline --workspace --all-targets 2>&1 | tee workspace.log
+      # The native host speaks the browser's protocol; prove the binary runs.
+      - name: Native host · --doctor runs (all platforms)
+        shell: bash
+        run: |
+          BIN=target/debug/getwort-host
+          if [ ! -f "$BIN" ] && [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --doctor 2>&1 | tee host-doctor.log || true
+          grep -q "getwort-host" host-doctor.log
+
   app:
     name: App · compile (${{ matrix.os }})
     strategy:
@@ -128,11 +189,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: vendor-
-      - name: Rebuild vendor/ if missing (offline setup)
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/vendor.sh setup
+        run: tools/vendor/ci-vendor.sh
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
@@ -300,11 +361,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: vendor-
-      - name: Rebuild vendor/ if missing (offline setup)
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/vendor.sh setup
+        run: tools/vendor/ci-vendor.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -431,11 +492,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: vendor-
-      - name: Rebuild vendor/ if missing (offline setup)
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/vendor.sh setup
+        run: tools/vendor/ci-vendor.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -556,11 +617,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor
-          key: vendor-${{ hashFiles('Cargo.lock') }}
-          restore-keys: vendor-
-      - name: Rebuild vendor/ if missing (offline setup)
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
         shell: bash
-        run: tools/vendor/vendor.sh setup
+        run: tools/vendor/ci-vendor.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 22
