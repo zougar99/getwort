@@ -363,8 +363,33 @@ mod tests {
 
     #[test]
     fn inside_a_root_and_its_subdirs_is_allowed() {
-        let roots = roots(&["/srv/downloads"]);
-        for candidate in ["/srv/downloads", "/srv/downloads/a/b", "/srv/downloads/./a", "/srv/downloads/a/../b"] {
+        // The confinement compares against platform-absolute paths: on Windows
+        // `/srv/downloads` has a root but no drive prefix, so it is not absolute
+        // there and is refused by design (the tests for those candidates live in
+        // `outside_a_root_is_denied...`). This test needs the platform's own
+        // absolute-path spelling of the same layout.
+        #[cfg(not(windows))]
+        let (root, candidates) = (
+            "/srv/downloads",
+            [
+                "/srv/downloads",
+                "/srv/downloads/a/b",
+                "/srv/downloads/./a",
+                "/srv/downloads/a/../b",
+            ],
+        );
+        #[cfg(windows)]
+        let (root, candidates) = (
+            r"C:\srv\downloads",
+            [
+                r"C:\srv\downloads",
+                r"C:\srv\downloads\a\b",
+                r"C:\srv\downloads\.\a",
+                r"C:\srv\downloads\a\..\b",
+            ],
+        );
+        let roots = roots(&[root]);
+        for candidate in candidates {
             let verdict = Policy::decide(
                 Action::RetargetDir,
                 &ctx(Principal::User, Some(Path::new(candidate)), &roots),
