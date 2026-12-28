@@ -42,15 +42,32 @@ if not crates:
 
 results = []
 failures = 0
-for fname in crates:
-    base = fname[: -len('.crate')]
-    # crate names may contain '-'; versions are always x.y.z[-...]; split at the LAST '-'
+BASE_LOOKUP = {f"{name}-{version}": (name, version) for name, version in LOCK_CKSUM}
+
+def _split_name_version(base):
+    """Split <name>-<version> against the packages the lock actually pins.
+
+    A blind regex cannot split this unambiguously when the version carries
+    semver build metadata ('toml-1.2.3+spec-1.1.0' — is the version
+    '1.2.3+spec-1.1.0' or '1.1.0'?), so ask the lock: the file must match
+    <name>-<version> exactly for a package the lock pins.
+    """
+    hit = BASE_LOOKUP.get(base)
+    if hit:
+        return hit
+    # not a lock package: keep the old heuristic so the error can name it
     m = re.match(r'^(?P<name>.+)-(?P<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$', base)
     if not m:
+        return None, None
+    return m.group('name'), m.group('version')
+
+for fname in crates:
+    base = fname[: -len('.crate')]
+    name, version = _split_name_version(base)
+    if name is None:
         print(f"FAIL {fname} :: filename is not <name>-<version>.crate", file=sys.stderr)
         failures += 1
         continue
-    name, version = m.group('name'), m.group('version')
     path = os.path.join(DROP_DIR, fname)
     got = hashlib.sha256(open(path, 'rb').read()).hexdigest()
     want = LOCK_CKSUM.get((name, version))
