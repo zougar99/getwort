@@ -83,6 +83,7 @@ jobs:
           PY
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -203,6 +204,7 @@ jobs:
           key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -222,6 +224,7 @@ jobs:
         run: cargo test --locked --offline --workspace --all-targets 2>&1 | tee workspace.log
       - name: Publish the workspace failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -339,6 +342,7 @@ jobs:
         run: git diff --exit-code --stat -- web/dist
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -394,6 +398,7 @@ jobs:
           if-no-files-found: error
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -487,6 +492,7 @@ jobs:
           key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -647,6 +653,7 @@ jobs:
           key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -801,6 +808,7 @@ jobs:
           key: vendor2-${{ hashFiles('Cargo.lock') }}
       - name: Publish the vendor failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
