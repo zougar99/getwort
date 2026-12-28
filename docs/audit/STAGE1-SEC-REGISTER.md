@@ -1,10 +1,21 @@
 # SEC-01 … SEC-15 — Stage 1 Updated Register
 
-**Stage 1 of the GetWort Security Foundation program** · Baseline `3776ed3` · Re-verified 2026-12-27 · **This addendum: 2026-12-20, HEAD `487d37a`**
+**Stage 1 of the GetWort Security Foundation program** · Baseline `3776ed3` · Re-verified 2026-12-27 · Round-4 addendum added 2026-12-28 (HEAD `ac42f42`, HEAD includes `3605472`) — see `RUNTIME-EVIDENCE-2026-12-28-r4.md`
 **Companion docs:** `STAGE1-RECONCILIATION.md` (SEC↔F map and rationale), `STAGE1-ACCEPTANCE-MATRIX.md` (WP proof), `GETWORT-COMPLETE-AUDIT.md` (source of F-xx), `STAGE1-SEC-COMPLETION-2026-12-20.md` (round detail).
 
 Evidence levels: **Implemented** (code exists) → **Connected** (wired into the running path) → **Tested** (automated proof) → **Runtime verified** (actually executed in the app). Nothing in the Rust engine has been compiled or executed in this stage — the engine claims are code-reading only and are marked accordingly.
 
+
+## 2026-12-28 — Round 4 addendum (HEAD `ac42f42`)
+
+Full detail: `RUNTIME-EVIDENCE-2026-12-28-r4.md`. **Stage 1 is still NOT ACCEPTED.** Every claim below was executed this round against the real `getwort-server` binary (loopback, scratch `HOME`/`DATA_DIR`); nothing is claimed for Tauri, browsers, macOS, Windows, or D-Bus.
+
+★ **SEC-05 (round 4) — extraction writes are now fd-rooted on Linux.** `engine/src/fsx.rs` (`ExtractionRoot`): destination fd opened once (`O_RDONLY|O_DIRECTORY|O_CLOEXEC`); every member path resolved fd-relative via `openat2` (`RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS`); directories created with `mkdirat` + reopen (kernel refuses `O_CREAT|O_DIRECTORY`); files with `O_EXCL`. Symlink/reparse escape via extraction is closed on Linux and covered by adversarial tests. **Unverified, not claimed:** Windows junctions/reparse (canonicalize-parent semantics only), macOS APFS. **Non-extraction residuals unchanged:** `open_path` folder branch, native-install thread, destination-replacement outside the empty-preflight, check-time confinement for the non-fd paths. Gate disarmed by default; armed gate 403/200 verified live (B2: hash/browse/space outside roots → 403, inside → 200).
+★ **SEC-08 (round 4) — approval flow executed end-to-end on the real binary.** Pipeline command step queued an approval; `deny` → 200, replay → 409, **denied argv never executed**; second run `approve` → **bound argv executed** (marker file appeared); native-install queued → denied → then **approved for real** → manifests written. Desktop dock UI remains unverified (no Tauri build).
+★ **SEC-12 (round 4) — archive members are created fd-relative under `ExtractionRoot`** (no path walk outside the root fd at open time). Zip+tar routed through it; symlink doorway test green; 272 lib both configurations.
+★ **SEC-01 (round 4) — fresh default and candidate posture verified live.** Fresh install: `/api/health` answers with `tokenRequired:false` (F-20 baseline intact). Candidate (`authRequired:true`): unauthenticated `/api/approvals`/`/api/downloads` → 401; Bearer works; token minted at flip (0600). **Flip-off leaves the engine locked while a token exists** (fail-safe; re-open requires explicit `apiToken:""`). Default still `false`; flip NOT authorized; F-20 candidate PASS / shipped default FAIL stands.
+★ **NEW FINDING — A6 bypass via startup self-heal (fixed in `ac42f42`).** `native::ensure()` created browser manifests at every engine start (never approved), pointing at the server binary, plus a Windows registry path missing the `HKCU\` hive. Fixed: repair-only (never creates), `host_binary()`, registry refresh gated on an existing installation, 2 new unit tests. **Untested on Windows/browsers.**
+★ **SEC-06 / SEC-13 / SEC-15 / SEC-09-picker / SEC-14 / WP1 flip / WP5 runtime — unchanged.** No OS secret backend executed; quarantine still parked (Option A); Issue #56 open; web suites stale (round-3: 48/0 smoke, 15/0 ipc).
 
 ## 2026-12-20 — Stage 1 security completion addendum (supersedes the rows marked ★)
 
