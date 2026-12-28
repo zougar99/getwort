@@ -894,7 +894,9 @@ jobs:
           "queued: $($created | ConvertTo-Json -Compress)" | Tee-Object -FilePath download.log -Append
 
           $file = Join-Path $tmp 'out\payload.bin'
-          for ($i = 0; $i -lt 240; $i++) {
+          # 4 MiB over loopback should finish in seconds; the extra headroom only
+          # matters on a runner so loaded that even the transfer is starved.
+          for ($i = 0; $i -lt 600; $i++) {
             if (Test-Path $file) {
               if ((Get-Item $file).Length -eq $bytes.Length) { break }
             }
@@ -965,6 +967,21 @@ jobs:
               Add-Content -Path evidence.md -Value ('**' + $file + '**')
               Add-Content -Path evidence.md -Value ('```')
               Get-Content $file | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          # The proof this job works lives in the engine's own log: the download.log
+          # above ends at "queued:" when the wait loop times out, which hides whether
+          # the engine errored, crashed, or is merely slow. The engine writes to
+          # $RUNNER_TEMP\gw (not the workspace), so include those tails too.
+          $gw = Join-Path $env:RUNNER_TEMP 'gw'
+          foreach ($name in 'engine.log','engine.err','engine2.log') {
+            $path = Join-Path $gw $name
+            if (Test-Path $path) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $name + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $path -Tail 120 | Add-Content -Path evidence.md
               Add-Content -Path evidence.md -Value ('```')
             }
           }
