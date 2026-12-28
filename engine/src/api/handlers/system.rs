@@ -363,7 +363,9 @@ pub(crate) async fn native_uninstall(
 }
 
 /// Repair the browser integration from the app: rewrite the manifests this
-/// machine has, fix their id list, and on Windows write the registry keys.
+/// machine *already has* so their path and id list match this build, and on
+/// Windows refresh the registry keys alongside them. Never creates a
+/// registration — that is the Approvals dock's job (A6) or the host CLI's.
 pub(crate) async fn native_repair() -> Result<Json<Value>, ApiError> {
     let done = crate::native::ensure();
     Ok(Json(json!({ "repaired": done })))

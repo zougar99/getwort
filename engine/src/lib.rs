@@ -159,7 +159,8 @@ pub struct RunningServer {
 pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
     // The browser integration repairs itself: a manifest that points at an old
     // path, or that lists an id this build no longer uses, is rewritten before
-    // anything else happens. It cannot fail the startup — see `native::ensure`.
+    // anything else happens — but nothing is *created* here; registering the
+    // host is the user's decision (A6). It cannot fail the startup.
     for line in native::ensure() {
         log::info!("native host: {line}");
     }

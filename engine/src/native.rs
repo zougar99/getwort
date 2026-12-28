@@ -646,13 +646,22 @@ fn firefox_manifest(binary: &Path, gecko_ids: &[String]) -> String {
 
 /// Directories Chrome-likes look in, per platform, plus Firefox's own.
 fn manifest_targets(binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    manifest_targets_in(&home, binary, chrome_id, gecko_id)
+}
+
+/// The same list, with the platform's home directory supplied. Split out so
+/// the startup repair can be tested without touching the real one.
+fn manifest_targets_in(home: &Path, binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
     let chrome = chrome_manifest(binary, chrome_id.unwrap_or(GECKO_ID));
     let firefox = firefox_manifest(binary, &firefox_ids(gecko_id));
     let mut out = Vec::new();
 
+    #[cfg(target_os = "windows")]
+    let _ = home;
+
     #[cfg(target_os = "linux")]
     {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         for browser in [
             ".config/google-chrome",
             ".config/chromium",
@@ -848,39 +857,54 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
 ///   somewhere else;
 /// * the **list of ids**, when the extension's gecko id changes between builds.
 ///
-/// So this rewrites every manifest this machine already has (and writes the
-/// ones it is missing), always with every id this build answers to, and on
-/// Windows also fixes the registry keys — including the Mozilla one, which
-/// Firefox alone needs and which was missing.
+/// So this rewrites every manifest this machine already has, always with every
+/// id this build answers to, and on Windows also fixes the registry keys — but
+/// it never **creates** a registration: registering a host is the user's
+/// decision (A6), made through the Approvals dock or the host CLI.
 ///
 /// Best effort by design: it runs at startup and must never stop the app from
-/// starting. What it did is returned so `--doctor` and the UI can show it.
+/// starting. What it rewrote is returned so the UI can show it.
 pub fn ensure() -> Vec<String> {
-    let mut done = Vec::new();
-    let Ok(binary) = exe_path() else {
-        return done;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    // No host binary means no correct path to write: say so, write nothing.
+    let Some(binary) = host_binary() else {
+        log::info!("native host: nothing repaired — getwort-host binary not found");
+        return Vec::new();
     };
-    for manifest in manifest_targets(&binary, Some(CHROME_ID), GECKO_ID) {
-        let wanted = manifest.content.clone();
-        let current = std::fs::read_to_string(&manifest.path).ok();
-        if current.as_deref() == Some(wanted.as_str()) {
+    ensure_in(&home, &binary)
+}
+
+/// Repair only, and only what is already there.
+///
+/// This runs at every startup (`lib.rs`) and behind the *Repair* button, so it
+/// must never be a way to register a host without the user deciding: an
+/// approval-less write path here would walk straight through A6. It rewrites a
+/// manifest **that already exists** (its path, id list or both go stale after
+/// an update) and it never creates one — registering is a user decision made
+/// through the Approvals dock (A6) or `getwort-host --install-native-host`.
+fn ensure_in(home: &Path, binary: &Path) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut had_existing = false;
+    for manifest in manifest_targets_in(home, binary, Some(CHROME_ID), GECKO_ID) {
+        let Ok(current) = std::fs::read_to_string(&manifest.path) else {
+            // Not installed on this machine — say nothing, write nothing (A6).
+            continue;
+        };
+        had_existing = true;
+        if current == manifest.content {
             continue;
         }
-        if let Some(parent) = manifest.path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                continue;
-            }
-        }
-        if std::fs::write(&manifest.path, wanted.as_bytes()).is_ok() {
-            done.push(format!(
-                "{} {}",
-                if current.is_some() { "repaired" } else { "wrote" },
-                manifest.path.to_string_lossy()
-            ));
+        if std::fs::write(&manifest.path, manifest.content.as_bytes()).is_ok() {
+            done.push(format!("repaired {}", manifest.path.to_string_lossy()));
         }
     }
     #[cfg(target_os = "windows")]
     {
+        if !had_existing {
+            // The registry is the other half of registration; it is only
+            // refreshed together with an installation that already exists.
+            return done;
+        }
         let manifest = crate::config::data_dir().join(format!("{HOST_NAME}.json"));
         for key in [
             "Software\\Google\\Chrome\\NativeMessagingHosts",
@@ -891,7 +915,7 @@ pub fn ensure() -> Vec<String> {
             let status = std::process::Command::new("reg")
                 .args([
                     "add",
-                    &format!("{key}\\{HOST_NAME}"),
+                    &format!("HKCU\\{key}\\{HOST_NAME}"),
                     "/ve",
                     "/t",
                     "REG_SZ",
@@ -908,6 +932,8 @@ pub fn ensure() -> Vec<String> {
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = had_existing;
     done
 }
 
@@ -1290,5 +1316,75 @@ mod host_binary_tests {
         assert_eq!(report.removed, vec![present.to_string_lossy().to_string()]);
         assert!(report.failed.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn scratch_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "getwort-ensure-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    // A6: a startup hook or the repair button must never be a way to
+    // register a browser host the user did not ask for.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ensure_never_creates_a_manifest_where_none_existed() {
+        let home = scratch_home("create");
+        let fake_host = home.join("getwort-host");
+        std::fs::write(&fake_host, b"host").unwrap();
+
+        let done = ensure_in(&home, &fake_host);
+        assert!(done.is_empty(), "repair must report nothing on a fresh machine");
+        for manifest in manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID) {
+            assert!(!manifest.path.exists(), "repair must not create {}", manifest.path.display());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ensure_repairs_only_the_existing_manifest_and_points_at_this_builds_host() {
+        let home = scratch_home("repair");
+        let fake_host = home.join("elsewhere").join("getwort-host");
+        std::fs::create_dir_all(fake_host.parent().unwrap()).unwrap();
+        std::fs::write(&fake_host, b"host").unwrap();
+
+        let targets = manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID);
+        let chrome = targets
+            .iter()
+            .find(|manifest| manifest.content.contains("allowed_origins"))
+            .expect("a chromium-shaped manifest target exists on this platform")
+            .path
+            .clone();
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chrome,
+            r#"{"name":"com.getwort.host","path":"/old/getwort-host","type":"stdio","allowed_origins":["chrome-extension://old/"]}"#,
+        )
+        .unwrap();
+
+        let done = ensure_in(&home, &fake_host);
+        assert_eq!(done.len(), 1, "exactly the stale manifest is repaired: {done:?}");
+        let repaired = std::fs::read_to_string(&chrome).unwrap();
+        assert!(repaired.contains(&fake_host.to_string_lossy().to_string()));
+        assert!(repaired.contains(CHROME_ID));
+        // The firefox-shaped target was never created.
+        for manifest in manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID) {
+            if manifest.content.contains("allowed_extensions") {
+                assert!(!manifest.path.exists());
+            }
+        }
+
+        // Second run is a no-op: repair does not churn an already-correct file.
+        assert!(ensure_in(&home, &fake_host).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
