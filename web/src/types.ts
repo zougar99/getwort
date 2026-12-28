@@ -443,6 +443,20 @@ export interface ToastAction {
   run: () => void;
 }
 
+/** SEC-08 — a one-shot consent the engine is waiting on. */
+export interface Approval {
+  id: string;
+  action: 'exec' | string;
+  argv: string[];
+  argvDisplay: string;
+  argvHash: string;
+  resource: string;
+  source: string;
+  env: Record<string, string>;
+  createdMs: number;
+  expiresMs: number;
+}
+
 export type ServerEvent =
   | {
       type: 'hello';
@@ -451,8 +465,12 @@ export type ServerEvent =
       /** Credential facts; the values themselves never travel over HTTP. */
       security?: SecuritySummary;
       system: SystemInfo;
+      /** Pending approvals at page-load; the stream carries the deltas. */
+      approvals?: Approval[];
     }
   | { type: 'download'; download: Download; reason?: string }
   | { type: 'removed'; id: string }
   | { type: 'settings'; settings: Settings; security?: SecuritySummary }
-  | { type: 'toast'; level: 'info' | 'success' | 'error'; message: string };
+  | { type: 'toast'; level: 'info' | 'success' | 'error'; message: string }
+  | { type: 'awaiting_approval'; approval: Approval }
+  | { type: 'approval_resolved'; id: string; outcome: 'started' | 'denied' | 'refused' | string };

@@ -10,7 +10,7 @@ const STEP_KINDS: { kind: PipelineStep['kind']; label: string; hint: string }[] 
   { kind: 'move', label: 'Move', hint: 'Folder to move it into (created if missing)' },
   { kind: 'extract', label: 'Extract', hint: 'Unpack a zip/tar next to the file' },
   { kind: 'notify', label: 'Notify', hint: 'Toast in the app (this text, or the file name)' },
-  { kind: 'command', label: 'Command', hint: 'sh -c / cmd /C with $GETWORT_FILE' },
+  { kind: 'command', label: 'Command', hint: 'Program + arguments (never a shell); runs only after you approve it' },
 ];
 
 const newId = () => `pl-${Math.random().toString(36).slice(2, 8)}`;

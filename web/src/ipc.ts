@@ -12,11 +12,12 @@
  * goes through `invoke` instead and the shell adds the token in process, so a
  * *request* never carries a credential the page could leak.
  *
- * What is still HTTP, and still needs the injected token: the event stream
- * (`EventSource` cannot send a header, so it appends `?token=`). Moving that means
- * the shell forwarding engine events as Tauri events, which is the next step and
- * is written down in `docs/architecture/DESKTOP-BRIDGE.md` rather than implied by
- * this file. Nothing here claims the token is gone from the document yet.
+ * The event stream is HTTP in a plain browser, but it no longer carries the API
+ * token either: the page asks the engine for a single-use, 30-second ticket
+ * (`POST /api/events/ticket`) and appends that to `/api/events`. The desktop
+ * remains stricter still — the shell reads the stream in process and re-emits
+ * frames as Tauri events, so no URL the document can read ever holds a
+ * credential. `docs/architecture/DESKTOP-BRIDGE.md` records the design.
  *
  * **Dormant unless the shell says so.** The flag is the shell's, not the bundle's:
  * a bundle whose Rust side has no `api_request` command keeps using HTTP, because

@@ -2,14 +2,15 @@
  * The live interface, over whichever transport this page has.
  *
  * The engine pushes everything that changes on `/api/events`, as Server-Sent
- * Events. A page that opens that stream itself needs the token in the query string
- * — `EventSource` cannot send a header — so the *desktop* stopped doing it that
- * way: the shell reads the stream in process and re-emits every frame as a Tauri
- * event (`getwort-event`), and this module listens for that instead. The token is
+ * Events. A page that opens that stream itself asks the engine for a short-lived,
+ * single-use ticket first (`POST /api/events/ticket`) and passes only that in the
+ * URL — the API token never rides in a URL. The *desktop* goes further: the
+ * shell reads the stream in process and re-emits every frame as a Tauri event
+ * (`getwort-event`), and this module listens for that instead. The token is
  * then needed by nothing in the document.
  *
  * A browser tab, the Vite dev server and the smoke tests have no Tauri global, and
- * keep the `EventSource` path with the token a paired browser holds. Both paths
+ * keep the `EventSource` path with the ticket the engine issues. Both paths
  * hand the caller the same thing: the raw JSON of one frame.
  *
  * Status differs by transport and the difference is honest: over IPC the stream is
@@ -58,19 +59,32 @@ export function subscribeEvents(
   let unwatch: (() => void) | null = null;
   let source: EventSource | null = null;
 
-  /** The browser path: the engine's own stream, with the token a browser holds. */
+  /** The browser path: the engine's own stream, opened with a single-use ticket. */
   const startOverSse = () => {
     if (closed) return;
-    source = new EventSource(eventsUrl());
-    source.onopen = () => {
-      if (!closed) onStatus(true);
-    };
-    source.onmessage = (message) => {
-      if (!closed) onEvent(String(message.data ?? ''));
-    };
-    source.onerror = () => {
-      if (!closed) onStatus(false);
-    };
+    void (async () => {
+      let url: string;
+      try {
+        url = await eventsUrl();
+      } catch (error) {
+        // A paired browser that cannot get a ticket is not told a token-shaped
+        // lie: it is told the stream is unavailable, which is the truth.
+        console.warn('[getwort] could not open the event stream:', error);
+        if (!closed) onStatus(false);
+        return;
+      }
+      if (closed) return;
+      source = new EventSource(url);
+      source.onopen = () => {
+        if (!closed) onStatus(true);
+      };
+      source.onmessage = (message) => {
+        if (!closed) onEvent(String(message.data ?? ''));
+      };
+      source.onerror = () => {
+        if (!closed) onStatus(false);
+      };
+    })();
   };
 
   const listen = listenFn();

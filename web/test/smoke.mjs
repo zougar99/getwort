@@ -118,6 +118,7 @@ const nativeStatus = {
 };
 
 const routes = {
+  '/api/events/ticket': { ticket: 'fixture-ticket', expires_ms: 30000 },
   '/api/state': state,
   '/api/settings': { settings, system: state.system },
   '/api/stats': { stats: state.stats, history: [], uptime: 60 },
@@ -185,9 +186,11 @@ window.IntersectionObserver = class {
     return [];
   }
 };
+window.__eventSourceUrls = [];
 window.EventSource = class {
   constructor(url) {
     this.url = url;
+    window.__eventSourceUrls.push(String(url));
     this.readyState = 0;
     setTimeout(() => {
       this.readyState = 1;
@@ -602,6 +605,22 @@ ok('a row can still be selected with its checkbox', bulkCount() === '1 selected'
 press('Escape');
 await sleep(150);
 ok('and Escape clears that selection too', !bulkCount(), `bulk bar still says "${bulkCount()}"`);
+
+// The token must never ride in a URL. The page asks the engine for a short-lived,
+// single-use ticket first; the EventSource sees only that.
+ok(
+  'the event stream opens with a single-use ticket, never the API token',
+  window.__eventSourceUrls.length > 0 &&
+    window.__eventSourceUrls.every(
+      (url) => url.includes('/api/events?ticket=fixture-ticket') && !url.includes('token='),
+    ),
+  `EventSource URLs: ${JSON.stringify(window.__eventSourceUrls)}`,
+);
+ok(
+  'the page asked the engine for an event ticket before opening the stream',
+  requests.includes('/api/events/ticket'),
+  `requested: ${JSON.stringify([...new Set(requests)])}`,
+);
 
 if (errors.length) {
   console.log('\nconsole errors and rejections:');

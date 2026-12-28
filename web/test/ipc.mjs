@@ -98,6 +98,7 @@ const routes = {
     },
     stats: { active: 1, queued: 0, currentSpeed: 2048, totalDownloaded: 0, lifetimeBytes: 0 },
   },
+  '/api/events/ticket': { ticket: 'fixture-ticket', expires_ms: 30000 },
   '/api/settings': { settings },
   '/api/stats': { stats: {}, history: [], uptime: 60 },
   '/api/native': { host: 'com.getwort.host', installed: [], problems: [] },
@@ -341,6 +342,12 @@ ok(
   'a shell that throws leaves the page on the engine\'s own stream',
   second.sources.length > 0,
   'the page never opened an EventSource after the shell failed',
+);
+ok(
+  'the stream opened over HTTP carries only a single-use ticket',
+  second.sources.length > 0 &&
+    second.sources.every((url) => url.includes('/api/events?ticket=fixture-ticket') && !url.includes('token=')),
+  `EventSource URLs: ${second.sources.join(', ')}`,
 );
 ok(
   'the fallback asked once, not once per request',

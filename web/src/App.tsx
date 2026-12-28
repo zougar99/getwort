@@ -15,6 +15,7 @@ import { FinishedPage } from './components/FinishedPage';
 import { MissionControl } from './components/MissionControl';
 import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
+import { ApprovalsDock } from './components/ApprovalsDock';
 import { Toasts } from './components/Toasts';
 import { hasSyntax, matchDownload, parseQuery } from './search';
 import { isRtl, resolveLang, useT } from './i18n';
@@ -662,6 +663,7 @@ export default function App() {
 
       {paletteOpen ? <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} /> : null}
 
+      <ApprovalsDock />
       <Toasts />
     </>
   );

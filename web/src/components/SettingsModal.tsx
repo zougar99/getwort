@@ -1686,8 +1686,9 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       }}
                     />
                     <small className="hint-text">
-                      Runs through <code>sh -c</code> (<code>cmd /C</code> on Windows) with GETWORT_FILE, GETWORT_NAME,
-                      GETWORT_DIR, GETWORT_URL and GETWORT_SIZE in the environment.
+                      Runs as a program with arguments — never through a shell — and only after you approve it,
+                      once per run. GETWORT_FILE, GETWORT_NAME, GETWORT_DIR, GETWORT_URL and GETWORT_SIZE are in
+                      the environment.
                     </small>
                   </div>
                 </div>

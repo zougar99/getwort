@@ -1,6 +1,7 @@
 import { engineBase, isDesktopShell } from './desktop';
 import { ipcRequest, ipcUsable, noteIpcFailure, type IpcMethod } from './ipc';
 import type {
+  Approval,
   DailyReport,
   Download,
   HistoryReport,
@@ -82,6 +83,17 @@ function authHeaders(): Record<string, string> {
 }
 
 /**
+ * The one shell attempt currently outstanding, if any.
+ *
+ * Concurrent callers arriving while a shell request is in flight wait for its
+ * verdict instead of racing their own invoke at a shell that may be dead — a
+ * failing shell is invoked exactly once, and everyone behind the probe lands on
+ * HTTP. On a healthy shell the wait is only as long as the first round-trip, and
+ * the waiting callers still go through the shell themselves afterwards.
+ */
+let shellProbe: Promise<void> | null = null;
+
+/**
  * Where a request goes: through the shell when it advertises the command, and over
  * loopback HTTP otherwise.
  *
@@ -94,9 +106,23 @@ function authHeaders(): Record<string, string> {
  */
 async function send(path: string, init?: RequestInit) {
   if (ipcUsable()) {
+    if (shellProbe) {
+      // Let the in-flight probe settle first: if the shell fails it, the
+      // latch flips before we choose where this request goes.
+      await shellProbe;
+    }
+  }
+  if (ipcUsable()) {
     const method = (init?.method ?? 'GET').toUpperCase() as IpcMethod;
     const body = typeof init?.body === 'string' ? init.body : undefined;
-    const reply = await ipcRequest(method, path, body);
+    const attempt = ipcRequest(method, path, body);
+    const marker = attempt.then(
+      () => undefined,
+      () => undefined,
+    );
+    shellProbe = marker;
+    const reply = await attempt;
+    if (shellProbe === marker) shellProbe = null;
     // Status 0 is the shell's own failure (it vanished, or the command threw).
     // Any other status is the engine's answer and is returned as it stands, so a
     // 401 stays a 401 and keeps the error the user should read.
@@ -384,6 +410,18 @@ export const api = {
   pipelines: () =>
     request<{ pipelines: Pipeline[]; templates: PipelineTemplate[] }>('/api/pipelines'),
 
+  approvals: () => request<{ approvals: Approval[] }>('/api/approvals'),
+
+  approveApproval: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/approvals/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    }),
+
+  denyApproval: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/approvals/${encodeURIComponent(id)}/deny`, {
+      method: 'POST',
+    }),
+
   savePipelines: (pipelines: Pipeline[]) =>
     request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
       method: 'PATCH',
@@ -434,13 +472,23 @@ export const api = {
     }),
 };
 
-/** EventSource cannot set headers, so the token rides in the query string. */
-export function eventsUrl(): string {
-  // EventSource cannot set a header, so the token rides in the query. Same order
-  // as every other request: the shell's token, then the one a browser was given.
-  const token = currentToken();
+/**
+ * The live stream's URL, obtained the only way that is safe to put in a browser URL.
+ *
+ * `EventSource` cannot set a header, and the API token must never ride in a URL —
+ * URLs end up in proxy logs, browser history and crash dumps. So the engine issues
+ * a short-lived, single-use ticket for exactly this stream: 30 seconds, one use,
+ * bound to nothing else. A leaked ticket is spent or expired by the time it is
+ * read; a leaked API token is the engine.
+ */
+export async function eventsUrl(): Promise<string> {
+  const { ticket } = await request<{ ticket: string }>('/api/events/ticket', {
+    method: 'POST',
+    body: '{}',
+  });
+  if (!ticket) {
+    throw new Error('The engine did not issue an event ticket; live updates are unavailable.');
+  }
   const base = engineBase();
-  return token
-    ? `${base}/api/events?token=${encodeURIComponent(token)}`
-    : `${base}/api/events`;
+  return `${base}/api/events?ticket=${encodeURIComponent(ticket)}`;
 }

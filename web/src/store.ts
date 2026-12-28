@@ -5,6 +5,7 @@ import { configureSounds, playCue } from './sound';
 import { formatBytes, formatDuration, formatSpeed } from './format';
 import { appIsInBackground, notifyDesktop } from './notify';
 import type {
+  Approval,
   Download,
   SecuritySummary,
   ServerEvent,
@@ -24,6 +25,8 @@ export interface AppState {
   capture: Download | null;
   /** The file that just landed: drives the "Download complete" dialog. */
   done: Download | null;
+  /** SEC-08: actions waiting for the user's one-shot consent. */
+  approvals: Approval[];
 }
 
 let state: AppState = {
@@ -35,6 +38,7 @@ let state: AppState = {
   toasts: [],
   capture: null,
   done: null,
+  approvals: [],
 };
 
 const listeners = new Set<() => void>();
@@ -187,6 +191,8 @@ function applyEvent(event: ServerEvent): void {
         ready: true,
         // A capture that arrived while the window was closed is still pending.
         capture: state.capture ?? pendingCapture(helloDownloads),
+        // ...and so is a decision waiting on the user.
+        approvals: event.approvals ?? [],
       });
       break;
     case 'download': {
@@ -244,6 +250,18 @@ function applyEvent(event: ServerEvent): void {
     case 'toast':
       pushToast(event.message, event.level);
       break;
+    case 'awaiting_approval': {
+      const approval = event.approval;
+      const known = state.approvals.some((entry) => entry.id === approval.id);
+      if (!known) {
+        set({ approvals: [...state.approvals, approval] });
+        pushToast('An action is waiting for your approval', 'info');
+      }
+      break;
+    }
+    case 'approval_resolved':
+      set({ approvals: state.approvals.filter((entry) => entry.id !== event.id) });
+      break;
     default:
       break;
   }
@@ -283,6 +301,13 @@ export function connect(): () => void {
     },
     (connected) => set({ connected }),
   );
+
+  // The hello frame carries the pending approvals, but the frame may postdate
+  // a request made while the window was closed — sync explicitly.
+  void api
+    .approvals()
+    .then((result) => set({ approvals: result.approvals }))
+    .catch(() => undefined);
 
   // System stats (free disk) are not part of the event stream.
   const statsTimer = window.setInterval(async () => {
@@ -534,5 +559,19 @@ export const actions = {
       const result = await api.updateSettings(patch);
       set({ settings: result.settings, system: result.system ?? state.system });
       return result.settings;
+    }),
+
+  /** SEC-08 — the human said yes to exactly one pending action. */
+  approveApproval: (id: string) =>
+    guard(async () => {
+      await api.approveApproval(id);
+      set({ approvals: state.approvals.filter((entry) => entry.id !== id) });
+    }),
+
+  /** SEC-08 — the human said no. The grant is consumed; nothing runs. */
+  denyApproval: (id: string) =>
+    guard(async () => {
+      await api.denyApproval(id);
+      set({ approvals: state.approvals.filter((entry) => entry.id !== id) });
     }),
 };
