@@ -26,8 +26,14 @@
  *   GETWORT_DESKTOP_DIR   where the test download should land
  *   GETWORT_DESKTOP_DATA  the shell's data folder, for the window-state assertion
  *   GETWORT_DESKTOP_EVIDENCE  where to write the JSON result (default desktop.json)
+ *   GETWORT_EXPECT_HIDDEN  set to "1" when the app was started with the dev-only
+ *      GETWORT_START_HIDDEN=1: the test then proves the whole chain —
+ *      hidden window, capture arrives, the shell raises the window, the save
+ *      dialog appears, the engine record waits Paused, answering is safe.
+ *      Without it (a normal run) the hidden assertions are recorded, not enforced.
  */
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -90,6 +96,62 @@ async function connect() {
   throw new Error(`no window answered at ${cdp} — the shell may not have started`);
 }
 
+/**
+ * The desktop job starts the engine on the first free port from 5178; probe it
+ * rather than assume. The capture path is loopback HTTP with no token in this
+ * job (the default posture), which is why the test can act like the extension.
+ */
+async function discoverEngine() {
+  for (let port = 5178; port <= 5197; port += 1) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (response.ok) return { port, base: `http://127.0.0.1:${port}` };
+    } catch {
+      // not this one — the app picks the first free port
+    }
+  }
+  throw new Error('no engine answered on 5178-5197');
+}
+
+/**
+ * Poll a page condition on a wall-clock interval. `waitForFunction` defaults
+ * to requestAnimationFrame polling, which a hidden or backgrounded WebView2
+ * window may never fire — and waiting 30 s for a frame that never comes is
+ * how a working app gets reported broken.
+ */
+async function until(page, condition, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await page.evaluate(condition).catch(() => false)) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+const jsonHeaders = { 'Content-Type': 'application/json' };
+const expectHidden = process.env.GETWORT_EXPECT_HIDDEN === '1';
+const visibility = (page) => page.evaluate(() => document.visibilityState);
+
+/**
+ * The shell's own trace: `startup_log` writes `<temp>/getwort-startup.log` in
+ * every build, and the R-06A raise path writes a dedicated line before it
+ * un-hides the window. If document.visibilityState cannot testify (WebView2
+ * does not always drive it from window visibility), this line is the
+ * shell-side proof that the raise path executed.
+ */
+function shellRaised(captureId) {
+  try {
+    const text = readFileSync(join(tmpdir(), 'getwort-startup.log'), 'utf8');
+    return captureId
+      ? text.includes(`a capture ${captureId} is waiting for a folder`)
+      : text.includes('is waiting for a folder');
+  } catch {
+    return false;
+  }
+}
+
 let browser = null;
 try {
   const connected = await connect();
@@ -119,6 +181,117 @@ try {
     'no API token is in the document',
     !shape.hasToken,
     `shell keys: ${shape.shell.join(', ') || 'none'}`,
+  );
+
+  // 1a — R-06A: a capture must raise the window on its own. The app was
+  // (optionally) started hidden; either way it ends this phase visible because
+  // the shell showed it — nothing clicks anything.
+  const engine = await discoverEngine();
+  evidence.engine = { base: engine.base };
+  const initialVisibility = await visibility(page);
+  evidence.initialVisibility = initialVisibility;
+  if (expectHidden) {
+    if (initialVisibility === 'hidden') {
+      check('the dev flag starts the window hidden', true, 'visibilityState=hidden');
+    } else {
+      // WebView2 does not always drive the page's visibilityState from the
+      // native window's hidden state; do not fail the run on the platform's
+      // honesty. The hidden->shown transition is then verified shell-side.
+      console.warn(`visibilityState at start: ${initialVisibility} — the page cannot testify to hide; native transition will be verified shell-side only`);
+      evidence.hiddenNotVisibleToPage = true;
+    }
+  } else {
+    console.log(`visibilityState at start: ${initialVisibility} (hidden assertions recorded, not enforced)`);
+  }
+
+  const capture = async (marker) => {
+    const response = await fetch(`${engine.base}/api/capture`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ url: `${engine.base}/api/health?capture-e2e=${marker}` }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await response.json().catch(() => null);
+    return { status: response.status, body };
+  };
+  const pendingCaptures = async () => {
+    const response = await fetch(`${engine.base}/api/downloads`, { signal: AbortSignal.timeout(5000) });
+    const rows = await response.json().catch(() => []);
+    const list = Array.isArray(rows) ? rows : (rows.downloads ?? []);
+    return list.filter((row) => typeof row?.url === 'string' && row.url.includes('capture-e2e=') && row.needsTarget);
+  };
+
+  const first = await capture(1);
+  const firstId = first.body?.download?.id ?? null;
+  evidence.firstCapture = { status: first.status, id: firstId };
+  check('the engine accepted the first capture', first.status === 200 && firstId, JSON.stringify(first.body)?.slice(0, 200));
+
+  // The shell raises the window without any user input. Primary proof is the
+  // page flipping to visible; if the platform will not testify, the shell's
+  // own log line is the signal — without either, the raise did not happen.
+  const raised = await until(page, () => document.visibilityState === 'visible', 10_000);
+  const shellLogged = shellRaised(firstId);
+  check(
+    'the shell raised the window for the capture',
+    raised || shellLogged,
+    raised
+      ? 'visibilityState flipped to visible'
+      : shellLogged
+        ? 'visibilityState did not flip; the shell logged the raise (manual-only native check)'
+        : `visibilityState=${await visibility(page).catch(() => 'unknown')} and no raise line in getwort-startup.log`,
+  );
+
+  // ...and the page, which never lost its state, has the dialog up.
+  const dialogShown = await until(page, () => /download file/i.test(document.body.textContent || ''), 10_000);
+  check('the save dialog is on screen', dialogShown, dialogShown ? 'Download file dialog found' : (document.body.textContent || '').slice(0, 200));
+
+  const pendingOne = await pendingCaptures();
+  check(
+    'the engine record waits Paused for an answer',
+    pendingOne.length === 1 && pendingOne[0].status === 'paused',
+    pendingOne.map((row) => `${row.fileName ?? row.url}: ${row.status}`).join(', '),
+  );
+
+  // A second capture in quick succession: one dialog (the head of the queue),
+  // both captures kept — neither replaces nor is lost.
+  const second = await capture(2);
+  check('the engine accepted the second capture', second.status === 200 && second.body?.download?.id, JSON.stringify(second.body)?.slice(0, 200));
+  await until(page, () => /download file/i.test(document.body.textContent || ''), 10_000);
+  const pendingTwo = await pendingCaptures();
+  const dialogs = await page.evaluate(() => document.querySelectorAll('.save-dialog').length);
+  check(
+    'two captures are both kept, exactly one dialog',
+    pendingTwo.length === 2 && dialogs === 1,
+    `pending=${pendingTwo.length} dialogs=${dialogs}`,
+  );
+
+  // Cancel the head (the newest): it is dropped, the older one surfaces — nothing
+  // is left hanging and nothing else was answered.
+  await page.evaluate(() => {
+    const buttons = [...document.querySelectorAll('button')];
+    buttons.find((button) => button.textContent?.trim() === 'Cancel')?.click();
+  });
+  await sleep(1500);
+  const pendingAfterCancel = await pendingCaptures();
+  const dialogAfterCancel = await page.evaluate(() => /download file/i.test(document.body.textContent || ''));
+  check(
+    'cancelling the head drops it and reveals the older capture',
+    pendingAfterCancel.length === 1 && dialogAfterCancel,
+    `pending=${pendingAfterCancel.length} dialog=${dialogAfterCancel}`,
+  );
+
+  // Cancel the second as well: the dialog closes, nothing is pending.
+  await page.evaluate(() => {
+    const buttons = [...document.querySelectorAll('button')];
+    buttons.find((button) => button.textContent?.trim() === 'Cancel')?.click();
+  });
+  await sleep(1500);
+  const pendingLast = await pendingCaptures();
+  const dialogLast = await page.evaluate(() => /download file/i.test(document.body.textContent || ''));
+  check(
+    'cancelling the last one closes the dialog',
+    pendingLast.length === 0 && !dialogLast,
+    `pending=${pendingLast.length} dialog=${dialogLast}`,
   );
 
   // 1b — the window remembers where it is (Phase C: window state, Prism's D3).

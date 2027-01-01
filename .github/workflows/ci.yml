@@ -693,6 +693,12 @@ jobs:
           # this job had a window, an engine and no DevTools endpoint.
           GETWORT_WEBVIEW2_ARGS: '--remote-debugging-port=9222 --remote-allow-origins=*'
           WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222 --remote-allow-origins=*'
+          # R-06A: start with the window hidden so the e2e can prove the whole
+          # chain — hidden, capture arrives, the shell raises the window by
+          # itself, the save dialog appears, the engine waits Paused. Dev-only;
+          # never shipped in a build. (Scope decision A2/D from the R-06A review.)
+          GETWORT_START_HIDDEN: '1'
+          GETWORT_EXPECT_HIDDEN: '1'
         run: |
           $ErrorActionPreference = 'Continue'
           $data = Join-Path $env:RUNNER_TEMP 'getwort-desktop-data'

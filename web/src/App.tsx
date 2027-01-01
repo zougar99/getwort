@@ -50,7 +50,7 @@ function computeStats(downloads: Download[]): Stats {
 }
 
 export default function App() {
-  const { downloads, settings, system, connected, ready, capture, done } = useApp();
+  const { downloads, settings, system, connected, ready, captures, done } = useApp();
 
   // The clipboard watcher lives and dies with the setting. The browser only
   // lets a focused page read the clipboard, so this runs while the window is in
@@ -60,7 +60,7 @@ export default function App() {
     return startClipboardWatch((url) => {
       // One dialog at a time: a second link arriving mid-answer would replace
       // the question the user is already looking at.
-      if (getState().capture) return;
+      if (getState().captures.length > 0) return;
       void actions.addFromClipboard(url);
     });
   }, [settings?.clipboardWatch]);
@@ -639,8 +639,16 @@ export default function App() {
         <AddDownloadModal settings={settings} initialText={addText} onClose={() => setAddOpen(false)} />
       ) : null}
 
-      {capture && settings ? (
-        <SaveDialog download={capture} onClose={() => actions.dismissCapture(capture.id)} />
+      {/* One dialog at a time, but the queue is real: answering the head
+          surfaces the next still-waiting capture — nothing is replaced or
+          dropped. `key` forces a remount so a different id never shows stale
+          name/dir state from the previous dialog. */}
+      {captures.length > 0 && settings ? (
+        <SaveDialog
+          key={captures[0]!.id}
+          download={captures[0]!}
+          onClose={() => actions.dismissCapture(captures[0]!.id)}
+        />
       ) : null}
 
       {done && settings && settings.doneDialog !== false ? (

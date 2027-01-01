@@ -298,6 +298,61 @@ where
     Ok(())
 }
 
+/// The id of a capture waiting for an answer — `Some(id)` only when `frame`
+/// is a `download` event whose record still wants a target, else `None`.
+///
+/// This is the shell's cue to raise the window: it is deliberately narrower
+/// than anything else the engine emits. A progress tick, a completion, a
+/// probe re-announce for a row that already has a folder — none of them
+/// carry `needsTarget: true`, and none of them may raise a window the user
+/// is not expecting.
+pub fn capture_waiting_id(frame: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(frame).ok()?;
+    if value.get("type")?.as_str()? != "download" {
+        return None;
+    }
+    let download = value.get("download")?;
+    if !download.get("needsTarget")?.as_bool()? {
+        return None;
+    }
+    download
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+        .filter(|id| !id.is_empty())
+}
+
+/// The id of a capture that no longer wants an answer — `Some(id)` when a
+/// `download` frame reports `needsTarget: false` (the user answered "now" or
+/// "later"), or when a `removed` frame names the row (it was deleted), else
+/// `None`.
+///
+/// The shell pairs this with `capture_waiting_id` to know when to clear the
+/// "a download is waiting" signal: answering flips the flag on the row, and a
+/// removal drops the row entirely — either way the question is over.
+pub fn capture_resolved_id(frame: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(frame).ok()?;
+    match value.get("type")?.as_str()? {
+        "download" => {
+            let download = value.get("download")?;
+            if download.get("needsTarget")?.as_bool()? {
+                return None;
+            }
+            download
+                .get("id")?
+                .as_str()
+                .map(str::to_string)
+                .filter(|id| !id.is_empty())
+        }
+        "removed" => value
+            .get("id")?
+            .as_str()
+            .map(str::to_string)
+            .filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
 /// The `data:` lines of one SSE frame, joined with newlines.
 ///
 /// `None` for a frame that carries no data: the engine opens the stream with a
@@ -849,6 +904,50 @@ mod tests {
             .expect_err("a 401 is not a stream");
         assert!(error.contains("401"), "{error}");
         server.abort();
+    }
+
+    fn download_frame(needs_target: bool, id: &str) -> String {
+        serde_json::json!({
+            "type": "download",
+            "reason": if needs_target { "target" } else { "probe" },
+            "download": {
+                "id": id,
+                "url": "http://127.0.0.1:1/file.bin",
+                "fileName": "file.bin",
+                "needsTarget": needs_target,
+                "status": "paused",
+                "createdAt": 1_700_000_000_000u64,
+                "size": 0u64,
+                "downloaded": 0u64,
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_capture_waiting_for_a_folder_is_the_only_frame_that_raises_the_window() {
+        // The exact shape capture_download produces: Paused, needsTarget, id.
+        assert_eq!(capture_waiting_id(&download_frame(true, "abc-1")).as_deref(), Some("abc-1"));
+        // The probe's re-announce does not ask again.
+        assert_eq!(capture_waiting_id(&download_frame(false, "abc-1")), None);
+        // Neither does any other event type, nor garbage on the wire.
+        assert_eq!(capture_waiting_id(r#"{"type":"settings","settings":{}}"#), None);
+        assert_eq!(capture_waiting_id(r#"{"type":"download"}"#), None);
+        assert_eq!(capture_waiting_id("not json at all"), None);
+        assert_eq!(capture_waiting_id(""), None);
+        // An empty id is not a target the shell can show once per.
+        assert_eq!(capture_waiting_id(&download_frame(true, "")), None);
+    }
+
+    #[test]
+    fn a_capture_that_got_an_answer_is_the_only_frame_that_clears_the_signal() {
+        assert_eq!(capture_resolved_id(&download_frame(false, "abc-1")).as_deref(), Some("abc-1"));
+        assert_eq!(capture_resolved_id(&download_frame(true, "abc-1")), None);
+        // Deleting the row ("Cancel" in the dialog) answers it too.
+        assert_eq!(capture_resolved_id(r#"{"type":"removed","id":"abc-1"}"#).as_deref(), Some("abc-1"));
+        assert_eq!(capture_resolved_id(r#"{"type":"removed"}"#), None);
+        assert_eq!(capture_resolved_id(r#"{"type":"approvals"}"#), None);
+        assert_eq!(capture_resolved_id("not json"), None);
     }
 
     #[test]

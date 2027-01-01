@@ -21,8 +21,13 @@ export interface AppState {
   connected: boolean;
   ready: boolean;
   toasts: Toast[];
-  /** A captured link waiting for "where do you want it?": drives the save dialog. */
-  capture: Download | null;
+  /**
+   * Links captured and waiting for "where do you want it?" — one independent
+   * id each, newest first. The save dialog shows the head of this list; every
+   * entry stays until it is answered or dismissed, so answering one never
+   * swallows another.
+   */
+  captures: Download[];
   /** The file that just landed: drives the "Download complete" dialog. */
   done: Download | null;
   /** SEC-08: actions waiting for the user's one-shot consent. */
@@ -36,7 +41,7 @@ let state: AppState = {
   connected: false,
   ready: false,
   toasts: [],
-  capture: null,
+  captures: [],
   done: null,
   approvals: [],
 };
@@ -45,9 +50,9 @@ const listeners = new Set<() => void>();
 /** Captures the user closed by hand: reopening the window must not re-ask. */
 const ignoredCaptures = new Set<string>();
 
-/** The first download still waiting for "where?" — for a fresh page load. */
-function pendingCapture(downloads: Download[]): Download | null {
-  return downloads.find((download) => download.needsTarget && !ignoredCaptures.has(download.id)) ?? null;
+/** Every download still waiting for "where?", newest first — fresh loads included. */
+function pendingCaptures(downloads: Download[]): Download[] {
+  return downloads.filter((download) => download.needsTarget && !ignoredCaptures.has(download.id));
 }
 let stream: EventStream | null = null;
 let toastCounter = 0;
@@ -189,8 +194,8 @@ function applyEvent(event: ServerEvent): void {
         system: event.system,
         connected: true,
         ready: true,
-        // A capture that arrived while the window was closed is still pending.
-        capture: state.capture ?? pendingCapture(helloDownloads),
+        // Captures that arrived while the window was closed are still pending — all of them.
+        captures: pendingCaptures(helloDownloads),
         // ...and so is a decision waiting on the user.
         approvals: event.approvals ?? [],
       });
@@ -205,15 +210,10 @@ function applyEvent(event: ServerEvent): void {
       // The queue drained: one cue (and one summary) for the whole batch.
       const drained = finished && before > 0 && runningCount(state.downloads) === 0;
 
-      // A capture that still needs a folder opens the save dialog. The row is
-      // already in the queue (Paused) so closing the app loses nothing.
-      if (event.download.needsTarget) {
-        // The probe keeps re-announcing the capture; a dialog the user closed
-        // stays closed until they ask for it again.
-        if (!ignoredCaptures.has(event.download.id)) set({ capture: event.download });
-      } else if (state.capture?.id === event.download.id) {
-        set({ capture: null });
-      }
+      // Captures always reflect the queue: the row is already in it (Paused),
+      // the probe re-announcing changes nothing, and answering or dismissing
+      // one capture reveals the next still-waiting row instead of deleting it.
+      set({ captures: pendingCaptures(state.downloads) });
 
       if (finished) {
         runFiles += 1;
@@ -276,7 +276,7 @@ export async function refresh(): Promise<void> {
       settings: snapshot.settings,
       system: snapshot.system,
       ready: true,
-      capture: state.capture ?? pendingCapture(loaded),
+      captures: pendingCaptures(loaded),
     });
   } catch (err) {
     pushToast((err as Error).message, 'error');
@@ -352,7 +352,8 @@ export const actions = {
   addFromClipboard: (url: string) =>
     guard(async () => {
       const result = await api.capture({ url });
-      set({ capture: result.download });
+      upsert(result.download);
+      set({ captures: pendingCaptures(state.downloads) });
       return result;
     }),
 
@@ -405,8 +406,8 @@ export const actions = {
     guard(async () => {
       const result = await api.target(id, payload);
       ignoredCaptures.delete(id);
-      set({ capture: null });
       upsert(result.download);
+      set({ captures: pendingCaptures(state.downloads) });
       pushToast(
         payload.start === false
           ? `Queued ${result.download.fileName} — paused`
@@ -419,20 +420,21 @@ export const actions = {
   /** "Cancel" in the save dialog: the row was only a question, drop it. */
   cancelCapture: (id: string) =>
     guard(async () => {
-      set({ capture: null });
       await api.remove(id);
-      set({ downloads: state.downloads.filter((download) => download.id !== id) });
+      const next = state.downloads.filter((download) => download.id !== id);
+      set({ downloads: next, captures: pendingCaptures(next) });
     }),
 
   /** Reopen the save dialog for a capture whose window was already closed. */
   askTarget: (download: Download) => {
     ignoredCaptures.delete(download.id);
-    set({ capture: download });
+    upsert(download);
+    set({ captures: pendingCaptures(state.downloads) });
   },
 
   dismissCapture: (id?: string) => {
     if (id) ignoredCaptures.add(id);
-    set({ capture: null });
+    set({ captures: pendingCaptures(state.downloads) });
   },
 
   dismissDone: () => set({ done: null }),

@@ -230,6 +230,57 @@ fn portable_data_dir() -> Option<PathBuf> {
     None
 }
 
+/// The attention signal's bookkeeping (R-06A).
+///
+/// Two halves, fed only by engine frames: `shown` bounds the raise to one per
+/// capture id (the probe re-announces the same row, and a re-announce must
+/// not raise the window again), `pending` tracks which captures still want
+/// an answer, which is what the tray tooltip tells the truth about.
+#[derive(Default)]
+struct CaptureWatch {
+    shown: std::collections::HashSet<String>,
+    pending: std::collections::HashSet<String>,
+}
+
+impl CaptureWatch {
+    /// Returns `true` exactly once per capture id: the first frame that
+    /// carries it. An id that was already raised, even by an earlier run of
+    /// this process, is not raised again.
+    fn record_waiting(&mut self, id: &str) -> bool {
+        if self.shown.len() >= 256 {
+            self.shown.clear();
+        }
+        let first = self.shown.insert(id.to_string());
+        if first {
+            self.pending.insert(id.to_string());
+        }
+        first
+    }
+
+    /// The row got an answer ("now" / "later"): drop it from pending, and
+    /// report `true` only when the last pending capture resolved — the moment
+    /// the tooltip goes back to neutral.
+    fn record_resolved(&mut self, id: &str) -> bool {
+        let removed = self.pending.remove(id);
+        removed && self.pending.is_empty()
+    }
+}
+
+const TRAY_NEUTRAL: &str = "GetWort — download manager";
+const TRAY_WAITING: &str = "GetWort — a download is waiting for you";
+
+/// The tray is the surface that is always visible. When the OS will not give
+/// the page focus, the tooltip is the signal that something needs an answer.
+/// Best effort only: a failure here breaks nothing.
+fn set_tray_attention(app: &tauri::AppHandle, waiting: bool) {
+    if let Some(tray) = app.tray_by_id("getwort-tray") {
+        let tooltip = if waiting { TRAY_WAITING } else { TRAY_NEUTRAL };
+        if let Err(error) = tray.set_tooltip(Some(tooltip)) {
+            startup_log(&format!("could not set the tray tooltip: {error}"));
+        }
+    }
+}
+
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -360,6 +411,15 @@ fn main() {
             // Where the window was last time — or a centred default on a first run.
             restore_window(&main_window, &window_dir);
 
+            // R-06A (dev flag, never in a build anyone ships): start with the
+            // window hidden so the desktop end-to-end can prove that a capture
+            // brings it back. The window is created, then hidden — the e2e
+            // asserts on `document.visibilityState` before and after.
+            if std::env::var("GETWORT_START_HIDDEN").map(|value| value == "1").unwrap_or(false) {
+                startup_log("GETWORT_START_HIDDEN=1: the window starts hidden");
+                let _ = main_window.hide();
+            }
+
             // ------------------------------------------------- close to tray
             // Closing the window hides it; the engine keeps downloading and the
             // tray (or the mini widget) brings it back. Quit lives in the tray.
@@ -482,11 +542,32 @@ fn main() {
     let relay_handle = app.handle().clone();
     let relay_origin = url.clone();
     let relay_token = shared.settings().api_token;
+    // R-06A: the page has the save dialog, but only the shell can un-hide the
+    // window. A capture waiting for "where do you want it?" raises the window
+    // once per id — focus is best-effort, the tooltip is the fallback signal,
+    // and neither depends on the webview running JavaScript.
+    let capture_watch = std::sync::Arc::new(std::sync::Mutex::new(CaptureWatch::default()));
     tauri::async_runtime::spawn(async move {
         loop {
             let emitter = relay_handle.clone();
+            let watch = capture_watch.clone();
             let outcome =
-                getwort_engine::desktop::relay_events(&relay_origin, &relay_token, |payload| {
+                getwort_engine::desktop::relay_events(&relay_origin, &relay_token, move |payload| {
+                    if let Some(id) = getwort_engine::desktop::capture_waiting_id(payload) {
+                        let first = watch.lock().map(|mut state| state.record_waiting(&id)).unwrap_or(false);
+                        if first {
+                            startup_log(&format!(
+                                "a capture {id} is waiting for a folder; showing the window"
+                            ));
+                            show_main(&emitter);
+                            set_tray_attention(&emitter, true);
+                        }
+                    } else if let Some(id) = getwort_engine::desktop::capture_resolved_id(payload) {
+                        let cleared = watch.lock().map(|mut state| state.record_resolved(&id)).unwrap_or(false);
+                        if cleared {
+                            set_tray_attention(&emitter, false);
+                        }
+                    }
                     let _ = emitter.emit(EVENT_CHANNEL, payload.to_string());
                 })
                 .await;
