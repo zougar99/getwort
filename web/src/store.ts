@@ -1,9 +1,18 @@
 import { useSyncExternalStore } from 'react';
-import { api, eventsUrl, type AddPayload } from './api';
+import { api, type AddPayload } from './api';
+import { subscribeEvents, type EventStream } from './stream';
 import { configureSounds, playCue } from './sound';
 import { formatBytes, formatDuration, formatSpeed } from './format';
 import { appIsInBackground, notifyDesktop } from './notify';
-import type { Download, ServerEvent, Settings, SystemInfo, Toast } from './types';
+import type {
+  Approval,
+  Download,
+  SecuritySummary,
+  ServerEvent,
+  Settings,
+  SystemInfo,
+  Toast,
+} from './types';
 
 export interface AppState {
   downloads: Download[];
@@ -12,10 +21,17 @@ export interface AppState {
   connected: boolean;
   ready: boolean;
   toasts: Toast[];
-  /** A captured link waiting for "where do you want it?": drives the save dialog. */
-  capture: Download | null;
+  /**
+   * Links captured and waiting for "where do you want it?" — one independent
+   * id each, newest first. The save dialog shows the head of this list; every
+   * entry stays until it is answered or dismissed, so answering one never
+   * swallows another.
+   */
+  captures: Download[];
   /** The file that just landed: drives the "Download complete" dialog. */
   done: Download | null;
+  /** SEC-08: actions waiting for the user's one-shot consent. */
+  approvals: Approval[];
 }
 
 let state: AppState = {
@@ -25,19 +41,20 @@ let state: AppState = {
   connected: false,
   ready: false,
   toasts: [],
-  capture: null,
+  captures: [],
   done: null,
+  approvals: [],
 };
 
 const listeners = new Set<() => void>();
 /** Captures the user closed by hand: reopening the window must not re-ask. */
 const ignoredCaptures = new Set<string>();
 
-/** The first download still waiting for "where?" — for a fresh page load. */
-function pendingCapture(downloads: Download[]): Download | null {
-  return downloads.find((download) => download.needsTarget && !ignoredCaptures.has(download.id)) ?? null;
+/** Every download still waiting for "where?", newest first — fresh loads included. */
+function pendingCaptures(downloads: Download[]): Download[] {
+  return downloads.filter((download) => download.needsTarget && !ignoredCaptures.has(download.id));
 }
-let source: EventSource | null = null;
+let stream: EventStream | null = null;
 let toastCounter = 0;
 
 function set(patch: Partial<AppState>): void {
@@ -158,18 +175,29 @@ function announceRun(): void {
   resetRun();
 }
 
+/**
+ * Attach the credential facts the engine sends beside `settings` to the settings
+ * object the whole UI threads around. The values are never on the wire; this is
+ * only "is a token required, is a pairing window open".
+ */
+function withSecurity(settings: Settings, security?: SecuritySummary): Settings {
+  return security ? { ...settings, security } : settings;
+}
+
 function applyEvent(event: ServerEvent): void {
   switch (event.type) {
     case 'hello':
       const helloDownloads = [...event.downloads].sort((a, b) => b.createdAt - a.createdAt);
       set({
         downloads: helloDownloads,
-        settings: event.settings,
+        settings: withSecurity(event.settings, event.security),
         system: event.system,
         connected: true,
         ready: true,
-        // A capture that arrived while the window was closed is still pending.
-        capture: state.capture ?? pendingCapture(helloDownloads),
+        // Captures that arrived while the window was closed are still pending — all of them.
+        captures: pendingCaptures(helloDownloads),
+        // ...and so is a decision waiting on the user.
+        approvals: event.approvals ?? [],
       });
       break;
     case 'download': {
@@ -182,15 +210,10 @@ function applyEvent(event: ServerEvent): void {
       // The queue drained: one cue (and one summary) for the whole batch.
       const drained = finished && before > 0 && runningCount(state.downloads) === 0;
 
-      // A capture that still needs a folder opens the save dialog. The row is
-      // already in the queue (Paused) so closing the app loses nothing.
-      if (event.download.needsTarget) {
-        // The probe keeps re-announcing the capture; a dialog the user closed
-        // stays closed until they ask for it again.
-        if (!ignoredCaptures.has(event.download.id)) set({ capture: event.download });
-      } else if (state.capture?.id === event.download.id) {
-        set({ capture: null });
-      }
+      // Captures always reflect the queue: the row is already in it (Paused),
+      // the probe re-announcing changes nothing, and answering or dismissing
+      // one capture reveals the next still-waiting row instead of deleting it.
+      set({ captures: pendingCaptures(state.downloads) });
 
       if (finished) {
         runFiles += 1;
@@ -222,10 +245,22 @@ function applyEvent(event: ServerEvent): void {
       set({ downloads: state.downloads.filter((d) => d.id !== event.id) });
       break;
     case 'settings':
-      set({ settings: event.settings });
+      set({ settings: withSecurity(event.settings, event.security) });
       break;
     case 'toast':
       pushToast(event.message, event.level);
+      break;
+    case 'awaiting_approval': {
+      const approval = event.approval;
+      const known = state.approvals.some((entry) => entry.id === approval.id);
+      if (!known) {
+        set({ approvals: [...state.approvals, approval] });
+        pushToast('An action is waiting for your approval', 'info');
+      }
+      break;
+    }
+    case 'approval_resolved':
+      set({ approvals: state.approvals.filter((entry) => entry.id !== event.id) });
       break;
     default:
       break;
@@ -241,33 +276,38 @@ export async function refresh(): Promise<void> {
       settings: snapshot.settings,
       system: snapshot.system,
       ready: true,
-      capture: state.capture ?? pendingCapture(loaded),
+      captures: pendingCaptures(loaded),
     });
   } catch (err) {
     pushToast((err as Error).message, 'error');
   }
 }
 
-/** Live updates over Server-Sent Events; EventSource reconnects on its own. */
+/**
+ * Live updates, over IPC in the desktop and over Server-Sent Events in a browser
+ * (`web/src/stream.ts` decides). Both deliver one frame's JSON at a time.
+ */
 export function connect(): () => void {
-  if (source) return () => undefined;
-  source = new EventSource(eventsUrl());
+  if (stream) return () => undefined;
+  stream = subscribeEvents(
+    (payload) => {
+      try {
+        applyEvent(JSON.parse(payload) as ServerEvent);
+      } catch (err) {
+        // A malformed frame must not kill the stream, but a swallowed bug is
+        // worse than a noisy console.
+        console.warn('getwort: could not apply an event', err);
+      }
+    },
+    (connected) => set({ connected }),
+  );
 
-  source.onopen = () => set({ connected: true });
-
-  source.onmessage = (message) => {
-    try {
-      applyEvent(JSON.parse(message.data) as ServerEvent);
-    } catch (err) {
-      // A malformed frame must not kill the stream, but a swallowed bug is
-      // worse than a noisy console.
-      console.warn('getwort: could not apply an event', err);
-    }
-  };
-
-  source.onerror = () => {
-    set({ connected: false });
-  };
+  // The hello frame carries the pending approvals, but the frame may postdate
+  // a request made while the window was closed — sync explicitly.
+  void api
+    .approvals()
+    .then((result) => set({ approvals: result.approvals }))
+    .catch(() => undefined);
 
   // System stats (free disk) are not part of the event stream.
   const statsTimer = window.setInterval(async () => {
@@ -281,8 +321,8 @@ export function connect(): () => void {
 
   return () => {
     window.clearInterval(statsTimer);
-    source?.close();
-    source = null;
+    stream?.close();
+    stream = null;
   };
 }
 
@@ -312,7 +352,8 @@ export const actions = {
   addFromClipboard: (url: string) =>
     guard(async () => {
       const result = await api.capture({ url });
-      set({ capture: result.download });
+      upsert(result.download);
+      set({ captures: pendingCaptures(state.downloads) });
       return result;
     }),
 
@@ -365,8 +406,8 @@ export const actions = {
     guard(async () => {
       const result = await api.target(id, payload);
       ignoredCaptures.delete(id);
-      set({ capture: null });
       upsert(result.download);
+      set({ captures: pendingCaptures(state.downloads) });
       pushToast(
         payload.start === false
           ? `Queued ${result.download.fileName} — paused`
@@ -379,20 +420,21 @@ export const actions = {
   /** "Cancel" in the save dialog: the row was only a question, drop it. */
   cancelCapture: (id: string) =>
     guard(async () => {
-      set({ capture: null });
       await api.remove(id);
-      set({ downloads: state.downloads.filter((download) => download.id !== id) });
+      const next = state.downloads.filter((download) => download.id !== id);
+      set({ downloads: next, captures: pendingCaptures(next) });
     }),
 
   /** Reopen the save dialog for a capture whose window was already closed. */
   askTarget: (download: Download) => {
     ignoredCaptures.delete(download.id);
-    set({ capture: download });
+    upsert(download);
+    set({ captures: pendingCaptures(state.downloads) });
   },
 
   dismissCapture: (id?: string) => {
     if (id) ignoredCaptures.add(id);
-    set({ capture: null });
+    set({ captures: pendingCaptures(state.downloads) });
   },
 
   dismissDone: () => set({ done: null }),
@@ -519,5 +561,47 @@ export const actions = {
       const result = await api.updateSettings(patch);
       set({ settings: result.settings, system: result.system ?? state.system });
       return result.settings;
+    }),
+
+  /** SEC-08 — the human said yes to exactly one pending action. */
+  approveApproval: (id: string) =>
+    guard(async () => {
+      await api.approveApproval(id);
+      set({ approvals: state.approvals.filter((entry) => entry.id !== id) });
+    }),
+
+  /** SEC-08 — the human said no. The grant is consumed; nothing runs. */
+  denyApproval: (id: string) =>
+    guard(async () => {
+      await api.denyApproval(id);
+      set({ approvals: state.approvals.filter((entry) => entry.id !== id) });
+    }),
+
+  // Issue #56 — quarantine. Every one of these is a human decision; there is
+  // no automatic path from a scanner's exit code to the store.
+  quarantineList: () => api.quarantineList(),
+
+  quarantineVerify: (id: string) => api.quarantineVerify(id),
+
+  /** Move one finished download's file into the store. */
+  quarantineDownload: (id: string) =>
+    guard(async () => {
+      await api.quarantineAdd(id);
+      pushToast('File moved to quarantine — see Settings → Downloads', 'info');
+    }),
+
+  /** Move one entry back out (original path, or an explicit destination). */
+  quarantineRestore: (id: string, dest?: string) =>
+    guard(async () => {
+      const result = await api.quarantineRestore(id, dest);
+      pushToast(`Restored to ${result.path}`, 'success');
+      return result;
+    }),
+
+  /** Delete one entry permanently. The UI asks before calling this. */
+  quarantineDelete: (id: string) =>
+    guard(async () => {
+      await api.quarantineDelete(id);
+      pushToast('Quarantine entry deleted', 'info');
     }),
 };

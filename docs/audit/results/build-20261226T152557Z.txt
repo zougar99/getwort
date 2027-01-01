@@ -1,0 +1,50 @@
+# GetWort local build — 20261226T152557Z (UTC) — Linux 6.1.158+ x86_64
+# branch arena/8bc443ee-getwort @ df685016ec7fa0a60976776505aa804e040d5782
+
+## toolchain
+node      v22.22.3
+npm       10.9.8
+python3   Python 3.11.2
+cargo     ABSENT
+rustc     ABSENT
+makensis  ABSENT
+wine      ABSENT
+
+## web · typecheck
+exit=0
+
+## web · production build
+transforming...
+✓ 58 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.77 kB │ gzip:   0.42 kB
+dist/assets/index-35rFqLHo.css   62.36 kB │ gzip:  12.17 kB
+dist/assets/index-Emso6cTT.js   408.41 kB │ gzip: 119.63 kB
+✓ built in 1.74s
+exit=0
+
+## ui smoke
+PASS  settings · Data
+PASS  settings · Tools
+PASS  settings · About
+PASS  browser integration shows the repaired state
+
+18 passed, 0 failed
+exit=0
+
+## extension · package (chrome + firefox)
+manifests: chrome=service_worker, firefox=scripts+webRequestBlocking
+built:
+total 192
+-rw-r--r-- 1 user user 92063 Dec 26 15:26 GetWort-2.2.0-chrome.zip
+-rw-r--r-- 1 user user 91715 Dec 26 15:26 GetWort-2.2.0-firefox.zip
+drwxr-xr-x 3 user user  4096 Dec 26 15:26 chrome
+drwxr-xr-x 3 user user  4096 Dec 26 15:26 firefox
+exit=0
+
+## extension · test suites
+diagnose   25 passed, 0 failed
+capture    57 passed, 0 failed
+sniffer    26 passed, 0 failed
+i18n       13 passed, 0 failed

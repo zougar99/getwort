@@ -2,6 +2,7 @@
 //! can consume them unchanged.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +152,36 @@ pub struct Rule {
     pub connections: Option<u32>,
 }
 
+/// The outcome of scanning a finished file (Prism §M9).
+///
+/// Serialised with a `result` tag so the UI can switch on it without guessing:
+/// `{ "result": "infected", "detail": "…" }`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "lowercase")]
+pub enum ScanVerdict {
+    /// The scanner said the file is fine.
+    Clean,
+    /// The scanner named a threat. The file is **not** deleted: the user decides.
+    Infected { detail: String },
+    /// No scanner, a crashed scanner, or an exit code we cannot read. The file is
+    /// left exactly where it is and the row says why.
+    Error { detail: String },
+    /// Switched off, or this file type is excluded from scanning.
+    Skipped,
+}
+
+impl ScanVerdict {
+    /// One word for a log line or a badge.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ScanVerdict::Clean => "clean",
+            ScanVerdict::Infected { .. } => "infected",
+            ScanVerdict::Error { .. } => "error",
+            ScanVerdict::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
@@ -211,6 +242,9 @@ pub struct Download {
     /// Free-form note the user typed in the save dialog ("shown in the list").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Antivirus verdict for the finished file, when scanning is on (Prism §M9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanVerdict>,
     /// A captured link waiting for the user to say where it should go. It sits
     /// Paused; `POST /api/downloads/:id/target` clears this and starts it.
     #[serde(default)]
@@ -327,10 +361,34 @@ pub struct Settings {
     /// When set, every /api call needs `Authorization: Bearer <token>`.
     #[serde(default)]
     pub api_token: String,
+    /// Scan finished files with an external antivirus scanner (Prism §M9).
+    #[serde(default)]
+    pub scan_on_complete: bool,
+    /// The scanner command. `{file}` is replaced by the path; empty means "use
+    /// what the OS has" — Windows Defender, or `clamscan` from `PATH`.
+    #[serde(default)]
+    pub scan_command: String,
+    /// Comma-separated extensions to scan (`.exe, .zip`). Empty scans everything.
+    #[serde(default)]
+    pub scan_extensions: String,
     /// Short code the browser extension trades for the API token (`/api/pair`).
     /// Generated on first run; read it in Settings → Browser integration.
     #[serde(default)]
     pub pairing_code: String,
+    /// Unix ms when `pairing_code` stops working, or 0 when no window is open.
+    ///
+    /// The code used to live forever and was never cleared after a successful
+    /// pair, which made it a permanent password to the API token (audit S4).
+    #[serde(default)]
+    pub pairing_expires_at: u64,
+    /// The exact origin the paired browser extension presented at pair time
+    /// (e.g. `chrome-extension://<id>`). `""` means "no origin recorded yet" —
+    /// either the extension never sent one (older build) or nobody has paired
+    /// since this field existed; the Host/Origin gate then falls back to the
+    /// legacy scheme prefix and says so in the log. Once a pair records it,
+    /// only this exact origin is served (audit F-03 / SEC-03).
+    #[serde(default)]
+    pub paired_extension_origin: String,
     /// Category → folder, learned by the "remember this folder" checkbox in the
     /// save dialog. Consulted before the auto-sort subfolder.
     #[serde(default)]
@@ -353,6 +411,21 @@ pub struct Settings {
     /// AutoPilot pipelines: what happens to a file after it finishes.
     #[serde(default)]
     pub pipelines: Vec<crate::pilot::Pipeline>,
+    /// Destination confinement (R-05 / SEC-05, gate **not armed** until a UI
+    /// lands): absolute directories downloads may be pointed at. Empty = no
+    /// confinement — exactly like `authRequired` ships false until its
+    /// compatibility matrix passes. Armed by an authenticated settings write;
+    /// an empty list is "gate open", never "broken".
+    #[serde(default)]
+    pub approved_download_roots: Vec<String>,
+    /// Mandatory authentication (SEC-01 / P7, default **off** until the P7
+    /// compatibility matrix is complete and the flip is explicitly authorized).
+    /// When set, every `/api` call except the discovery surface requires
+    /// `Authorization: Bearer <token>`; an install with no token gets one
+    /// minted at start (safe migration), so "required" never means "locked
+    /// out forever" — the pairing flow is the door back in.
+    #[serde(default)]
+    pub auth_required: bool,
     /// Bind on every interface instead of loopback (pair it with a token).
     #[serde(default)]
     pub allow_lan: bool,
@@ -415,7 +488,14 @@ impl Default for Settings {
             sound_on_add: false,
             watchers: Vec::new(),
             api_token: String::new(),
+            scan_on_complete: false,
+            scan_command: String::new(),
+            scan_extensions: String::new(),
             pairing_code: String::new(),
+            paired_extension_origin: String::new(),
+            auth_required: false,
+            approved_download_roots: Vec::new(),
+            pairing_expires_at: 0,
             yt_dlp_bin: String::new(),
             category_dirs: HashMap::new(),
             ask_where_to_save: true,
@@ -430,6 +510,27 @@ impl Default for Settings {
             upload_password: String::new(),
         }
     }
+}
+
+/// Settings as a browser is allowed to see them: everything except the two
+/// credentials.
+///
+/// The keys are **removed**, not blanked (audit S3/C4). A `""` in `apiToken` reads
+/// like "no token is set", which is a different and dangerous statement; the
+/// facts a browser may have live in `security` (`tokenRequired`, `pairing`).
+/// `skip_serializing` on the fields would be wrong for the other direction:
+/// `state.json` has to keep both.
+pub fn settings_for_client(settings: &Settings) -> Value {
+    let mut value = serde_json::to_value(settings).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("apiToken");
+        object.remove("pairingCode");
+        // SEC-06: the HF token now lives in the backing store, never in
+        // state.json — but if a legacy install still carries one (store
+        // failure at migration), it must not cross HTTP either.
+        object.remove("hfToken");
+    }
+    value
 }
 
 #[derive(Clone, Debug, Serialize)]

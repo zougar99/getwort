@@ -490,7 +490,18 @@ async fn fetch_segment(
         return Ok(());
     }
     if status == StatusCode::OK && segment.pos > 0 {
-        anyhow::bail!("The server ignored the resume request — retry restarting this download");
+        // A 200 where a range was asked for means one of two things, and both of
+        // them mean "the bytes arriving start at zero": the file changed since the
+        // `If-Range` was taken, or this server never honoured ranges. One segment
+        // can take the whole body as it is; several cannot, because the others are
+        // writing into the same file at the same time.
+        if record.segments.len() > 1 {
+            anyhow::bail!(
+                "The file changed on the server while it was downloading — start it again to get the new copy"
+            );
+        }
+        return adopt_full_body(shared, id, index, file, response, stop, abort, limiter.as_ref())
+            .await;
     }
     if status != StatusCode::PARTIAL_CONTENT && !(status == StatusCode::OK && segment.pos == 0) {
         anyhow::bail!("{}", http_status_message(status.as_u16()));
@@ -575,6 +586,125 @@ async fn fetch_segment(
     Ok(())
 }
 
+/// A ranged request came back `200 OK`: the whole file, from the first byte.
+///
+/// That is what a server says when the file **changed** under an `If-Range` — the
+/// download was resumed against a copy that no longer exists — and what a server
+/// that never honoured ranges says to everything. Either way the bytes arriving
+/// start at zero, so the plan has to start at zero with them.
+///
+/// Refusing was the old behaviour, and it turned a file that changed overnight into
+/// a download the user had to notice, delete and start again. The bytes here are
+/// the same bytes the server is already sending; the only cost is that progress
+/// starts over, which is the truth of the situation and not a corruption.
+async fn adopt_full_body(
+    shared: &Arc<Shared>,
+    id: &str,
+    index: usize,
+    file: &File,
+    response: reqwest::Response,
+    stop: &mut watch::Receiver<bool>,
+    abort: &AtomicBool,
+    limiter: &crate::ratelimit::SpeedLimiter,
+) -> anyhow::Result<()> {
+    let announced = response.content_length().unwrap_or(0);
+    let etag = header_of(&response, reqwest::header::ETAG);
+    let last_modified = header_of(&response, reqwest::header::LAST_MODIFIED);
+    let mut stream = response.bytes_stream();
+    let mut position: u64 = 0;
+    let mut failure: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            item = stream.next() => {
+                match item {
+                    None => break,
+                    Some(Err(error)) => {
+                        failure = Some(describe_error(&error));
+                        break;
+                    }
+                    Some(Ok(chunk)) => {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        limiter.consume(chunk.len() as u64).await;
+                        write_at(file, &chunk, position)?;
+                        position += chunk.len() as u64;
+                        // The plan is rewritten as the bytes land, so a pause or a
+                        // kill in the middle of this leaves a plan that matches the
+                        // file instead of one describing the file that used to exist.
+                        shared.update(id, |record| {
+                            record.downloaded = position;
+                            if let Some(slot) = record.segments.get_mut(index) {
+                                slot.pos = position;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // A body that ended by itself is the whole new file; a body that stopped
+    // because of an error, a pause or a cancel is however much of it arrived.
+    let complete = failure.is_none() && (announced == 0 || position >= announced);
+    let total = if announced > 0 { announced } else { position };
+
+    if complete {
+        // The old copy may have been longer than the new one.
+        file.set_len(total)?;
+        shared.update(id, |record| {
+            record.size = total;
+            record.downloaded = total;
+            record.segments = vec![Segment {
+                start: 0,
+                end: total,
+                pos: total,
+            }];
+            record.etag = etag.clone();
+            record.last_modified = last_modified.clone();
+        });
+        shared.log(
+            "warn",
+            "The file changed on the server — kept the new copy, from the start".to_string(),
+        );
+        return Ok(());
+    }
+
+    shared.update(id, |record| {
+        if announced > 0 {
+            record.size = announced;
+        }
+        record.downloaded = position;
+        record.segments = vec![Segment {
+            start: 0,
+            end: announced,
+            pos: position,
+        }];
+        record.etag = etag.clone();
+        record.last_modified = last_modified.clone();
+    });
+
+    match failure {
+        Some(message) => Err(anyhow!("{message}")),
+        None => Ok(()),
+    }
+}
+
+/// A header as text, or nothing: a server that sends no ETag sends no ETag.
+fn header_of(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string())
+}
+
 fn build_request(
     client: &Client,
     url: &str,
@@ -628,6 +758,28 @@ async fn finish(shared: &Arc<Shared>, id: &str, file: Arc<File>) -> anyhow::Resu
 }
 
 
+/// R-05 (SEC-13): the only sanctioned way a completed download reaches its final
+/// path. Fails closed — it never deletes or overwrites the destination, on any
+/// platform. The previous fallback removed a pre-existing file at `file_path` and
+/// retried; that path destroyed data that was not the download's to manage.
+fn finalize_rename(part_path: &str, file_path: &str) -> anyhow::Result<()> {
+    if std::path::Path::new(file_path).exists() {
+        anyhow::bail!(
+            "Destination '{}' already exists — refusing to overwrite it. The completed download is preserved at '{}'.",
+            file_path,
+            part_path
+        );
+    }
+    std::fs::rename(part_path, file_path).map_err(|error| {
+        anyhow::anyhow!(
+            "Could not finalise '{}' ({}). The completed download is preserved at '{}'.",
+            file_path,
+            error,
+            part_path
+        )
+    })
+}
+
 /// Shared tail of every successful download: checksum, rename, status,
 /// hooks, notification and the optional power-off.
 async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
@@ -652,10 +804,7 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
         }
     }
 
-    if std::fs::rename(&record.part_path, &record.file_path).is_err() {
-        let _ = std::fs::remove_file(&record.file_path);
-        std::fs::rename(&record.part_path, &record.file_path)?;
-    }
+    finalize_rename(&record.part_path, &record.file_path)?;
 
     shared.update(id, |record| {
         record.status = Status::Completed;
@@ -678,13 +827,16 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
     let finished = shared.get(id).unwrap_or_else(|| record.clone());
     shared.record_finished(&finished);
     shared.deliver_webhook("finished", &finished);
+    // Antivirus hook (Prism §M9): detached, and it only ever writes a verdict —
+    // the file is already complete and is never touched (see `antivirus.rs`).
+    crate::antivirus::dispatch(shared, &finished);
 
     // File DNA: remember what this file *is*, then let the AutoPilot pipelines
     // take over (each on its own thread, so a slow step cannot hold the queue).
     {
         let mut dna = shared.dna.lock().unwrap();
         dna.record(&finished, now_ms());
-        dna.save(&shared.data_dir);
+        let _ = shared.store.save_dna(&dna);
     }
     crate::pilot::dispatch(shared, &finished);
 
@@ -697,7 +849,7 @@ async fn finish_download(shared: &Arc<Shared>, id: &str) -> anyhow::Result<()> {
 
     let settings = shared.settings();
     if !settings.on_complete_command.trim().is_empty() {
-        crate::manager::run_completion_command(&settings.on_complete_command, &finished);
+        crate::manager::run_completion_command(shared, &settings.on_complete_command, &finished);
     }
 
     if shared.settings().notify_on_complete {
@@ -1434,9 +1586,51 @@ mod tests {
             manual_start: None,
             auto_named: None,
             note: None,
+            scan: None,
             needs_target: false,
             segments,
         }
+    }
+
+    #[test]
+    fn finalize_rename_refuses_to_delete_an_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("getwort-sec13-collide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("file.bin.getwort.part");
+        let dest = dir.join("file.bin");
+        std::fs::write(&part, b"downloaded bytes").unwrap();
+        std::fs::write(&dest, b"pre-existing user data").unwrap();
+
+        let part = part.to_string_lossy().to_string();
+        let dest = dest.to_string_lossy().to_string();
+        let error = finalize_rename(&part, &dest).unwrap_err();
+
+        assert!(error.to_string().contains("already exists"), "unexpected error: {error}");
+        // The privacy-relevant property: neither file was touched.
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing user data");
+        assert_eq!(std::fs::read(&part).unwrap(), b"downloaded bytes");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finalize_rename_moves_when_destination_is_absent() {
+        let dir = std::env::temp_dir().join(format!("getwort-sec13-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("file.bin.getwort.part");
+        let dest = dir.join("file.bin");
+        std::fs::write(&part, b"downloaded bytes").unwrap();
+
+        let part = part.to_string_lossy().to_string();
+        let dest = dest.to_string_lossy().to_string();
+        finalize_rename(&part, &dest).unwrap();
+
+        assert!(!std::path::Path::new(&part).exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"downloaded bytes");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, '..', 'diagnose.js'), 'utf8');
+const source = readFileSync(join(here, '..', 'src', 'diagnose.ts'), 'utf8');
 
 const sandbox = { module: { exports: {} } };
 vm.createContext(sandbox);

@@ -2,8 +2,8 @@
 
 use crate::config;
 use crate::job;
+use crate::approval::Approval;
 use crate::ratelimit::SpeedLimiter;
-use crate::store;
 use crate::types::{
     Download, Settings, Stats, Status, SystemInfo, PRIORITY_LOW, PRIORITY_NORMAL,
 };
@@ -74,6 +74,9 @@ pub struct Shared {
     pub dna: Mutex<crate::dna::Dna>,
     /// The last AutoPilot runs, newest first (in memory: it is a feed, not a log).
     pub pilot_runs: Mutex<std::collections::VecDeque<crate::pilot::Run>>,
+    /// SEC-08: pending user approvals (in-memory by design — consent does not
+    /// survive the process that asked for it). Single-use, 5-minute TTL, capped.
+    pub approvals: Mutex<crate::approval::ApprovalStore>,
     pub data_dir: PathBuf,
     pub desktop: bool,
     pub dirty: AtomicBool,
@@ -89,6 +92,17 @@ pub struct Shared {
     /// Fingerprint of the per-host lessons already on disk, so `hosts.json` is
     /// only rewritten when a server actually taught us something new.
     pub remembered: Mutex<String>,
+    /// (failed pairing attempts, window start in unix ms) — audit S4: the code
+    /// was 40 bits with no rate limit, so it had to be guessed rather than met.
+    pub pair_attempts: Mutex<(u32, u64)>,
+    /// Short-lived single-use tickets for the event stream (F-07b / #63): the API
+    /// token must never ride in a URL, so the browser trades a Bearer request for
+    /// one of these first. `(ticket, issued_ms)`.
+    pub event_tickets: Mutex<Vec<(String, u64)>>,
+    /// Every persisted document goes through this (Stage 1, #34). `data_dir` stays
+    /// for paths the user sees — downloads, the native host manifest — but nothing
+    /// imports a `store::save_*` function any more.
+    pub store: Arc<dyn crate::store::Store>,
 }
 
 impl Shared {
@@ -96,6 +110,72 @@ impl Shared {
 
     pub fn settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Count one failed pairing attempt; `false` means "too many, answer 429".
+    pub fn note_pair_attempt(&self, now: u64) -> bool {
+        let mut guard = self.pair_attempts.lock().unwrap();
+        let (count, start) = *guard;
+        if start == 0 || now.saturating_sub(start) >= PAIR_WINDOW_MS {
+            *guard = (1, now);
+            return true;
+        }
+        let made = count.saturating_add(1);
+        *guard = (made, start);
+        // The twentieth wrong code is still answered as "wrong"; the next one is
+        // the one that says "stop asking" — a human mistyping is not an attack.
+        made <= PAIR_MAX_ATTEMPTS
+    }
+
+    /// Mint a single-use ticket for `/api/events`, valid for 30 seconds.
+    /// Expired entries are dropped on every mint and use.
+    pub fn issue_event_ticket(&self) -> String {
+        let now = now_ms();
+        let mut guard = self.event_tickets.lock().unwrap();
+        guard.retain(|(_, issued)| now.saturating_sub(*issued) < EVENT_TICKET_TTL_MS);
+        if guard.len() + 1 > EVENT_TICKET_LIMIT {
+            let excess = guard.len() + 1 - EVENT_TICKET_LIMIT;
+            guard.drain(..excess);
+        }
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        guard.push((ticket.clone(), now));
+        ticket
+    }
+
+    /// Spend a ticket. `true` exactly once per ticket, and only within its
+    /// lifetime.
+    pub fn consume_event_ticket(&self, ticket: &str) -> bool {
+        let now = now_ms();
+        let mut guard = self.event_tickets.lock().unwrap();
+        guard.retain(|(_, issued)| now.saturating_sub(*issued) < EVENT_TICKET_TTL_MS);
+        if let Some(position) = guard.iter().position(|(known, _)| known == ticket) {
+            guard.remove(position);
+            return true;
+        }
+        false
+    }
+
+    /// Clear the attempt counter — a successful pair, or a freshly generated code.
+    pub fn clear_pair_attempts(&self) {
+        let mut guard = self.pair_attempts.lock().unwrap();
+        *guard = (0, 0);
+    }
+
+    /// Put a new code in place with a fresh window, and return it.
+    ///
+    /// Called after a successful pair: the code that was just used is dead, so a
+    /// second caller holding it learns nothing.
+    pub fn rotate_pairing_code(&self) -> String {
+        let code = new_pairing_code();
+        let now = now_ms();
+        {
+            let mut settings = self.settings.lock().unwrap();
+            settings.pairing_code = code.clone();
+            settings.pairing_expires_at = pairing_window_end(now);
+        }
+        self.clear_pair_attempts();
+        self.mark_dirty();
+        code
     }
 
     /// Cheap clone of the HTTP client (reqwest clients are `Arc` inside).
@@ -149,7 +229,7 @@ impl Shared {
         };
         let mut finished = self.finished.lock().unwrap();
         finished.record(entry);
-        finished.save(&self.data_dir);
+        let _ = self.store.save_history(&finished);
     }
 
     /// POST the configured webhook for `event`, if one is set. Detached: a slow
@@ -235,9 +315,23 @@ impl Shared {
     where
         F: FnOnce(&mut Download),
     {
-        let mut items = self.downloads.lock().unwrap();
-        if let Some(download) = items.iter_mut().find(|download| download.id == id) {
-            change(download);
+        let changed = {
+            let mut items = self.downloads.lock().unwrap();
+            match items.iter_mut().find(|download| download.id == id) {
+                Some(download) => {
+                    change(download);
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            // A change to a record is a change worth writing down. Progress is
+            // recorded through here for every chunk, so without this a process
+            // that is killed - not paused, killed - leaves the *plan* on disk
+            // with its positions at zero and re-downloads what it already had.
+            // `maybe_save` throttles the write to once every 1.5 s.
+            self.mark_dirty();
         }
     }
 
@@ -295,6 +389,257 @@ impl Shared {
         while logs.len() > 300 {
             logs.pop_front();
         }
+    }
+
+    // -------------------------------------------------------------- approvals
+    //
+    // SEC-08 (A5). The engine never executes a command on its own behalf: a
+    // requester builds the argv, the human decides in the UI, and only the
+    // decision consumes the approval. Single-use, five minutes, capped.
+
+    /// SHA-256 of the argv, NUL-separated. The full hash is the binding; the UI
+    /// shows a slice of it.
+    pub(crate) fn argv_sha256(argv: &[String]) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for part in argv {
+            hasher.update(part.as_bytes());
+            hasher.update([0u8]);
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// POSIX-ish quoting for the *display* of an argument vector. Never fed
+    /// back to a shell — there is no shell.
+    fn shell_quote_display(part: &str) -> String {
+        if part.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+            format!("'{}'", part.replace('\'', "'\\''"))
+        } else {
+            part.to_string()
+        }
+    }
+
+    /// What the UI sees. The argv is shown whole: the human is being asked to
+    /// authorize exactly this, so hiding part of it would defeat the point.
+    fn approval_public(approval: &Approval) -> Value {
+        let env: std::collections::BTreeMap<String, String> =
+            approval.env.iter().cloned().collect();
+        json!({
+            "id": approval.id,
+            "action": approval.action,
+            "argv": approval.argv,
+            "argvDisplay": approval.argv.iter().map(|part| Self::shell_quote_display(part)).collect::<Vec<_>>().join(" "),
+            "argvHash": &approval.argv_hash[..approval.argv_hash.len().min(16)],
+            "resource": approval.resource,
+            "source": approval.source,
+            "env": env,
+            "createdMs": approval.created_ms,
+            "expiresMs": approval.expires_ms,
+        })
+    }
+
+    /// Sweep and report expired approvals. Every access point calls this first,
+    /// so a pending question can never rot into a standing grant.
+    fn sweep_expired_approvals(&self, now: u64) {
+        let mut store = self.approvals.lock().unwrap();
+        for old in store.sweep_expired(now) {
+            self.log(
+                "info",
+                format!("exec.expired id={} argv={}", old.id, old.argv.join(" ")),
+            );
+        }
+    }
+
+    /// Turn a configured command into a pending approval. Never executes
+    /// anything; the human decides through `/api/approvals/:id/approve|deny`.
+    pub fn request_exec_approval(
+        &self,
+        source: &str,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        resource: String,
+    ) -> Result<Approval, String> {
+        if argv.is_empty() {
+            return Err("command is empty".to_string());
+        }
+        self.request_approval(source, "exec", argv, env, resource)
+    }
+
+    /// The general approval request; `action` is "exec" (A5) or
+    /// "native-install" (A6). Nothing executes until a decision consumes the
+    /// record — see `approve_exec_approval`.
+    pub fn request_approval(
+        &self,
+        source: &str,
+        action: &str,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        resource: String,
+    ) -> Result<Approval, String> {
+        if argv.is_empty() {
+            return Err("approval request is empty".to_string());
+        }
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let hash = Self::argv_sha256(&argv);
+        let approval = Approval::new(
+            uuid::Uuid::new_v4().simple().to_string(),
+            action.to_string(),
+            argv,
+            hash,
+            env,
+            resource,
+            source.to_string(),
+            now,
+        );
+        let outcome = {
+            let mut store = self.approvals.lock().unwrap();
+            store
+                .request(now, approval)
+                .map(|stored| (stored.clone(), Self::approval_public(stored)))
+        };
+        match outcome {
+            Ok((approval, public)) => {
+                self.log(
+                    "info",
+                    format!(
+                        "{}.requested id={} source={} argv={}",
+                        approval.action,
+                        approval.id,
+                        approval.source,
+                        approval.argv.join(" ")
+                    ),
+                );
+                self.emit(json!({ "type": "awaiting_approval", "approval": public }));
+                Ok(approval)
+            }
+            Err(error) => {
+                self.log("warn", format!("{action}.not-queued source={source} reason={error}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Pending (unexpired) approvals, oldest first — what the UI renders.
+    pub fn pending_approvals_json(&self) -> Vec<Value> {
+        self.sweep_expired_approvals(now_ms());
+        let store = self.approvals.lock().unwrap();
+        store.list().iter().map(Self::approval_public).collect()
+    }
+
+    /// Consume an approval by deciding yes, then exec the bound argv — no shell,
+    /// detached thread, exit logged. Refused (loudly) when the grant is gone or
+    /// the argv no longer hashes to what the human saw.
+    pub fn approve_exec_approval(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<Approval, String> {
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let result = {
+            let mut store = self.approvals.lock().unwrap();
+            store.approve(now, id, Self::argv_sha256)
+        };
+        match result {
+            Ok(approval) => {
+                self.log(
+                    "info",
+                    format!(
+                        "{}.started id={} argv={}",
+                        approval.action,
+                        approval.id,
+                        approval.argv.join(" ")
+                    ),
+                );
+                self.emit(json!({ "type": "approval_resolved", "id": approval.id, "outcome": "started" }));
+                let shared = Arc::clone(self);
+                let task = approval.clone();
+                std::thread::spawn(move || {
+                    if task.action == "native-install" {
+                        // A6: consenting to the install *is* the decision; the id
+                        // was validated before the approval was queued, and the
+                        // manifest content is built by `native::install` — never
+                        // caller-supplied.
+                        let extension_id = task.argv.get(1).cloned().unwrap_or_default();
+                        match crate::native::install(&extension_id) {
+                            Ok(report) => shared.log(
+                                "info",
+                                format!(
+                                    "native.installed id={} files={} failed={}",
+                                    task.id,
+                                    report.written.len(),
+                                    report.failed.len()
+                                ),
+                            ),
+                            Err(error) => shared.log(
+                                "warn",
+                                format!("native.install-failed id={} error={error}", task.id),
+                            ),
+                        }
+                        return;
+                    }
+                    let env = task
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()));
+                    let outcome = Command::new(&task.argv[0])
+                        .args(&task.argv[1..])
+                        .envs(env)
+                        .status();
+                    match outcome {
+                        Ok(status) => shared.log(
+                            "info",
+                            format!(
+                                "exec.finished id={} code={}",
+                                task.id,
+                                status
+                                    .code()
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "signal".to_string())
+                            ),
+                        ),
+                        Err(error) => shared.log(
+                            "warn",
+                            format!("exec.spawn-failed id={} error={error}", task.id),
+                        ),
+                    }
+                });
+                Ok(approval)
+            }
+            Err(error) => {
+                self.log("warn", format!("exec.refused id={id} reason={error}"));
+                self.emit(json!({ "type": "approval_resolved", "id": id, "outcome": "refused" }));
+                Err(error)
+            }
+        }
+    }
+
+    /// Consume an approval by deciding no. Nothing executes; the refusal is
+    /// logged so the audit trail shows a decision, not just silence.
+    pub fn deny_exec_approval(&self, id: &str) -> Result<Approval, String> {
+        let now = now_ms();
+        self.sweep_expired_approvals(now);
+        let result = {
+            let mut store = self.approvals.lock().unwrap();
+            store.deny(now, id)
+        };
+        match &result {
+            Ok(approval) => self.log(
+                "info",
+                format!("{}.denied id={} argv={}", approval.action, approval.id, approval.argv.join(" ")),
+            ),
+            Err(error) => self.log("warn", format!("exec.refused id={id} reason={error}")),
+        }
+        let outcome = if result.is_ok() { "denied" } else { "refused" };
+        let resolved_id = result.as_ref().map(|a| a.id.clone()).unwrap_or_else(|_| id.to_string());
+        self.emit(json!({ "type": "approval_resolved", "id": resolved_id, "outcome": outcome }));
+        result
     }
 
     pub fn logs(&self) -> Vec<Value> {
@@ -358,7 +703,7 @@ impl Shared {
         {
             let mut dna = self.dna.lock().unwrap();
             dna.relocate(id, &dir_string, file_name, &path);
-            dna.save(&self.data_dir);
+            let _ = self.store.save_dna(&dna);
         }
         self.mark_dirty();
         self.emit_download(id, "relocated");
@@ -378,7 +723,14 @@ impl Shared {
         let settings = self.settings();
         let downloads = self.downloads.lock().unwrap().clone();
         let all_time = self.all_time();
-        store::save(&self.data_dir, &settings, &downloads, all_time);
+        // Both writes report why they failed; a save that cannot happen is worth a
+        // log line once, not a swallowed error (`StoreError` carries the path).
+        if let Err(error) = self.store.save_state(&settings, &downloads, all_time) {
+            self.log("error", format!("could not save state: {error}"));
+        }
+        // The CLI and the MCP server read the token from here, not from an
+        // environment variable that every child process inherits (audit S13).
+        let _ = self.store.save_token(&settings.api_token);
         self.save_remembered();
         self.dirty.store(false, Ordering::SeqCst);
         *self.last_save.lock().unwrap() = Instant::now();
@@ -397,7 +749,7 @@ impl Shared {
         if *written == fingerprint {
             return;
         }
-        crate::hosts::save_remembered(&self.data_dir, &learned);
+        let _ = self.store.save_hosts(&learned);
         *written = fingerprint;
     }
 
@@ -440,7 +792,53 @@ impl Shared {
         })
     }
 
+    /// The start boundary (matrix A2). Every entry point funnels into
+    /// [`Self::add_with_consent`]; the plain `add` is the interactive-caller
+    /// path (the human's click is the consent). Automation (inbox scan,
+    /// watchers) must pass its own principal and whether the user actually
+    /// authored the rule.
     pub fn add(self: &Arc<Self>, input: AddInput) -> Result<Download, String> {
+        self.add_with_consent(
+            input,
+            crate::policy::Principal::User,
+            false,
+        )
+    }
+
+    pub fn add_with_consent(
+        self: &Arc<Self>,
+        input: AddInput,
+        principal: crate::policy::Principal,
+        automation_rule_ok: bool,
+    ) -> Result<Download, String> {
+        // A2: automation may start only through a user-authored rule;
+        // unauthenticated starts are refused outright. The interactive
+        // caller's click on "Download" (and the capture -> queue gesture) IS
+        // the dialog — see the matrix and `policy::Policy::decide`.
+        let verdict = crate::policy::Policy::decide(
+            crate::policy::Action::Start,
+            &crate::policy::Context {
+                principal,
+                resource: input.url.trim(),
+                destination: None,
+                approved_roots: &[],
+                automation_rule_ok,
+            },
+        );
+        if let crate::policy::Verdict::Allow { .. } = verdict {
+            // fall through — the decision is recorded in the log below
+        } else {
+            let reason = match &verdict {
+                crate::policy::Verdict::Deny { reason }
+                | crate::policy::Verdict::RequireApproval { reason } => reason,
+                crate::policy::Verdict::Allow { .. } => unreachable!(),
+            };
+            self.log(
+                "warn",
+                format!("policy.denied start: {reason} (url={:?})", input.url.trim()),
+            );
+            return Err(format!("start refused: {reason}"));
+        }
         let parsed = reqwest::Url::parse(input.url.trim())
             .map_err(|_| format!("Invalid link: {}", input.url))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -602,6 +1000,7 @@ impl Shared {
             manual_start: Some(!input.start),
             auto_named: Some(auto_named),
             note: None,
+            scan: None,
             needs_target: false,
             segments: Vec::new(),
         };
@@ -708,7 +1107,10 @@ impl Shared {
         *self.settings.lock().unwrap() = settings.clone();
         self.save();
         self.log("info", format!("Remembered {} for {}", dir.trim(), category));
-        self.emit(json!({ "type": "settings", "settings": settings }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&settings),
+        }));
         settings
     }
 
@@ -1113,7 +1515,19 @@ impl Shared {
             settings.shutdown_when_done = value;
         }
         if let Some(value) = patch.get("onCompleteCommand").and_then(|value| value.as_str()) {
-            settings.on_complete_command = value.to_string();
+            // The command never reaches a shell (SEC-11), but refuse to persist
+            // a line that cannot even be tokenized — say so, then keep the old
+            // value rather than storing something that can never run.
+            match crate::shelltok::split_command_line(value) {
+                Ok(_) => settings.on_complete_command = value.to_string(),
+                Err(error) => {
+                    self.log(
+                        "warn",
+                        format!("settings.onCompleteCommand rejected ({error}); keeping previous value"),
+                    );
+                    self.toast(&format!("Completion command not saved: {error}"), "error");
+                }
+            }
         }
         if let Some(value) = patch.get("lowSpeedLimit") {
             let limit = value
@@ -1158,6 +1572,15 @@ impl Shared {
         if let Some(value) = patch.get("inboxDir").and_then(|value| value.as_str()) {
             settings.inbox_dir = value.trim().to_string();
         }
+        if let Some(value) = patch.get("scanOnComplete").and_then(|value| value.as_bool()) {
+            settings.scan_on_complete = value;
+        }
+        if let Some(value) = patch.get("scanCommand").and_then(|value| value.as_str()) {
+            settings.scan_command = value.trim().to_string();
+        }
+        if let Some(value) = patch.get("scanExtensions").and_then(|value| value.as_str()) {
+            settings.scan_extensions = value.trim().to_string();
+        }
         if let Some(value) = patch.get("webhookUrl").and_then(|value| value.as_str()) {
             settings.webhook_url = value.trim().to_string();
         }
@@ -1185,12 +1608,21 @@ impl Shared {
             settings.sound_on_add = value;
         }
         if let Some(value) = patch.get("apiToken").and_then(|value| value.as_str()) {
+            let before = settings.api_token.clone();
             settings.api_token = value.trim().to_string();
+            if settings.api_token.is_empty() && !before.is_empty() {
+                self.toast("API token removed — the loopback API is open again", "error");
+            } else if settings.api_token != before {
+                self.toast("API token updated — every call now needs it", "info");
+            }
         }
         if let Some(value) = patch.get("pairingCode").and_then(|value| value.as_str()) {
             let code = normalise_pairing_code(value);
-            if code.len() == 8 {
+            if code.len() == 8 && code != settings.pairing_code {
+                // Typing or generating a code in Settings opens a fresh window;
+                // without this the UI would show a code the engine already refuses.
                 settings.pairing_code = code;
+                settings.pairing_expires_at = pairing_window_end(now_ms());
             }
         }
         if let Some(value) = patch.get("askWhereToSave").and_then(|value| value.as_bool()) {
@@ -1200,13 +1632,42 @@ impl Shared {
             settings.done_dialog = value;
         }
         if let Some(value) = patch.get("hfToken").and_then(|value| value.as_str()) {
-            settings.hf_token = value.trim().to_string();
+            // SEC-06: the token never reaches state.json; secrets live in the
+            // backing store (OS credential store / 0600 secrets file). On store
+            // failure this falls back to plaintext persistence — loudly —
+            // because silently dropping the user's token is worse.
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                if let Err(error) = crate::secrets::delete(crate::secrets::HF_TOKEN) {
+                    log::warn!("SEC-06: the secret store refused to delete hf_token ({error})");
+                    self.toast("The token was cleared from the UI but the secret store refused to delete it", "error");
+                } else {
+                    self.toast("Hugging Face token removed from the secret store", "info");
+                }
+            } else if let Err(error) = crate::secrets::set(crate::secrets::HF_TOKEN, trimmed) {
+                log::warn!(
+                    "SEC-06: the secret store refused to write hf_token ({error}); keeping it in state.json unprotected until the store works"
+                );
+                settings.hf_token = trimmed.to_string();
+                self.toast("The secret store refused the token — kept unprotected in state.json; fix the store", "error");
+            } else {
+                self.toast("Hugging Face token stored in the OS credential store / secrets file", "info");
+            }
+            if trimmed.is_empty() || crate::secrets::get(crate::secrets::HF_TOKEN).as_deref() == Some(trimmed) {
+                settings.hf_token.clear();
+            }
         }
         if let Some(value) = patch.get("hfMirror").and_then(|value| value.as_str()) {
             settings.hf_mirror = value.trim().to_string();
         }
         if let Some(value) = patch.get("ytDlpBin").and_then(|value| value.as_str()) {
             settings.yt_dlp_bin = value.trim().to_string();
+        }
+        // The exact extension origin recorded at pair time (F-03 / SEC-03). The
+        // pair handler normalises it before sending; empty clears the pin and
+        // returns the gate to the legacy prefix behaviour.
+        if let Some(value) = patch.get("pairedExtensionOrigin").and_then(|value| value.as_str()) {
+            settings.paired_extension_origin = value.trim().to_string();
         }
         // AutoPilot pipelines: the UI sends the whole list, so replacing it is
         // the only operation. Invalid entries are dropped instead of failing the
@@ -1267,6 +1728,66 @@ impl Shared {
                 .unwrap_or(settings.min_free_disk);
             settings.min_free_disk = bytes;
         }
+        // SEC-01 / P7 (candidate): the mandatory-auth gate itself. The default
+        // flip stays behind the P7 compatibility matrix; this is how it gets
+        // turned on for a candidate install.
+        if let Some(value) = patch.get("approvedDownloadRoots").and_then(|value| value.as_array()) {
+            // Absolute paths only, no NUL bytes, bounded — an armed confinement
+            // is a real boundary and must not carry a junk root that silently
+            // means "nowhere" either.
+            let mut roots: Vec<String> = Vec::new();
+            let mut valid = true;
+            for item in value {
+                let Some(text) = item.as_str() else {
+                    valid = false;
+                    continue;
+                };
+                let trimmed = text.trim();
+                let path = std::path::Path::new(trimmed);
+                if trimmed.is_empty()
+                    || trimmed.as_bytes().contains(&0)
+                    || !path.is_absolute()
+                    || roots.len() >= 32
+                {
+                    valid = false;
+                    continue;
+                }
+                if !roots.iter().any(|existing: &String| existing == trimmed) {
+                    roots.push(trimmed.to_string());
+                }
+            }
+            if valid {
+                let count = roots.len();
+                if count == 0 {
+                    self.toast("Destination confinement off — downloads may point anywhere", "error");
+                } else {
+                    self.toast(&format!("Download destinations confined to {count} approved root(s)"), "info");
+                }
+                settings.approved_download_roots = roots;
+            } else {
+                log::warn!("SEC-05: approvedDownloadRoots update refused (needs absolute paths, <= 32 entries, no NUL)");
+                self.toast("Approved roots refused — every entry must be an absolute path", "error");
+            }
+        }
+        if let Some(value) = patch.get("authRequired").and_then(|value| value.as_bool()) {
+            if value != settings.auth_required {
+                self.toast(
+                    if value {
+                        "Authentication required — every /api call now needs the Bearer token"
+                    } else {
+                        "Authentication disabled — the loopback API is open again"
+                    },
+                    if value { "info" } else { "error" },
+                );
+            }
+            settings.auth_required = value;
+        }
+        // Flipping it on (or any write while it is on) must never strand the
+        // install without credentials — mint a token in the same breath. The
+        // pairing flow remains the way a second client gets one.
+        if settings.auth_required && settings.api_token.trim().is_empty() {
+            settings.api_token = new_api_token();
+        }
 
         let network_changed = settings.user_agent != previous_agent
             || settings.proxy != previous_proxy;
@@ -1277,7 +1798,10 @@ impl Shared {
         }
         self.save();
         self.log("info", "Settings updated");
-        self.emit(json!({ "type": "settings", "settings": settings }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&settings),
+        }));
         settings
     }
 
@@ -1405,7 +1929,10 @@ impl Shared {
                     headers: None,
                     start: true,
                 };
-                if self.add(input).is_ok() {
+                if self
+                    .add_with_consent(input, crate::policy::Principal::Automation, true)
+                    .is_ok()
+                {
                     added += 1;
                 }
             }
@@ -1523,7 +2050,7 @@ impl Shared {
                 headers: None,
                 start: true,
             };
-            match self.add(input) {
+            match self.add_with_consent(input, crate::policy::Principal::Automation, true) {
                 Ok(download) => {
                     added += 1;
                     seen.push(url);
@@ -1550,7 +2077,10 @@ impl Shared {
         }
         *self.settings.lock().unwrap() = current.clone();
         self.save();
-        self.emit(json!({ "type": "settings", "settings": current }));
+        self.emit(json!({
+            "type": "settings",
+            "settings": crate::types::settings_for_client(&current),
+        }));
         if added == 0 {
             self.log("info", format!("Watcher {label}: nothing new"));
         }
@@ -1961,6 +2491,44 @@ pub fn new_pairing_code() -> String {
         .collect()
 }
 
+/// How long a pairing code stays usable after it is generated.
+///
+/// Ten minutes is long enough to read a code off the desktop and type it into a
+/// browser, and short enough that a code photographed last week is worthless.
+pub const PAIR_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// Wrong codes one window tolerates; the attempt after the twentieth is 429.
+pub const PAIR_MAX_ATTEMPTS: u32 = 20;
+
+/// How long an event-stream ticket lives. Long enough for a page to open the
+/// stream after the request that minted it returns; short enough that a ticket
+/// found in a log a minute later is worthless.
+pub const EVENT_TICKET_TTL_MS: u64 = 30 * 1000;
+
+/// Tickets kept in memory at once. A page opens one stream; a hundred concurrent
+/// tickets is already an abuse signal, so the store is hard-capped.
+pub const EVENT_TICKET_LIMIT: usize = 100;
+
+/// Is `expires_at` in the past? `0` means "no window was ever opened", which is
+/// treated the same way: a code nobody timetabled cannot be trusted.
+pub fn pairing_expired(expires_at: u64, now: u64) -> bool {
+    expires_at == 0 || now >= expires_at
+}
+
+/// End of a window that starts now.
+pub fn pairing_window_end(now: u64) -> u64 {
+    now.saturating_add(PAIR_WINDOW_MS)
+}
+
+/// May the caller try another code? `count` is how many wrong codes were tried
+/// in the window that began at `window_start`. A stale window resets itself.
+pub fn pairing_attempt_allowed(count: u32, window_start: u64, now: u64) -> bool {
+    if window_start == 0 || now.saturating_sub(window_start) >= PAIR_WINDOW_MS {
+        return true;
+    }
+    count < PAIR_MAX_ATTEMPTS
+}
+
 /// Strip the dashes and spaces a human types along with the code.
 pub fn normalise_pairing_code(raw: &str) -> String {
     raw.chars()
@@ -1982,30 +2550,38 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn run_completion_command(command: &str, download: &Download) {
-    let command = command.trim().to_string();
+/// Turn the configured completion hook into a pending approval. Nothing runs
+/// here — the human decides in the UI, and only the approval consumes itself.
+/// The shell is never involved: the command is tokenized into argv and exec'd
+/// directly (audit F-20 / SEC-11).
+pub fn run_completion_command(shared: &std::sync::Arc<Shared>, command: &str, download: &Download) {
+    let command = command.trim();
     if command.is_empty() {
         return;
     }
-    let download = download.clone();
-    std::thread::spawn(move || {
-        let mut process = if cfg!(target_os = "windows") {
-            let mut process = Command::new("cmd");
-            process.arg("/C").arg(&command);
-            process
-        } else {
-            let mut process = Command::new("sh");
-            process.arg("-c").arg(&command);
-            process
-        };
-        let _ = process
-            .env("GETWORT_FILE", &download.file_path)
-            .env("GETWORT_NAME", &download.file_name)
-            .env("GETWORT_DIR", &download.dir)
-            .env("GETWORT_URL", &download.url)
-            .env("GETWORT_SIZE", download.size.to_string())
-            .status();
-    });
+    let argv = match crate::shelltok::split_command_line(command) {
+        Ok(argv) => argv,
+        Err(error) => {
+            shared.log(
+                "warn",
+                format!("exec.invalid onCompleteCommand ({error}); the command was not queued"),
+            );
+            return;
+        }
+    };
+    let env = vec![
+        ("GETWORT_FILE".to_string(), download.file_path.clone()),
+        ("GETWORT_NAME".to_string(), download.file_name.clone()),
+        ("GETWORT_DIR".to_string(), download.dir.clone()),
+        ("GETWORT_URL".to_string(), download.url.clone()),
+        ("GETWORT_SIZE".to_string(), download.size.to_string()),
+    ];
+    let resource = format!("completion of {}", download.file_name);
+    if let Err(error) =
+        shared.request_exec_approval("on-complete-command", argv, env, resource)
+    {
+        shared.log("warn", format!("exec.not-queued ({error})"));
+    }
 }
 
 /// Ask the OS to power off. The caller decides *when* (empty queue only).
@@ -2025,7 +2601,10 @@ pub fn shutdown_machine() {
 /// The `reg` argv for the per-user Run key.
 ///
 /// Pure on purpose: the string is the part that can be wrong, and a test on
-/// another platform can still assert it without touching a registry.
+/// another platform can still assert it without touching a registry. Only the
+/// Windows build calls it outside tests, so it does not exist on other release
+/// targets.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn autostart_run_key_args(exe: &str, enabled: bool) -> Vec<String> {
     let run_key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if enabled {
@@ -2106,9 +2685,12 @@ pub fn apply_autostart(enabled: bool) {
 
 pub fn open_external(path: &str) {
     #[cfg(target_os = "windows")]
+    // `explorer.exe <target>` handles both files and http(s) URLs as a single
+    // argv element. `cmd /c start` re-parsed the target as command lines, which
+    // made a path with `&` or `%` an injection vector (audit F-04).
     let candidates = vec![(
-        "cmd".to_string(),
-        vec!["/c".to_string(), "start".to_string(), "".to_string(), path.to_string()],
+        "explorer.exe".to_string(),
+        vec![path.to_string()],
     )];
     #[cfg(target_os = "macos")]
     let candidates = vec![("open".to_string(), vec![path.to_string()])];
@@ -2259,5 +2841,69 @@ mod autostart_tests {
         assert_eq!(lines[0], "[Desktop Entry]");
         assert!(lines.iter().all(|line| !line.trim().is_empty()));
         assert!(lines.iter().filter(|line| line.contains('=')).count() >= 5);
+    }
+}
+
+/// Audit S4: the pair code is a 40-bit secret, so it gets a lifetime and a
+/// ceiling on guesses. These are the pure decisions behind `/api/pair`.
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn pairing_expires_at_the_boundary() {
+        // No window recorded is not an open window.
+        assert!(pairing_expired(0, NOW));
+        assert!(!pairing_expired(NOW + 1, NOW));
+        assert!(pairing_expired(NOW, NOW));
+        assert!(pairing_expired(NOW - 1, NOW));
+    }
+
+    #[test]
+    fn window_lasts_ten_minutes() {
+        assert_eq!(PAIR_WINDOW_MS, 600_000);
+        assert_eq!(pairing_window_end(NOW), NOW + 600_000);
+        // The code stops working exactly when the window does.
+        assert!(!pairing_expired(pairing_window_end(NOW), NOW));
+        assert!(pairing_expired(pairing_window_end(NOW), NOW + 600_000));
+    }
+
+    #[test]
+    fn guesses_are_capped_inside_one_window() {
+        // `count` is how many wrong codes the caller has already tried: twenty of
+        // them are tolerated, and the twenty-first is the one that is refused.
+        assert!(pairing_attempt_allowed(0, NOW, NOW));
+        assert!(pairing_attempt_allowed(PAIR_MAX_ATTEMPTS - 1, NOW, NOW));
+        assert!(!pairing_attempt_allowed(PAIR_MAX_ATTEMPTS, NOW, NOW));
+        assert!(!pairing_attempt_allowed(u32::MAX, NOW, NOW));
+    }
+
+    #[test]
+    fn a_stale_window_forgets_the_attempts() {
+        assert!(pairing_attempt_allowed(PAIR_MAX_ATTEMPTS, 0, NOW));
+        assert!(pairing_attempt_allowed(
+            PAIR_MAX_ATTEMPTS,
+            NOW - PAIR_WINDOW_MS,
+            NOW
+        ));
+        assert!(pairing_attempt_allowed(
+            u32::MAX,
+            NOW - PAIR_WINDOW_MS - 1,
+            NOW
+        ));
+    }
+
+    #[test]
+    fn a_fresh_code_opens_a_window() {
+        let code = new_pairing_code();
+        // Spaces and capital letters are what a human types; they must all
+        // normalise to the same eight characters the engine stores and compares.
+        let typed = format!(" {} ", code.to_uppercase());
+        assert_eq!(normalise_pairing_code(&typed), normalise_pairing_code(&code));
+        assert_eq!(normalise_pairing_code(&typed).len(), 8);
+        assert!(!normalise_pairing_code(&code).is_empty());
+        assert!(pairing_expired(0, NOW), "a code with no window is refused");
     }
 }

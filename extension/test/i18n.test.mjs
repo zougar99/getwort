@@ -24,7 +24,7 @@ function eq(actual, expected, why) {
   }
 }
 
-const source = readFileSync(join(root, 'i18n.js'), 'utf8');
+const source = readFileSync(join(root, 'src', 'i18n.ts'), 'utf8');
 const context = { navigator: { language: 'ar' }, document: { documentElement: {}, querySelectorAll: () => [] }, chrome: undefined };
 vm.createContext(context);
 // `const` at the top of a vm script is a lexical binding, not a property of the
@@ -34,7 +34,7 @@ const dicts = context.__dict;
 
 // Every leaf string on the two pages, the way the browser sees it.
 function leafStrings(file) {
-  const html = readFileSync(join(root, file), 'utf8');
+  const html = readFileSync(join(root, 'src', file), 'utf8');
   const body = html.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<style[\s\S]*?<\/style>/g, '');
   const out = new Set();
   for (const match of body.matchAll(/<(span|small|button|option|h1|h2|b|p|label)(?:\s[^>]*)?>([^<]{2,400})<\/\1>/g)) {
@@ -77,9 +77,9 @@ eq(ratio >= 0.5, true, 'Arabic covers at least half of the interface strings');
 eq(frCovered / Math.max(1, translatable.length) >= 0.5, true, 'French covers at least half');
 
 // The page has to actually load the dictionary, and Arabic has to flip the page.
-const html = readFileSync(join(root, 'options.html'), 'utf8');
+const html = readFileSync(join(root, 'src', 'options.html'), 'utf8');
 eq(html.includes('<script src="i18n.js"></script>'), true, 'options.html loads i18n.js');
-const popup = readFileSync(join(root, 'popup.html'), 'utf8');
+const popup = readFileSync(join(root, 'src', 'popup.html'), 'utf8');
 eq(popup.includes('<script src="i18n.js"></script>'), true, 'popup.html loads i18n.js');
 
 // An Arabic page is right-to-left, and the direction is set, not assumed.

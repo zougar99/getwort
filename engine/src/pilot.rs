@@ -10,9 +10,9 @@
 //! | `verify` | SHA-256 of the finished file; compares with the download's own checksum when it had one |
 //! | `rename` | Prefixes the name (`value` is the prefix) and renames the file |
 //! | `move` | Moves the file into the folder in `value`, creating it |
-//! | `extract` | Unpacks a zip/tar/tar.gz next to the file (uses `unzip`/`tar`, best effort) |
+//! | `extract` | Unpacks a zip/tar/tar.gz next to the file (in-process, traversal-checked) |
 //! | `notify` | A toast in the UI that names the pipeline |
-//! | `command` | Runs `value` through `sh -c` / `cmd /C` with the `GETWORT_*` environment |
+//! | `command` | Requests approval to run `value` as a program with arguments (never a shell); runs only after the human approves |
 //!
 //! Steps never abort the pipeline silently: a failure is recorded in the run log
 //! and the run continues with the next step, because "the archive was not a zip"
@@ -233,7 +233,29 @@ pub fn run(shared: &std::sync::Arc<crate::manager::Shared>, pipeline: &Pipeline,
                     lines.push("move: no folder, skipped".to_string());
                     continue;
                 }
-                let folder = PathBuf::from(folder);
+                let mut folder = PathBuf::from(folder);
+                // SEC-05/SEC-09: when the roots gate is armed, a pipeline may
+                // not move bytes outside the approved roots either — where a
+                // file lands is an A3-class decision regardless of which door
+                // asked. The pipeline rule is user-authored, but the landing
+                // zone is not the rule's to widen.
+                match crate::policy::confine(&folder, &shared.settings().approved_download_roots) {
+                    crate::policy::Confinement::GateOpen => {}
+                    crate::policy::Confinement::Inside(resolved) => folder = resolved,
+                    crate::policy::Confinement::Outside => {
+                        failures += 1;
+                        shared.log(
+                            "warn",
+                            format!("policy.denied move: {folder:?} is outside the approved download roots"),
+                        );
+                        shared.toast(
+                            "Pipeline move refused — the folder is outside the approved download roots",
+                            "error",
+                        );
+                        lines.push(format!("move: refused — {folder:?} is outside the approved download roots"));
+                        continue;
+                    }
+                }
                 if let Err(error) = std::fs::create_dir_all(&folder) {
                     failures += 1;
                     lines.push(format!("move: cannot create {folder:?} — {error}"));
@@ -281,11 +303,11 @@ pub fn run(shared: &std::sync::Arc<crate::manager::Shared>, pipeline: &Pipeline,
                     lines.push("command: empty, skipped".to_string());
                     continue;
                 }
-                match run_command(command, &path) {
-                    Ok(status) => lines.push(format!("command: exited {status}")),
+                match request_command_approval(shared, command, &path, &target.name, &pipeline.name) {
+                    Ok(id) => lines.push(format!("command: awaiting approval exec:{id}")),
                     Err(error) => {
                         failures += 1;
-                        lines.push(format!("command: failed — {error}"));
+                        lines.push(format!("command: not queued — {error}"));
                     }
                 }
             }
@@ -330,67 +352,48 @@ fn extract(path: &Path) -> Result<PathBuf, String> {
             .unwrap_or_else(|| name.clone()),
     ));
 
-    let (program, args): (&str, Vec<String>) = if name.ends_with(".zip") {
-        (
-            "unzip",
-            vec![
-                "-o".to_string(),
-                "-q".to_string(),
-                path.to_string_lossy().to_string(),
-                "-d".to_string(),
-                folder.to_string_lossy().to_string(),
-            ],
-        )
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar.xz") || name.ends_with(".tar") {
-        (
-            "tar",
-            vec![
-                "-xf".to_string(),
-                path.to_string_lossy().to_string(),
-                "-C".to_string(),
-                folder.to_string_lossy().to_string(),
-            ],
-        )
-    } else {
+    if !(name.ends_with(".zip")
+        || name.ends_with(".tar")
+        || name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".tar.xz"))
+    {
         return Err("not a zip/tar archive, skipped".to_string());
-    };
-
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    match std::process::Command::new(program).args(&args).status() {
-        Ok(status) if status.success() => Ok(folder),
-        Ok(status) => Err(format!("{program} exited {status}")),
-        Err(error) => Err(format!("{program} is not installed ({error})")),
     }
+    // SEC-12: extraction happens inside the process with per-entry name
+    // validation and hard limits — no `unzip`/`tar` child process and nowhere
+    // to traverse out of. The extractor removes the folder on failure.
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    crate::archive::extract_into(path, &folder).map(|()| folder)
 }
 
-fn run_command(command: &str, path: &Path) -> Result<i32, String> {
-    let mut builder = if cfg!(windows) {
-        let mut builder = std::process::Command::new("cmd");
-        builder.arg("/C").arg(command);
-        builder
-    } else {
-        let mut builder = std::process::Command::new("sh");
-        builder.arg("-c").arg(command);
-        builder
-    };
-    builder
-        .env("GETWORT_FILE", path.to_string_lossy().to_string())
-        .env(
-            "GETWORT_NAME",
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        )
-        .env(
-            "GETWORT_DIR",
+/// The `command` step builds an argv-vector request and stops there: nothing
+/// runs until the human approves it (SEC-08/SEC-11). The pipeline records the
+/// approval id in its run log; the outcome lands in the engine log as
+/// `exec.started` / `exec.denied` / `exec.expired`.
+fn request_command_approval(
+    shared: &std::sync::Arc<crate::manager::Shared>,
+    command: &str,
+    path: &Path,
+    file_name: &str,
+    pipeline_name: &str,
+) -> Result<String, String> {
+    let argv = crate::shelltok::split_command_line(command)
+        .map_err(|error| format!("command does not parse ({error})"))?;
+    let env = vec![
+        ("GETWORT_FILE".to_string(), path.to_string_lossy().to_string()),
+        ("GETWORT_NAME".to_string(), file_name.to_string()),
+        (
+            "GETWORT_DIR".to_string(),
             path.parent()
                 .map(|dir| dir.to_string_lossy().to_string())
                 .unwrap_or_default(),
-        );
-    match builder.status() {
-        Ok(status) => Ok(status.code().unwrap_or(-1)),
-        Err(error) => Err(error.to_string()),
-    }
+        ),
+    ];
+    let resource = format!("pipeline “{pipeline_name}” on {file_name}");
+    shared
+        .request_exec_approval(&format!("autopilot:{pipeline_name}"), argv, env, resource)
+        .map(|approval| approval.id)
 }
 
 /// Fire every matching pipeline for a finished download, on a detached thread.
@@ -487,6 +490,7 @@ mod tests {
             manual_start: None,
             auto_named: None,
             note: None,
+            scan: None,
             needs_target: false,
             segments: Vec::new(),
         }
@@ -597,18 +601,18 @@ mod tests {
     }
 
     #[test]
-    fn a_real_zip_extracts_next_to_itself() {
+    fn a_fake_zip_reports_instead_of_crashing() {
         let dir = temp_dir("zip");
         let file = dir.join("bundle.zip");
         std::fs::write(&file, b"x").unwrap();
-        // Only run the real extraction when the tool is actually installed.
-        if std::process::Command::new("unzip").arg("-v").output().is_err() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-        // A fake zip: unzip will fail, which is exactly what should be reported.
+        // Not a real archive: the extractor must say so, and the destination
+        // folder must be gone again afterwards (fail closed, no litter).
         let error = extract(&file).unwrap_err();
-        assert!(error.contains("unzip exited") || error.contains("not installed"), "got: {error}");
+        assert!(!error.is_empty(), "the error should say why");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|entry| entry.unwrap().file_name() == "bundle.zip"),
+            "a failed extraction must not leave a partial folder behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

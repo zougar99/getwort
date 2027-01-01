@@ -15,9 +15,11 @@ import { FinishedPage } from './components/FinishedPage';
 import { MissionControl } from './components/MissionControl';
 import { Sidebar } from './components/Sidebar';
 import { SORT_ORDER, Toolbar, type SortKey } from './components/Toolbar';
+import { ApprovalsDock } from './components/ApprovalsDock';
 import { Toasts } from './components/Toasts';
 import { hasSyntax, matchDownload, parseQuery } from './search';
 import { isRtl, resolveLang, useT } from './i18n';
+import { BINDINGS, matches, type ActionId } from './shortcuts';
 import {
   Command as CommandIcon,
   Download as DownloadIcon,
@@ -48,7 +50,7 @@ function computeStats(downloads: Download[]): Stats {
 }
 
 export default function App() {
-  const { downloads, settings, system, connected, ready, capture, done } = useApp();
+  const { downloads, settings, system, connected, ready, captures, done } = useApp();
 
   // The clipboard watcher lives and dies with the setting. The browser only
   // lets a focused page read the clipboard, so this runs while the window is in
@@ -58,7 +60,7 @@ export default function App() {
     return startClipboardWatch((url) => {
       // One dialog at a time: a second link arriving mid-answer would replace
       // the question the user is already looking at.
-      if (getState().capture) return;
+      if (getState().captures.length > 0) return;
       void actions.addFromClipboard(url);
     });
   }, [settings?.clipboardWatch]);
@@ -244,35 +246,58 @@ export default function App() {
     setAddOpen(true);
   };
 
+  /**
+   * One handler per action in `shortcuts.ts`. The `Record<ActionId, …>` type is the
+   * point: a binding added to the table without an action here fails `tsc`, so the
+   * settings list cannot promise a key the window does not answer.
+   */
+  const shortcutActions: Record<ActionId, () => void> = {
+    new: () => openAdd(),
+    palette: () => setPaletteOpen((open) => !open),
+    search: () => {
+      const field = document.querySelector('.search-field input') as HTMLInputElement | null;
+      field?.focus();
+      field?.select();
+    },
+    'select-all': () => setCheckedIds(filtered.map((download) => download.id)),
+    escape: () => {
+      if (paletteOpen) setPaletteOpen(false);
+      else if (addOpen) setAddOpen(false);
+      else if (settingsOpen) setSettingsOpen(false);
+      else if (selectedId) setSelectedId(null);
+      else if (checkedIds.length) setCheckedIds([]);
+    },
+  };
+  const shortcutActionsRef = useRef(shortcutActions);
+  shortcutActionsRef.current = shortcutActions;
+
+  // Read inside the window listener, which is registered once: a dialog being open has to be read
+  // from a ref, or the handler would close over the state as it was when the effect first ran.
+  const dialogOpen = paletteOpen || addOpen || settingsOpen;
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const typing = target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName);
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') {
+      const typing = Boolean(target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+      for (const binding of BINDINGS) {
+        if (!matches(event, binding)) continue;
+        // Escape is the one key a dialog answers itself; the window only hears it when no
+        // dialog is open, because `Modal` stops the propagation of its own Escape.
+        // A field keeps the keys that belong to a field (Ctrl+A, `/`) and the window keeps the rest.
+        if (typing && !binding.whileTyping) continue;
+        // A dialog owns the keyboard while it is open: only Escape (handled by `Modal` itself) gets
+        // through, so Ctrl+A inside the add dialog selects the URL being typed, not the list behind it.
+        if (dialogOpenRef.current && binding.action !== 'escape') continue;
         event.preventDefault();
-        openAdd();
+        shortcutActionsRef.current[binding.action]();
         return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
-        return;
-      }
-      if (event.key === 'Escape') {
-        if (paletteOpen) setPaletteOpen(false);
-        else if (addOpen) setAddOpen(false);
-        else if (settingsOpen) setSettingsOpen(false);
-        else if (selectedId) setSelectedId(null);
-        return;
-      }
-      if (!typing && event.key === '/') {
-        event.preventDefault();
-        (document.querySelector('.search-field input') as HTMLInputElement | null)?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [addOpen, settingsOpen, selectedId, paletteOpen]);
+  }, []);
 
   // Paste a link anywhere → offer to download it.
   useEffect(() => {
@@ -403,6 +428,19 @@ export default function App() {
   return (
     <>
       <div className={`app${selected ? ' has-details' : ''}`}>
+        {/* The toolbar, the sidebar and the counts come before the list in the tab order, which is
+            a lot of Tab presses to reach the thing the app is for. This jumps the focus to the
+            content; it stays out of sight until it has the focus itself. */}
+        <a
+          className="skip-link"
+          href="#main"
+          onClick={(event) => {
+            event.preventDefault();
+            document.getElementById('main')?.focus();
+          }}
+        >
+          {t('a11y.skipToContent')}
+        </a>
         <Sidebar
           view={view}
           onView={setView}
@@ -418,7 +456,7 @@ export default function App() {
           onSettings={() => setSettingsOpen(true)}
         />
 
-        <main className="main">
+        <main className="main" id="main" tabIndex={-1}>
           {view === 'mission' ? (
             <>
               <header className="topbar">
@@ -509,8 +547,8 @@ export default function App() {
             ) : null}
 
             {checked.length > 0 ? (
-              <div className="bulk-bar" role="region" aria-label="Bulk actions">
-                <span className="bulk-count">
+              <div className="bulk-bar" role="region" aria-label={t('bulk.label')}>
+                <span className="bulk-count" aria-live="polite">
                   {checked.length} {t('common.selected')}
                 </span>
                 <div className="bulk-actions">
@@ -528,7 +566,7 @@ export default function App() {
                   </button>
                   <select
                     className="input mono select-inline"
-                    aria-label="Set priority"
+                    aria-label={t('bulk.priority')}
                     value=""
                     onChange={(event) => {
                       const value = Number(event.target.value);
@@ -601,8 +639,16 @@ export default function App() {
         <AddDownloadModal settings={settings} initialText={addText} onClose={() => setAddOpen(false)} />
       ) : null}
 
-      {capture && settings ? (
-        <SaveDialog download={capture} onClose={() => actions.dismissCapture(capture.id)} />
+      {/* One dialog at a time, but the queue is real: answering the head
+          surfaces the next still-waiting capture — nothing is replaced or
+          dropped. `key` forces a remount so a different id never shows stale
+          name/dir state from the previous dialog. */}
+      {captures.length > 0 && settings ? (
+        <SaveDialog
+          key={captures[0]!.id}
+          download={captures[0]!}
+          onClose={() => actions.dismissCapture(captures[0]!.id)}
+        />
       ) : null}
 
       {done && settings && settings.doneDialog !== false ? (
@@ -625,6 +671,7 @@ export default function App() {
 
       {paletteOpen ? <CommandPalette commands={commands} onClose={() => setPaletteOpen(false)} /> : null}
 
+      <ApprovalsDock />
       <Toasts />
     </>
   );

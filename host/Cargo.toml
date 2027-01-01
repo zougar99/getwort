@@ -1,0 +1,18 @@
+[package]
+name = "getwort-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GetWort native messaging host: the browser's own pipe to the engine."
+
+# Deliberately its own binary and its own crate. The browser launches *this*,
+# never the server: a host that can also start an HTTP server is a host whose
+# manifest points at the wrong program the first time somebody moves a file.
+[[bin]]
+name = "getwort-host"
+path = "src/main.rs"
+
+[dependencies]
+getwort-engine = { path = "../engine" }
+anyhow = "1"

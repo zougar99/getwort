@@ -12,7 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(join(here, '..', 'background.js'), 'utf8');
+// The built service worker: one script, so the functions are all in one place no
+// matter which module they came from. It is what a browser runs, and the build
+// must have happened first (`npm test` does that).
+const source = readFileSync(join(here, '..', 'dist', 'chrome', 'background.js'), 'utf8');
 
 /** Slice a top-level `function name(...) { ... }` out of the file by brace count. */
 function extractFunction(name) {
@@ -34,7 +37,9 @@ function extractFunction(name) {
 
 /** Slice a top-level `const name = ...;` (single statement, next line starts with a non-space). */
 function extractConst(name) {
-  const match = new RegExp(`^const ${name} = [^\\n]+;`, 'm').exec(source);
+  // esbuild emits `var` for a hoisted top-level `const`, and indents inside the
+  // bundle's wrapper, so the anchor is the name rather than the keyword.
+  const match = new RegExp(`^\\s*(?:const|var|let) ${name} = [^\\n]+;`, 'm').exec(source);
   if (!match) throw new Error(`const ${name} not found`);
   return match[0];
 }

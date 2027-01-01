@@ -24,7 +24,7 @@ $ getwort-server --fix-native-host
 
 ```console
 $ getwort-server --native-status
-$ getwort-server --doctor
+$ getwort-host --doctor
 ```
 
 **ملف سكريبت، إلا التطبيق اللي عندك قديم وما عندوش هاد الأمر:**
@@ -68,10 +68,10 @@ Linux/macOS:  sh scripts/fix-browser-host.sh /path/to/getwort-server
 ### 2. بالأمر (نسخة جديدة)
 
 ```console
-$ getwort-server --install-native-host
+$ getwort-host --install-native-host
   2 manifest(s) written for com.getwort.host
   Firefox matches the add-on id: getwort@zougar99.github.io
-$ getwort-server --doctor
+$ getwort-host --doctor
   problems    none
 ```
 
@@ -98,7 +98,7 @@ reg add "HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host" /ve /t REG
 ## التأكد بلي دار
 
 ```console
-$ getwort-server --doctor
+$ getwort-host --doctor
   firefox id  getwort@zougar99.github.io
   binaries    … exists
   allowed     getwort@zougar99.github.io, getwort@local

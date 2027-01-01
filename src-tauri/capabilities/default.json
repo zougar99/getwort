@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window may use Tauri's core surface and call the app's own commands. No filesystem, shell, http, dialog or updater plugin is compiled in (see src-tauri/Cargo.toml), so there is nothing else to grant: the app talks to its engine over the engine's own HTTP API, which the CSP limits to loopback.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

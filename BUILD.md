@@ -7,6 +7,20 @@ releases were marked pre-release answered `404` to the update check, and the
 extension cancelled the browser's copy of a download *before* asking the app
 whether it wanted it.
 
+## Offline builds (Rust)
+
+`vendor.sh setup` creates `.cargo/config.toml` (not committed) that replaces
+crates.io with a `vendor/` directory which is **not** in git. On a fresh
+clone, run this once before any offline cargo command:
+
+```bash
+tools/vendor/vendor.sh setup
+```
+
+then use `--locked --offline` as usual. Verification, regeneration, recovery
+and the durable vendor backup are documented in
+[docs/offline-vendor.md](docs/offline-vendor.md).
+
 Pick a path.
 
 ---
@@ -79,11 +93,21 @@ extension/dist/chrome/      → chrome://extensions → Developer mode → Load 
 extension/dist/firefox/     → about:debugging → This Firefox → Load Temporary Add-on
 ```
 
-or build it fresh (needs `node` and `zip`):
+or build it fresh (needs `node` — not `zip`: the archives are written by
+`extension/scripts/zip.mjs`, which sorts entries and pins timestamps so a rebuild
+produces the same bytes):
 
 ```bash
-cd extension && ./build.sh      # → dist/GetWort-1.8.1-{chrome,firefox}.zip
+npm ci                          # once, from the repository root
+npm run build --workspace extension   # → extension/dist/GetWort-<version>-{chrome,firefox}.zip
+# or, the old way, which is now a one-line wrapper:
+cd extension && ./build.sh
 ```
+
+The sources are TypeScript in `extension/src/`: `background.ts` is the MV3 service
+worker (bundled with `lib/transport.ts`, `lib/settings.ts`, `lib/protocol.ts`),
+the pages and content scripts are transpiled beside it, and `dist/{chrome,firefox}`
+are the unpacked packages with their own generated manifests.
 
 Pair the **same generation** of both halves. An old app with a new extension (or
 the reverse) is a protocol mismatch that looks like a bug.
@@ -107,10 +131,46 @@ to the executable, or `GETWORT_PORTABLE=1`).
 
 * **Not code-signed.** Windows SmartScreen will warn; *More info → Run anyway*.
   No signing key exists in the workflow, so this stays true until one is added.
-* **Untested.** The changes on this branch were written without a Rust toolchain
-  and without running anything: `tree-sitter` and `node --check` are the only
-  checks that ran. The first real compile is yours.
+* **What is proven, and where.** Every claim this branch makes is asserted by a CI
+  job whose output is pasted into a pull-request comment, because artifacts expire:
+  the engine's tests, both apps compiling on Ubuntu and Windows, the extension's
+  six behaviour suites, the workflow files parsing, the Windows install → download →
+  token → 401 → uninstall cycle, and a real browser loading the built package and
+  talking to a real `getwort-host` (see §D). There is no macOS job and no signed
+  release.
 * **No torrents.** `/api/video` (yt-dlp) exists; a BitTorrent engine does not.
 * **No single instance.** A second launch starts a second engine on the next
   free port. `tauri-plugin-single-instance` fixes it in three lines, but adding
   the dependency needs a `Cargo.lock` refresh, which needs this build.
+
+## D. The browser test, by hand
+
+Two programs, no browser first: if the host cannot start, this says why in seconds.
+
+```bash
+node extension/test/browser/host-ping.mjs        # builds nothing; uses target/release/getwort-host
+```
+
+It spawns the host with the argument a browser passes
+(`chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/`), writes a framed
+`{"cmd":"ping"}`, and asserts the reply carries the engine's port. Run it while an
+engine is up; `getwort-server` writes `api_token` in its data directory and the
+host picks it up from there.
+
+Then the whole thing in a browser — Playwright's Chromium, because branded Chrome
+no longer honours `--load-extension`:
+
+```bash
+npm ci && npm run build --workspace extension
+npm install --no-save playwright@1.49.1 && npx playwright install chromium
+GETWORT_E2E_HEADFUL=1 GETWORT_ENGINE_PORT=5178 \
+  node extension/test/browser/chrome-e2e.mjs
+```
+
+`e2e.json` and `popup.png` land next to the script. The e2e resolves the host
+through the registry on Windows; on Linux it copies the *installed* manifest into
+the profile as well, and on this account's Playwright build that was not enough —
+a Chromium started with `--user-data-dir` reads hosts from the profile, and it
+reported "Native host has exited" without ever running the manifest's `path`
+(documented in `docs/ARCHITECTURE.md` §4b). The CI job therefore runs it on
+`windows-latest`.

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { CornerDownLeft, Search } from './Icons';
+import { useDialogFocus } from '../dialog';
 
 export interface Command {
   id: string;
@@ -22,10 +23,14 @@ export function CommandPalette({ commands, onClose }: Props) {
   const [index, setIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+  // The palette says `aria-modal="true"`, so it has to behave like one: Tab stays inside, Escape
+  // closes it, and the focus goes back to whatever opened it. It used to take the focus and keep
+  // none of those promises — Tab walked out of it and nothing came back.
+  useDialogFocus({ ref: rootRef, onClose: () => onCloseRef.current() });
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -55,11 +60,12 @@ export function CommandPalette({ commands, onClose }: Props) {
 
   return (
     <div className="palette-host" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Command palette" ref={rootRef}>
         <div className="palette-search">
           <Search size={16} />
           <input
             ref={inputRef}
+            data-autofocus
             value={query}
             placeholder="Type a command, a filter or a file name…"
             aria-label="Command palette search"
@@ -74,9 +80,6 @@ export function CommandPalette({ commands, onClose }: Props) {
               } else if (event.key === 'Enter') {
                 event.preventDefault();
                 run(filtered[index]);
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
-                onClose();
               }
             }}
           />

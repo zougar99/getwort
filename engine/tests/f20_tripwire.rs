@@ -56,6 +56,7 @@ async fn unauthenticated_caller_cannot_arm_a_completion_command() {
         host: "127.0.0.1".to_string(),
         data_dir: Some(root.join("data")),
         desktop: false,
+        store: None,
     })
     .await
     .expect("engine should start");

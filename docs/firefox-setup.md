@@ -38,7 +38,7 @@ stop the browser, e.g.
 ## 1. Write the host manifest
 
 ```console
-$ getwort-server --install-native-host            # no argument: the ids this build ships
+$ getwort-host --install-native-host            # no argument: the ids this build ships
   2 manifest(s) written for com.getwort.host
   Firefox matches the add-on id: getwort@zougar99.github.io
   · ~/.mozilla/native-messaging-hosts/com.getwort.host.json

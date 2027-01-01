@@ -6,7 +6,7 @@ does not need a GetWort app: it opens LocalSend, sees **GetWort** in the device
 list, picks files, and they land in the download folder.
 
 ```console
-$ getwort-server --doctor            # is the app running?
+$ getwort-host --doctor            # is the app running?
 $ getwort lan start --pin 123456
 {
   "running": true,

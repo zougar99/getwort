@@ -1,4 +1,7 @@
+import { engineBase, isDesktopShell } from './desktop';
+import { ipcRequest, ipcUsable, noteIpcFailure, type IpcMethod } from './ipc';
 import type {
+  Approval,
   DailyReport,
   Download,
   HistoryReport,
@@ -13,16 +16,46 @@ import type {
   Pipeline,
   PipelineTemplate,
   PilotRun,
+  SecuritySummary,
   Settings,
   Stats,
   StatsReport,
   SystemInfo,
+  QuarantineEntry,
+  QuarantineIntegrity,
+  QuarantineStatus,
   UpdateReport,
   WebhookResult,
 } from './types';
 
+/**
+ * Fold the `security` block the engine sends next to `settings` into the
+ * settings object the UI already threads everywhere. The values themselves are
+ * never on the wire; this is only "is there a token, is a window open".
+ */
+function mergeSecurity<T extends { settings: Settings; security?: SecuritySummary }>(
+  payload: T,
+): T {
+  return {
+    ...payload,
+    settings: { ...payload.settings, security: payload.security ?? payload.settings.security },
+  };
+}
+
 const TOKEN_KEY = 'getwort.token';
 
+/**
+ * There is no `shellToken` any more, and its absence is the point: the desktop's
+ * requests go through `api_request` (the shell adds the engine's token in process)
+ * and its events arrive over the shell's channel, so the document is given no
+ * token to hold. What remains below is the *browser* path — a tab that paired, or
+ * one the user pasted a token into — and the shell's own 401 message.
+ */
+
+/** True when this page is the desktop shell, where a 401 means a broken shell. */
+const inShell = isDesktopShell();
+
+/** The token from `localStorage` — the plain-browser path, no longer the primary one. */
 function storedToken(): string {
   try {
     return localStorage.getItem(TOKEN_KEY) ?? '';
@@ -31,13 +64,76 @@ function storedToken(): string {
   }
 }
 
+/** A token the page adopted at runtime — set, rotated or generated in Settings. */
+let adoptedToken = '';
+
+/**
+ * Use `token` for every later request. Called when the user sets or generates a
+ * token in Settings: without it the page would keep presenting the one it started
+ * with and the engine would answer 401 to the request that saved it.
+ */
+export function adoptToken(token: string): void {
+  adoptedToken = token.trim();
+}
+
+function currentToken(): string {
+  return adoptedToken || storedToken();
+}
+
 function authHeaders(): Record<string, string> {
-  const token = storedToken();
+  const token = currentToken();
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
-  const res = await fetch(path, {
+/**
+ * The one shell attempt currently outstanding, if any.
+ *
+ * Concurrent callers arriving while a shell request is in flight wait for its
+ * verdict instead of racing their own invoke at a shell that may be dead — a
+ * failing shell is invoked exactly once, and everyone behind the probe lands on
+ * HTTP. On a healthy shell the wait is only as long as the first round-trip, and
+ * the waiting callers still go through the shell themselves afterwards.
+ */
+let shellProbe: Promise<void> | null = null;
+
+/**
+ * Where a request goes: through the shell when it advertises the command, and over
+ * loopback HTTP otherwise.
+ *
+ * The IPC branch deliberately builds no headers at all — the shell holds the token
+ * and adds it in process, so a request stops carrying a credential the page could
+ * leak. The HTTP branch is the browser tab, the Vite dev server and the smoke
+ * tests, unchanged. The event stream is still HTTP and still uses the injected
+ * token (`EventSource` cannot send a header); `docs/architecture/DESKTOP-BRIDGE.md`
+ * records that as the remaining half.
+ */
+async function send(path: string, init?: RequestInit) {
+  if (ipcUsable()) {
+    if (shellProbe) {
+      // Let the in-flight probe settle first: if the shell fails it, the
+      // latch flips before we choose where this request goes.
+      await shellProbe;
+    }
+  }
+  if (ipcUsable()) {
+    const method = (init?.method ?? 'GET').toUpperCase() as IpcMethod;
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    const attempt = ipcRequest(method, path, body);
+    const marker = attempt.then(
+      () => undefined,
+      () => undefined,
+    );
+    shellProbe = marker;
+    const reply = await attempt;
+    if (shellProbe === marker) shellProbe = null;
+    // Status 0 is the shell's own failure (it vanished, or the command threw).
+    // Any other status is the engine's answer and is returned as it stands, so a
+    // 401 stays a 401 and keeps the error the user should read.
+    if (reply.status !== 0) return reply;
+    noteIpcFailure();
+    console.warn('[getwort] the desktop shell could not proxy a request; using HTTP instead');
+  }
+  return fetch(engineBase() + path, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -45,9 +141,22 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
       ...(init?.headers ?? {}),
     },
   });
+}
+
+async function request<T>(path: string, init?: RequestInit, retry = true): Promise<T> {
+  const res = await send(path, init);
 
   if (res.status === 401 && retry) {
-    // Ask once, then retry with the new token.
+    if (inShell) {
+      // The shell injected a token and the engine refused it. Asking the user to
+      // type one would be a worse guess than saying what happened: the usual
+      // cause is an engine whose state.json belongs to another profile or a
+      // portable folder that moved.
+      throw new Error(
+        'The GetWort app could not authenticate to its own engine. Restart the app; if it keeps happening, check that the data folder belongs to this install.',
+      );
+    }
+    // A plain browser tab — the dev path — still asks once and retries.
     const token = window.prompt('This GetWort engine needs its API token:');
     if (token && token.trim()) {
       try {
@@ -179,7 +288,13 @@ export const api = {
     }),
 
   state: () =>
-    request<{ downloads: Download[]; settings: Settings; system: SystemInfo; stats: Stats }>('/api/state'),
+    request<{
+      downloads: Download[];
+      settings: Settings;
+      security?: SecuritySummary;
+      system: SystemInfo;
+      stats: Stats;
+    }>('/api/state').then(mergeSecurity),
 
   // Resolve a video/audio page with yt-dlp, then download it like anything else.
   videoProbe: (url: string) => request<VideoProbe>(`/api/video?url=${encodeURIComponent(url)}`),
@@ -259,13 +374,21 @@ export const api = {
       body: JSON.stringify({ action }),
     }),
 
-  settings: () => request<Settings>('/api/settings'),
+  // The credential *values* are not on the wire any more (audit S3); `security`
+  // says whether they exist, and the desktop shell supplies the values over IPC.
+  settings: () =>
+    request<{ settings: Settings; security?: SecuritySummary }>('/api/settings').then(
+      (payload) => ({ ...payload.settings, security: payload.security }),
+    ),
 
   updateSettings: (patch: Partial<Settings>) =>
-    request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+    request<{ settings: Settings; security?: SecuritySummary; system: SystemInfo }>(
+      '/api/settings',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ).then(mergeSecurity),
 
   history: () => request<HistoryReport>('/api/history'),
 
@@ -289,6 +412,46 @@ export const api = {
 
   pipelines: () =>
     request<{ pipelines: Pipeline[]; templates: PipelineTemplate[] }>('/api/pipelines'),
+
+  approvals: () => request<{ approvals: Approval[] }>('/api/approvals'),
+
+  approveApproval: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/approvals/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    }),
+
+  denyApproval: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/approvals/${encodeURIComponent(id)}/deny`, {
+      method: 'POST',
+    }),
+
+  // Issue #56 — quarantine is always a human decision; the engine never moves
+  // or deletes a file on its own.
+  quarantineList: () => request<{ entries: QuarantineStatus[] }>('/api/quarantine'),
+
+  quarantineAdd: (downloadId: string) =>
+    request<{ ok: boolean; entry: QuarantineEntry }>('/api/quarantine', {
+      method: 'POST',
+      body: JSON.stringify({ downloadId }),
+    }),
+
+  quarantineVerify: (id: string) =>
+    request<{ ok: boolean; integrity: QuarantineIntegrity }>('/api/quarantine/verify', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+
+  quarantineRestore: (id: string, dest?: string) =>
+    request<{ ok: boolean; path: string }>('/api/quarantine/restore', {
+      method: 'POST',
+      body: JSON.stringify(dest ? { id, dest } : { id }),
+    }),
+
+  quarantineDelete: (id: string) =>
+    request<{ ok: boolean; id: string }>('/api/quarantine/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
 
   savePipelines: (pipelines: Pipeline[]) =>
     request<{ settings: Settings; system: SystemInfo }>('/api/settings', {
@@ -340,8 +503,23 @@ export const api = {
     }),
 };
 
-/** EventSource cannot set headers, so the token rides in the query string. */
-export function eventsUrl(): string {
-  const token = storedToken();
-  return token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+/**
+ * The live stream's URL, obtained the only way that is safe to put in a browser URL.
+ *
+ * `EventSource` cannot set a header, and the API token must never ride in a URL —
+ * URLs end up in proxy logs, browser history and crash dumps. So the engine issues
+ * a short-lived, single-use ticket for exactly this stream: 30 seconds, one use,
+ * bound to nothing else. A leaked ticket is spent or expired by the time it is
+ * read; a leaked API token is the engine.
+ */
+export async function eventsUrl(): Promise<string> {
+  const { ticket } = await request<{ ticket: string }>('/api/events/ticket', {
+    method: 'POST',
+    body: '{}',
+  });
+  if (!ticket) {
+    throw new Error('The engine did not issue an event ticket; live updates are unavailable.');
+  }
+  const base = engineBase();
+  return `${base}/api/events?ticket=${encodeURIComponent(ticket)}`;
 }

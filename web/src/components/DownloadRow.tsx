@@ -66,6 +66,31 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
               <span style={{ color: 'var(--success)' }}>Checksum verified</span>
             </>
           ) : null}
+          {download.scan && download.scan.result !== 'skipped' ? (
+            <>
+              <i className="sep" />
+              <span
+                className="scan-verdict"
+                style={{
+                  color:
+                    download.scan.result === 'infected'
+                      ? 'var(--danger, #e5534b)'
+                      : download.scan.result === 'error'
+                        ? 'var(--warning, #d29922)'
+                        : 'var(--success)',
+                }}
+                title={
+                  'detail' in download.scan ? download.scan.detail : 'Scanned on completion'
+                }
+              >
+                {download.scan.result === 'infected'
+                  ? 'Scanner found a threat'
+                  : download.scan.result === 'error'
+                    ? 'Scan failed'
+                    : 'Scanned clean'}
+              </span>
+            </>
+          ) : null}
         </>
       );
     }
@@ -129,6 +154,12 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
           onSelect(download.id);
         }
         if (event.key === 'o' && isDone) void actions.open(download.id);
+        // `x` ticks the row the focus is on, so a multi-selection can be built without a mouse:
+        // Tab to a row, x, Tab on, x. Shift+x extends from the last ticked row, like Shift+click.
+        if (event.key.toLowerCase() === 'x' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          onSelect(download.id, { toggle: true, range: event.shiftKey });
+        }
       }}
       onDoubleClick={() => {
         if (isDone) void actions.open(download.id);
@@ -282,6 +313,21 @@ export function DownloadRow({ download, selected, checked = false, selecting = f
             <External size={15} />
           </button>
         )}
+
+        {isDone && download.scan?.result === 'infected' ? (
+          <button
+            className="icon-btn danger"
+            title="Move the file to quarantine"
+            aria-label={`Move ${download.fileName} to quarantine`}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void actions.quarantineDownload(download.id);
+            }}
+          >
+            <Archive size={15} />
+          </button>
+        ) : null}
 
         <button
           className="icon-btn"

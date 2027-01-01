@@ -1,0 +1,57 @@
+# SHA256 — Stage 1 security completion, 2026-12-20 (round 3)
+# Base 4790ed5 → tree at 6cb96dd562fddf9dd69a12715fd7aebc162a80c9 (patch cut there;
+# this manifest is committed with the patch).
+# Cargo.lock e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2 (unchanged)
+
+771f89c9dd0fe4878bbfd15a547eb6502e29df72c4ffcd6b8acc805d4b555abc  docs/audit/STAGE1-SEC-COMPLETION-2026-12-20.md
+e1393ccd9ecc5b0acf6290a1906720992ddd784bf3ca7765ecefcfb912187a86  docs/audit/STAGE1-ACCEPTANCE-MATRIX.md
+072322627df958dd3175b13a16b0c60cadd8a67a3b9e48f4e68c02f58f85ffeb  docs/audit/STAGE1-SEC-REGISTER.md
+2f0e4bce6dbcef5f4c7b501b107474d06aae657fa3737241e89559ef0ecc9f63  docs/audit/patches/STAGE1-CUMULATIVE.patch
+b5696018f5c9a9620ee524573b9a69f02bda7f1cb6fc8f6913ef3d5b743a2df1  docs/audit/patches/R10-quarantine-wip-2026-12-20.patch
+ccc1c0ee13b662a3b601249377eab05c35db8c074d108041b9144c16365e556a  docs/audit/patches/STAGE1-WP4-SEC-13.patch
+a6a0f6cc4d1c5056dc498efe727b9d4f638300cb058e01dcb91234706af8e9a5  docs/audit/BUILD-REPORT-2026-12-20.md
+7f509b8f0b28f02e430b8363621ef4b7c8549fdab4417b2c7a567df0263a5200  engine/tests/mandatory_auth.rs
+2952010cf40f669c26b63c06bb8e533d91eeae5c530e44d7d5b5041adc00b122  engine/tests/approvals.rs
+f3fa4c6922d94d6800aec380902a714b7b36ef3fff8c5ac5bd2b877daf9dfd9b  engine/tests/engine.rs
+d31293a7d6f1a014305fcb8231fbbcecb1d0b0090f2b5c301a2ad278aa14a14c  engine/tests/f20_tripwire.rs
+eb1f0cd25d2bb853e29697586b5cc72963dddfc4b6e1d76c9c6955b5e42976c6  engine/tests/roots_gate.rs
+83f615c0420ef03a00c94ac6c59ba4fa62385db34716ea79ce5c5a29217f67d8  engine/tests/native_install_gate.rs
+91fbde974e45b01d5a51a1326671fe7d99d82c48dd1a6654e6c563f26605110a  engine/src/api/auth.rs
+21135d21d186e817a336abeff7934a13b5f228fc3b06b273129f9f2a9f980163  engine/src/approval.rs
+2f884fd00ab1f3e85de3a32d139ee0a99421ad8434a5811ef55bcdaf391334c9  engine/src/shelltok.rs
+80725fe3a699d2bfc7f038df9294d8c7afe7f8dd0de504f52dfccd353b35a3bf  engine/src/policy.rs
+0d88d29139143413b54ce1da11f3056e6f28ea418d5d9923f573c32be0458155  engine/src/secrets.rs
+09003642478f08deaa387bcef30bdb8f46fa25686e59a781adc6387a0e0ab415  engine/src/archive.rs
+3fc32f1d2ef1f132c006d59565daac1b0af6caf75a4787ad53f31159a7b52797  engine/src/inflate.rs
+e87a242e08568459ed59887b4888cf70aa6136cee222c29aec87440d9a9a0e9b  engine/src/types.rs
+2b1854fad5e69499ea72fa7604e61217e4dd4f4c15642e664cced24257d1cb15  engine/src/manager.rs
+4374b67f6b3c164fa2aaeb07a24046b5c1465a98bcd0168b0c0c75d73321a9fa  engine/src/lib.rs
+635ef3a133a809e7305d177e19d7fdea6d9c07664f96fcc66fd73df727d38d90  engine/src/native.rs
+5bf3d8877b3563554a082382f1d4154c11882cb8f3c50f2d1ca8cb34a017d92d  engine/src/pilot.rs
+02dad1588d3749bf265ff2a4c487b3afcd948e26521015ab32fb6a64efc516c8  engine/src/api/handlers/downloads.rs
+b13e6aa7d7dff1c6ecde7293569cb44a067f2314aa0434e9126cdec09e3c2622  engine/src/api/handlers/settings.rs
+8ed988ae66cf70e4246b2e7ab968259766366f555ccabf5324f703f15e8c9ab4  engine/src/api/handlers/system.rs
+ac1d8ebfdd797be308a1b4547502388330ebef2265f2eaad16289cb99bf2bb98  engine/src/api/handlers/hf.rs
+e98ea3abb6189136dd8c3d24f6742e8748bb2abe9a0a9b061829fbcdf510d38d  web/src/components/ApprovalsDock.tsx
+3cb90dbdfa2b7c6dcd262c75fb7db508a03ba394984e445c1ea4103e31cbb104  web/src/components/SettingsModal.tsx
+d69984fecf822c909effe3202b449477181cb3ca4d15e14f58d258efcf02d597  web/src/api.ts
+1e740a7f97f32e94a9086c8bc5d39f16ead547ed59098d57527ebac7aebf9cd5  web/src/ipc.ts
+9923e700aa6955ae368b16f2c2e9360aaa63aee5d7303a722270b838455a0250  web/src/types.ts
+d3308cb7e05705a3bdc52c665f96ef4ae8f78e890c93cf5da076eb34f8f713c2  web/test/ipc.mjs
+71a74c4bc95f76cca7640b0b389f3ee12e6722c9d3fb762dbea23d32340da1f6  extension/src/lib/transport.ts
+6936e7860c23b022542ab825cc84fb8f43ddd6c3bb6020880f73ce3863c7463c  extension/dist/GetWort-1.6.0-chrome.zip
+2a4cc96f4f9405f99b6000c307db56cb26672fb7ad1299e2154be9b145b4617f  extension/dist/GetWort-1.6.0-firefox.zip
+08743528f86a8d0f34a9a6999d96395ae4f89afa7118a21a5a3d79365abeeffc  tools/vendor/vendor.sh
+af2d676b066b33ce6d4036d878a78e30464d440eef33dec95a9a3092dcf15e5b  tools/vendor/verify.py
+9685addb82421040b055d0842c6201b602b7534c7b7b3e00bd8df4405540a958  tools/vendor/crate-import.py
+eada7b5298336e4b61bc4a0cae75b70b0a533a48e0ae51d4e170f4868d8e0961  docs/offline-vendor.md
+890db2daa4c61eb21235966c05622f1c0d5c2e4b9794ff4f9e3a999c34f90310  BUILD.md
+e804ae94f2f5e992a808bd130ab8ff9b267224faf03627d1ff51e3a3f8e7d2d2  Cargo.lock
+
+# Durable backup — Stage 1, round 3
+# A git bundle of all refs is regenerated outside Git at
+# build-out/getwort-stage1-2026-12-28.bundle after the commit carrying this
+# manifest, with `git bundle create ... --all`; verify with
+# `git bundle verify` and `git fsck` — a bundle does not embed its own
+# hash, so none is claimed here.
+

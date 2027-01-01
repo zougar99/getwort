@@ -1,0 +1,18 @@
+{
+  "name": "@getwort/extension",
+  "version": "1.6.0",
+  "private": true,
+  "description": "GetWort browser extension: click capture, download take-over, link grabber, media sniffing, native-messaging transport.",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:all": "tsc -p tsconfig.all.json --noEmit",
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.2"
+  }
+}

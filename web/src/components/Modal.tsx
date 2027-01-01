@@ -1,5 +1,6 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { X } from './Icons';
+import { useDialogFocus } from '../dialog';
 
 interface ModalProps {
   title: string;
@@ -15,28 +16,11 @@ interface ModalProps {
 
 export function Modal({ title, subtitle, icon, children, footer, onClose, width, label, className }: ModalProps) {
   const ref = useRef<HTMLDivElement>(null);
+  // Trapping, Escape and handing the focus back are the dialog contract in `../dialog`, shared with
+  // the command palette. `onClose` is re-read on every render, so the hook can register once.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener('keydown', onKey);
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const focusable = ref.current?.querySelector<HTMLElement>(
-      'input, textarea, button, [tabindex]:not([tabindex="-1"])',
-    );
-    window.setTimeout(() => focusable?.focus(), 40);
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = previous;
-    };
-  }, []);
+  useDialogFocus({ ref, onClose: () => onCloseRef.current() });
 
   return (
     <div

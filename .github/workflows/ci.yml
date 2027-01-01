@@ -22,24 +22,98 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
       - name: cargo test
         shell: bash
-        run: cargo test --locked -p getwort-engine --all-targets 2>&1 | tee build.log
+        run: cargo test --locked --offline -p getwort-engine -p getwort-host --all-targets 2>&1 | tee build.log
+      # The recovery tests kill a real process, so they print what they measured:
+      # a number in a passing run is evidence, and a number nobody can read is a
+      # claim. `--nocapture` is what puts those lines in the log.
+      - name: Recovery · kill, resume, checksum
+        shell: bash
+        run: cargo test --locked --offline -p getwort-engine --test recovery -- --nocapture 2>&1 | tee recovery.log
+      # A process-level smoke check on the runner: the engine binary is started
+      # against a throwaway data dir and must answer /api/health over loopback.
+      # This is process execution, not a claim about any desktop or browser UI.
+      - name: Engine · process smoke (Linux)
+        shell: bash
+        run: |
+          cargo build --locked --offline -p getwort-engine --bin getwort-server 2>&1 | tee smoke-build.log
+          SMOKE=$(mktemp -d)
+          GETWORT_PORT=5197 GETWORT_DATA_DIR="$SMOKE/data" HOME="$SMOKE/home" \
+            ./target/debug/getwort-server > smoke-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS --max-time 2 http://127.0.0.1:5197/api/health > smoke-health.json 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          cat smoke-health.json
+          python3 - <<'PY'
+          import json
+          body = json.load(open('smoke-health.json'))
+          assert body.get('ok') is True and body.get('engine') == 'rust', body
+          print('engine process smoke OK:', body.get('version'))
+          PY
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo '### Engine · cargo test failed'; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          # The failure first. A fifty-kilobyte tail can bury a one-line panic under
+          # the output of two hundred passing tests, and a comment that leads with
+          # noise gets diagnosed as the wrong failure.
+          {
+            echo '### Engine · cargo test failed'; echo
+            if [ -s vendor-ci.log ]; then
+              echo '<details><summary>vendor-ci.log (the vendor step output — it failed before cargo ran)</summary>'; echo; echo '```'
+              tail -c 40000 vendor-ci.log || true
+              echo '```'; echo '</details>'; echo
+            fi
+            echo 'The failure lines:'; echo '```'
+            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|left:|right:' build.log 2>/dev/null | tail -n 40 || true
+            echo '```'; echo
+            echo '<details><summary>the end of build.log</summary>'; echo; echo '```'
+            tail -c 30000 build.log 2>/dev/null || echo 'build.log was not written (the vendor step failed before cargo ran)'
+            echo '```'; echo '</details>'
+          } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
       # Job logs live behind storage this repository's own tooling cannot always
       # read, so the one thing that proves the tests actually ran - their names -
       # is published where anyone can read it: a single comment, edited in place.
       - name: Publish the test summary on the pull request
-        if: always() && github.event_name == 'pull_request'
+        # Also on a dispatch: a run with no pull_request event still has a pull
+        # request behind its branch, and a run whose log nobody can read (log
+        # storage is not always reachable from every network) has to put the
+        # evidence somewhere a human can open - a comment.
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -47,23 +121,136 @@ jobs:
             echo '<!-- getwort-test-summary -->'
             echo '### Engine · test summary'
             echo
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} · commit ${{ github.sha }}"
+            echo
             echo '```'
             grep -E '^(test |running |test result:)' build.log | sed 's/ \{2,\}/ /g' | tail -n 300 || echo 'build.log has no test lines'
             echo '```'
+            if [ -s recovery.log ] && grep -q 'getwort-measure' recovery.log; then
+              echo
+              echo 'What the kill measured:'
+              echo '```'
+              grep 'getwort-measure' recovery.log
+              echo '```'
+            fi
+            # A build that never reached the tests leaves no test lines at all.
+            # The tail of the log is then the only useful thing to publish, and
+            # job logs are not always reachable from the reporter's network.
+            if [ "${{ job.status }}" = "failure" ] && [ -s build.log ]; then
+              echo
+              echo '<details><summary>the end of build.log (the failure)</summary>'
+              echo
+              echo '```'
+              tail -c 12000 build.log | tail -n 200
+              echo '```'
+              echo '</details>'
+            fi
+            if [ "${{ job.status }}" = "failure" ] && [ -s vendor-ci.log ]; then
+              echo
+              echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'
+              echo
+              echo '```'
+              tail -c 12000 vendor-ci.log | tail -n 200 || true
+              echo '```'
+              echo '</details>'
+            fi
           } > summary.md
-          id=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" --paginate \
-                --jq '.[] | select(.body | contains("getwort-test-summary")) | .id' | head -n1)
-          if [ -n "$id" ]; then
-            gh api --method PATCH "repos/${{ github.repository }}/issues/comments/$id" -F body=@summary.md >/dev/null
-          else
-            gh api --method POST "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" -F body=@summary.md >/dev/null
-          fi
+          bash .github/scripts/upsert-comment.sh getwort-test-summary summary.md
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Cargo.lock
           path: Cargo.lock
           if-no-files-found: ignore
+
+  workspace:
+    name: Workspace · full unpruned build+test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux webview dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Workspace · full unpruned build+test — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; the tail of its output is"
+            echo "below. Job logs may not be readable from every network, so the evidence"
+            echo "comes first."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test --workspace (all targets)
+        shell: bash
+        run: cargo test --locked --offline --workspace --all-targets 2>&1 | tee workspace.log
+      - name: Publish the workspace failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Workspace · full unpruned build+test (${{ matrix.os }}) — the tests failed"; echo
+            echo 'The failure lines:'; echo '```'
+            grep -E 'panicked|^error|^error\[|^ *--> |test result: FAILED|failures:|^test result: ' workspace.log 2>/dev/null | tail -n 60 || true
+            echo '```'; echo
+            echo '<details><summary>the end of workspace.log</summary>'; echo; echo '```'
+            tail -c 40000 workspace.log 2>/dev/null || echo 'workspace.log was not written'
+            echo '```'; echo '</details>'
+            if [ -s host-doctor.log ]; then
+              echo; echo '<details><summary>host-doctor.log</summary>'; echo; echo '```'
+              tail -c 8000 host-doctor.log || true
+              echo '```'; echo '</details>'
+            fi
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      # The native host speaks the browser's protocol; prove the binary runs.
+      - name: Native host · --doctor runs (all platforms)
+        shell: bash
+        run: |
+          BIN=target/debug/getwort-host
+          if [ ! -f "$BIN" ] && [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --doctor 2>&1 | tee host-doctor.log || true
+          grep -q "getwort-host" host-doctor.log
 
   app:
     name: App · compile (${{ matrix.os }})
@@ -80,18 +267,64 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         shell: bash
-        run: cargo check --locked -p getwort-app --all-targets 2>&1 | tee build.log
+        run: cargo check --locked --offline -p getwort-app --all-targets 2>&1 | tee build.log
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo "### App · cargo check failed on ${{ matrix.os }}"; echo; echo '```'; tail -c 50000 build.log 2>/dev/null; echo '```'; } > comment.md
+          {
+            echo "### App · cargo check failed on ${{ matrix.os }}"; echo
+            if [ -s vendor-ci.log ]; then
+              echo '<details><summary>vendor-ci.log (the vendor step output — it failed before cargo ran)</summary>'; echo; echo '```'
+              tail -c 40000 vendor-ci.log || true
+              echo '```'; echo '</details>'; echo
+            fi
+            echo '```'
+            tail -c 50000 build.log 2>/dev/null || echo 'build.log was not written (the vendor step failed before cargo ran)'
+            echo '```'
+          } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+
+  workflows:
+    name: Workflows · every shell block parses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: pip install pyyaml
+        run: python3 -m pip install --quiet pyyaml
+      # A step whose shell cannot parse dies with "exit code 2" and no message,
+      # and the log is not always reachable. This says which step and which line.
+      - name: Parse every run body with bash -n
+        run: python3 scripts/check-workflow-shell.py
 
   web:
     name: UI · typecheck + build
@@ -109,6 +342,7 @@ jobs:
         run: git diff --exit-code --stat -- web/dist
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -116,43 +350,659 @@ jobs:
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
 
   extension:
-    name: Extension · syntax + lint
+    name: Extension · build + behaviour
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Every script must parse
+          cache: npm
+      - run: npm ci
+      - name: Typecheck the typed core
+        # `src/lib` (protocol, transport, settings) is strict. The pages are
+        # TypeScript that came from JavaScript; `typecheck:all` reports what is
+        # left to type, and a file moves into the strict project when it reaches
+        # zero — `background.ts` already did.
         run: |
-          set -e
-          for file in extension/*.js; do
-            node --check "$file"
-            echo "ok  $file"
-          done
-      - name: The sniffer must behave, not merely parse
-        # `node --check` proves the file parses. This runs the real functions,
-        # extracted from background.js at run time, against 26 cases.
-        run: node extension/test/sniffer.test.mjs 2>&1 | tee -a build.log
-      - name: The capture path must behave
-        # background.js in a VM with a `chrome` stand-in, against a local server
-        # that speaks both the v1.0.2 API and this branch's. 21 cases.
-        run: node extension/test/capture.test.mjs 2>&1 | tee -a build.log
-      - name: The verdict must name the first broken link
-        # diagnose.js is pure, so this is the real function the popup and the
-        # checks page call - 14 cases, including the order of the causes.
-        run: node extension/test/diagnose.test.mjs 2>&1 | tee -a build.log
-      - name: Build both archives
-        run: ./extension/build.sh 2>&1 | tee build.log
+          npm run typecheck --workspace extension 2>&1 | tee build.log
+          npm run typecheck:all --workspace extension 2>&1 | tee -a build.log || true
+          echo "### extension typecheck" >> "$GITHUB_STEP_SUMMARY"
+          grep -c "error TS" build.log | xargs -I{} echo "untyped-page errors remaining: {}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build both archives, then run every behaviour suite
+        # The suites run the *built* service worker, so the build has to be the
+        # thing under test — `test/run.mjs` builds first and refuses to skip it.
+        run: npm test --workspace extension 2>&1 | tee -a build.log
+      - name: One version, or no build
+        # Cargo.toml is the source; tauri.conf.json, package.json, manifest.json,
+        # Cargo.lock and the archive names are checked against it. The artifacts
+        # used to ship a desktop labelled 1.6.0 beside an extension labelled 2.2.0.
+        run: python3 scripts/check-version.py 2>&1 | tee -a build.log
+      - name: The same tree must build the same bytes
+        # The archives are written by scripts/zip.mjs, which sorts entries and pins
+        # every timestamp: a published SHA-256 only means something if a rebuild
+        # produces it too. Ten seconds now, or a checksum nobody can reproduce.
+        run: |
+          sha256sum extension/dist/*.zip > /tmp/first.txt
+          npm run build --workspace extension > /dev/null 2>&1
+          sha256sum -c /tmp/first.txt | tee -a build.log
       - name: Lint the Firefox build (manifest + API use)
         run: npx --yes web-ext@8 lint --source-dir extension/dist/firefox 2>&1 | tee -a build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: getwort-extension
+          path: |
+            extension/dist/GetWort-*-chrome.zip
+            extension/dist/GetWort-*-firefox.zip
+            extension/dist/SHA256SUMS.txt
+          if-no-files-found: error
       - name: Explain the failure on the pull request
         if: failure() && github.event_name == 'pull_request'
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          { echo '### Extension build or lint failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
+          { echo '### Extension build or typecheck failed'; echo; echo '```'; tail -c 30000 build.log 2>/dev/null; echo '```'; } > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - name: Publish the evidence on the pull request
+        # Every claim this job makes has to be readable in the pull request, not in
+        # a log that has expired by the time someone asks. Assertions, sizes,
+        # checksums, the rebuild comparison and the Firefox lint verdict, verbatim.
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          {
+            echo '### Extension · the built package, measured'
+            echo
+            echo '```'
+            grep -E '^(sniffer|capture|pairing|diagnose|i18n|compat): |^[0-9]+/[0-9]+ suites' build.log || true
+            echo
+            ls -l extension/dist/*.zip 2>/dev/null || true
+            sha256sum extension/dist/*.zip 2>/dev/null || true
+            echo
+            echo 'the same tree built a second time, compared:'
+            sha256sum -c /tmp/first.txt 2>/dev/null || echo '(the determinism step did not run)'
+            echo
+            unzip -l extension/dist/*-chrome.zip | tail -2 || true
+            echo '```'
+            echo
+            echo 'Firefox lint (`web-ext lint`):'
+            echo '```'
+            grep -iE -A3 'validation summary' build.log | tail -5 || echo '(no lint output)'
+            echo
+            grep 'untyped-page errors remaining' build.log | tail -1 || true
+            echo '```'
+          } > evidence.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
+
+  windows-browser:
+    name: Browser · a real browser loads the package and talks to the host
+    # Not "does it compile". A real Chrome, installed on the runner, loads the
+    # package this commit built, waits for the MV3 service worker, screenshots the
+    # popup, and opens the native messaging pipe to a `getwort-host` built from the
+    # same commit - which in turn talks to a real engine on loopback with a token
+    # the browser was never given. The distance between the proxied 200 and the
+    # direct 401 *is* the claim that the host authenticates.
+    #
+    # It is Chromium (the open-source build Playwright ships), not branded Google
+    # Chrome: Chrome stopped honouring `--load-extension` in 2025, so it can load an
+    # unpacked build only by hand. Chromium finds native hosts through
+    # `HKCU\Software\Chromium\NativeMessagingHosts`, one of the four keys
+    # `getwort-host --install-native-host` writes.
+    #
+    # Windows, not Linux, and for a reason that cost a day: a Chromium started with
+    # `--user-data-dir` resolves native hosts inside that profile on Linux, and with
+    # the manifest in six product directories *and* three system-wide ones *and* the
+    # profile itself, the Playwright build still reported "Native host has exited"
+    # without ever executing the manifest's `path` - a wrapper that logs its own argv
+    # never ran, while the extension's error did change from "not found" to "has
+    # exited", so something was read and it was not our file. Windows finds hosts
+    # through the registry, which is a path this branch proves by querying it three
+    # times: install here, runtime next door, uninstall after.
+    runs-on: windows-latest
+    needs: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Browser · a real browser loads the package and talks to the host — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace extension
+      - name: Build the programs the browser will actually start
+        run: cargo build --locked --offline --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath host-build.log
+      - name: Register the host exactly as the installer does
+        shell: pwsh
+        run: |
+          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb *>&1 | Tee-Object -FilePath install.log
+          $manifest = Get-Content "$env:APPDATA\GetWort\com.getwort.host.json" -Raw
+          $manifest | Tee-Object -FilePath install.log -Append
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" *>&1 | Tee-Object -FilePath install.log -Append
+          if ($LASTEXITCODE -ne 0) { throw 'the host is not registered for Chrome' }
+      - name: Playwright's Chromium
+        shell: pwsh
+        run: |
+          npm install --no-save playwright@1.49.1
+          npx playwright install chromium
+      # Everything that needs the engine alive is one step. On Windows a process
+      # started with `Start-Process` in one step is gone when that step ends - the
+      # by-hand ping spent 15 s timing out against nothing, which is what the first
+      # version of this job did.
+      - name: Engine up, host pinged by hand, then the real Chrome
+        shell: pwsh
+        env:
+          GETWORT_ENGINE_PORT: '5178'
+          # Headful: an extension that is loaded into a headless context is a
+          # different code path inside Chromium, and the runner has a desktop.
+          GETWORT_E2E_HEADFUL: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $data = Join-Path $env:RUNNER_TEMP 'getwort-e2e-data'
+          $downloads = Join-Path $env:RUNNER_TEMP 'getwort-browser-downloads'
+          New-Item -ItemType Directory -Force -Path $data, $downloads | Out-Null
+          $env:GETWORT_DATA_DIR = $data
+          $env:GETWORT_PORT = '5178'
+          # The browser test writes its download here, and the assertion on the bytes
+          # reads the same directory: one path, not two that could disagree.
+          $env:GETWORT_E2E_DOWNLOAD_DIR = $downloads
+          # The interception test has to turn "ask where to save" off *before* the
+          # browser starts, because the extension reads the app's capture hints when
+          # it discovers the port. It reads the token from this folder the way the
+          # shell does, rather than being handed one no other client has.
+          $env:GETWORT_E2E_DATA_DIR = $data
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine.log" -RedirectStandardError "$data\engine.err"
+          try {
+            $health = $null
+            for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+              try { $health = Invoke-RestMethod 'http://127.0.0.1:5178/api/health' } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $health) { throw 'the engine never answered /api/health' }
+            "engine up: $($health | ConvertTo-Json -Compress)" | Tee-Object -FilePath runtime.log
+            Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5178/api/settings' -ContentType 'application/json' -Body '{"apiToken":"e2e-token-from-ci"}' | Out-Null
+            if (-not (Test-Path "$data\api_token")) { throw 'no token file was written' }
+            $code = try { (Invoke-WebRequest 'http://127.0.0.1:5178/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+            "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath runtime.log -Append
+            if ($code -ne 401) { throw "expected 401 without the token, got $code" }
+
+            "--- the host, by hand, with a browser's argv ---" | Tee-Object -FilePath runtime.log -Append
+            node extension/test/browser/host-ping.mjs 2>&1 | Tee-Object -FilePath ping.log
+            if ($LASTEXITCODE -ne 0) { throw 'the host did not answer a ping' }
+
+            "--- the extension in the real browser ---" | Tee-Object -FilePath runtime.log -Append
+            node extension/test/browser/chrome-e2e.mjs 2>&1 | Tee-Object -FilePath e2e.log
+            $status = $LASTEXITCODE
+            "e2e exit: $status" | Tee-Object -FilePath runtime.log -Append
+            exit $status
+          } finally {
+            Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Browser end-to-end — real Chrome, the built package, the real host' | Out-File -FilePath evidence.md -Encoding utf8
+          foreach ($file in 'extension/test/browser/e2e.json','e2e.log','runtime.log','install.log','ping.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file -Tail 120 | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-browser-e2e
+          path: |
+            extension/test/browser/e2e.json
+            extension/test/browser/popup.png
+            e2e.log
+            install.log
+            ping.log
+          if-no-files-found: warn
+      - name: Stop any engine that survived
+        if: always()
+        shell: pwsh
+        run: Get-Process getwort-server -ErrorAction SilentlyContinue | Stop-Process -Force
+
+  windows-desktop:
+    name: Desktop · the real window, driven
+    # The first job in this repository that looks at a pixel. It builds the actual
+    # Tauri app, starts it on a Windows runner, attaches Playwright to its WebView2
+    # over CDP, and asserts what a user would see: the bundle loaded, the shell's
+    # in-process transport is the one in use, no API token is in the document, a
+    # download added through that transport appears because an *event* arrived, and
+    # the file is on disk.
+    #
+    # It is Windows because the runner has a desktop session and WebView2, which is
+    # what the product ships on. What it still cannot show: the tray menu, a
+    # notification banner, or how the window looks on a high-DPI screen.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Desktop · the real window — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build the window the users get
+        run: cargo build --locked --offline --release -p getwort-app 2>&1 | Tee-Object -FilePath build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-desktop-exe
+          path: target/release/getwort.exe
+          if-no-files-found: warn
+      - name: Playwright, for the DevTools Protocol only
+        shell: pwsh
+        run: |
+          npm install --no-save playwright@1.49.1
+          npx playwright install chromium
+      - name: Start the app, attach to its window, drive it
+        shell: pwsh
+        env:
+          # Two spellings, and the product one wins: the shell passes
+          # `GETWORT_WEBVIEW2_ARGS` into the webview builder itself, because WebView2's
+          # own variable did not reach the browser process here — the first run of
+          # this job had a window, an engine and no DevTools endpoint.
+          GETWORT_WEBVIEW2_ARGS: '--remote-debugging-port=9222 --remote-allow-origins=*'
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222 --remote-allow-origins=*'
+          # R-06A: start with the window hidden so the e2e can prove the whole
+          # chain — hidden, capture arrives, the shell raises the window by
+          # itself, the save dialog appears, the engine waits Paused. Dev-only;
+          # never shipped in a build. (Scope decision A2/D from the R-06A review.)
+          GETWORT_START_HIDDEN: '1'
+          GETWORT_EXPECT_HIDDEN: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $data = Join-Path $env:RUNNER_TEMP 'getwort-desktop-data'
+          $downloads = Join-Path $env:RUNNER_TEMP 'getwort-desktop-downloads'
+          New-Item -ItemType Directory -Force -Path $data, $downloads | Out-Null
+          $env:GETWORT_DATA_DIR = $data
+          "data: $data`ndownloads: $downloads" | Tee-Object -FilePath desktop.log
+          $app = Start-Process '.\target\release\getwort.exe' -PassThru -RedirectStandardOutput "$data\shell.out" -RedirectStandardError "$data\shell.err"
+          try {
+            $env:GETWORT_DESKTOP_DIR = $downloads
+            $env:GETWORT_DESKTOP_DATA = $data
+            # Is the DevTools endpoint there at all? Asked before the test so the log
+            # separates "the window never opened a port" from "the test could not use it".
+            for ($i = 0; $i -lt 40; $i++) {
+              $probe = try { Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2 } catch { $null }
+              if ($probe) { "cdp: HTTP $($probe.StatusCode) $($probe.Content.Substring(0, [Math]::Min(200, $probe.Content.Length)))" | Tee-Object -FilePath desktop.log -Append; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $probe) { 'cdp: nothing answered on 9222' | Tee-Object -FilePath desktop.log -Append }
+            node web/test/desktop-e2e.mjs 2>&1 | Tee-Object -FilePath desktop.log -Append
+            $status = $LASTEXITCODE
+            if (Test-Path "$data\shell.err") {
+              "--- the shell's own log ---" | Tee-Object -FilePath desktop.log -Append
+              Get-Content "$data\shell.err" -Tail 60 | Tee-Object -FilePath desktop.log -Append
+            }
+            # The window as the OS composited it, whatever the CDP test managed: a
+            # picture of the desktop is evidence no assertion can replace.
+            try {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $bitmap.Save((Join-Path $env:GITHUB_WORKSPACE 'desktop-screen.png'))
+              'screen capture: desktop-screen.png' | Tee-Object -FilePath desktop.log -Append
+            } catch {
+              "screen capture failed: $_" | Tee-Object -FilePath desktop.log -Append
+            }
+            $startup = Join-Path $env:TEMP 'getwort-startup.log'
+            if (Test-Path $startup) {
+              '--- getwort-startup.log ---' | Tee-Object -FilePath desktop.log -Append
+              Get-Content $startup -Tail 60 | Tee-Object -FilePath desktop.log -Append
+            }
+            exit $status
+          } finally {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Desktop · the real window, driven' | Out-File -FilePath evidence.md -Encoding utf8
+          Add-Content -Path evidence.md -Value ''
+          Add-Content -Path evidence.md -Value 'Screenshots (`desktop-window.png`, `desktop-after.png`) and `desktop.json` are in the `getwort-desktop-window` artifact for this run.'
+          foreach ($file in 'web/test/desktop.json','desktop.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file -Tail 80 | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-desktop-window
+          path: |
+            web/test/desktop.json
+            web/test/desktop-window.png
+            web/test/desktop-after.png
+            desktop-screen.png
+            desktop.log
+            build.log
+          if-no-files-found: warn
+
+  windows-runtime:
+    name: Windows · registration, a real download, the token file
+    # The Rust that only Windows compiles, run on Windows: the registry keys the
+    # native host writes, an actual HTTP download the engine performs and hashes,
+    # and the ACL on the token file.
+    runs-on: windows-latest
+    needs: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore the vendor tree (incremental rebuild)
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vendor2-
+      - name: Rebuild vendor/ incl. canonical crates (network CI)
+        shell: bash
+        run: tools/vendor/ci-vendor.sh 2>&1 | tee vendor-ci.log
+      - name: Save the vendor tree (even on failure)
+        # GitHub's cache save-always is deprecated and does not work, so this
+        # is a separate save step with if: always(). vendor/ is rebuilt
+        # incrementally next run (--missing-only) and verify.py re-checks
+        # every listed file before cargo runs — a partial tree is repaired,
+        # not trusted.
+        # continue-on-error: a reservation conflict with a concurrent job must
+        # not turn a green build red, and must not hide a real failure either;
+        # the line stays visible in the log either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: vendor2-${{ hashFiles('Cargo.lock') }}
+      - name: Publish the vendor failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### Windows · registration — the vendor step failed"; echo
+            echo "The vendor step is where this job failed; its output is"
+            echo "below. Job logs may not be readable from every network."; echo; echo
+            echo '<details><summary>vendor-ci.log (the vendor step output)</summary>'; echo; echo '```'
+            tail -c 40000 vendor-ci.log 2>/dev/null || echo 'vendor-ci.log was not written'
+            echo '```'; echo '</details>'
+          } > comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build --workspace extension
+      - name: Build every executable Windows ships
+        run: cargo build --locked --offline --release -p getwort-host -p getwort-engine 2>&1 | Tee-Object -FilePath build.log
+      - name: The host registers itself, in the registry, and says so
+        shell: pwsh
+        run: |
+          # Every line of this step lands in host.log, including stderr from `reg`
+          # and from the host itself: an assertion whose reason is invisible is a
+          # test that can only say "failed".
+          function Say($line) { $line | Tee-Object -FilePath host.log -Append }
+          function Verify($ok, $what) {
+            Say ("{0}  {1}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $what)
+            if (-not $ok) { throw $what }
+          }
+          .\target\release\getwort-host.exe --install-native-host elejdlbdkkmokmoppaegakokkejkkgbb *>&1 | Tee-Object -FilePath host.log
+          .\target\release\getwort-host.exe --doctor *>&1 | Tee-Object -FilePath host.log -Append
+
+          Say '--- the registry keys Chrome and Firefox read ---'
+          $chrome = reg query 'HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host' 2>&1
+          Say ($chrome -join "`n")
+          Verify ($LASTEXITCODE -eq 0) 'the Chrome registry key exists'
+          $mozilla = reg query 'HKCU\Software\Mozilla\NativeMessagingHosts\com.getwort.host' 2>&1
+          Say ($mozilla -join "`n")
+          Verify ($LASTEXITCODE -eq 0) 'the Firefox registry key exists'
+
+          Say '--- what both keys point at ---'
+          $path = "$env:APPDATA\GetWort\com.getwort.host.json"
+          Verify (Test-Path $path) "the merged manifest exists at $path"
+          $raw = Get-Content $path -Raw
+          Say $raw
+          $manifest = $raw | ConvertFrom-Json
+          Verify ([bool]$manifest.allowed_origins) 'the merged manifest carries allowed_origins (Chromium)'
+          Verify ([bool]$manifest.allowed_extensions) 'the merged manifest carries allowed_extensions (Firefox)'
+          Verify ($manifest.allowed_origins -contains 'chrome-extension://elejdlbdkkmokmoppaegakokkejkkgbb/') 'the Chromium origin is the id this build ships'
+          Verify (Test-Path $manifest.path) "the manifest points at a file that exists: $($manifest.path)" 
+      - name: A real download, over HTTP, from the release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'gw'
+          New-Item -ItemType Directory -Force -Path $tmp, "$tmp\www", "$tmp\out", "$tmp\data" | Out-Null
+          # 4 MiB of known bytes: big enough to be a real transfer, small enough to
+          # finish in seconds.
+          $bytes = New-Object byte[] (4MB)
+          (New-Object Random 1234).NextBytes($bytes)
+          $payload = Join-Path $tmp 'www\payload.bin'
+          [IO.File]::WriteAllBytes($payload, $bytes)
+          $expected = (Get-FileHash $payload -Algorithm SHA256).Hash
+          "expected sha256: $expected" | Tee-Object -FilePath download.log
+
+          $server = Start-Process python -ArgumentList '-m','http.server','8901','--bind','127.0.0.1','--directory',"$tmp\www" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+          $env:GETWORT_DATA_DIR = "$tmp\data"
+          $env:GETWORT_PORT = '5190'
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$tmp\engine.log" -RedirectStandardError "$tmp\engine.err"
+
+          $health = $null
+          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+            try { $health = Invoke-RestMethod 'http://127.0.0.1:5190/api/health' } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $health) { Get-Content "$tmp\engine.err" -ErrorAction SilentlyContinue; throw 'the engine never answered /api/health' }
+          "engine up: version $($health.version)" | Tee-Object -FilePath download.log -Append
+
+          $body = @{ urls = @('http://127.0.0.1:8901/payload.bin'); start = $true; dir = "$tmp\out" } | ConvertTo-Json
+          $created = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5190/api/downloads' -ContentType 'application/json' -Body $body
+          "queued: $($created | ConvertTo-Json -Compress)" | Tee-Object -FilePath download.log -Append
+
+          $file = Join-Path $tmp 'out\payload.bin'
+          # 4 MiB over loopback should finish in seconds; the extra headroom only
+          # matters on a runner so loaded that even the transfer is starved.
+          for ($i = 0; $i -lt 600; $i++) {
+            if (Test-Path $file) {
+              if ((Get-Item $file).Length -eq $bytes.Length) { break }
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not (Test-Path $file)) { throw "the engine never wrote $file" }
+          $actual = (Get-FileHash $file -Algorithm SHA256).Hash
+          "written sha256:  $actual" | Tee-Object -FilePath download.log -Append
+          if ($actual -ne $expected) { throw "the file on disk is not the file that was served" }
+          $downloads = Invoke-RestMethod 'http://127.0.0.1:5190/api/downloads'
+          $downloads | ConvertTo-Json -Depth 4 | Tee-Object -FilePath download.log -Append
+          if (-not ($downloads | ConvertTo-Json -Depth 6 | Select-String -SimpleMatch 'completed')) {
+            throw 'the queue does not report the download as completed'
+          }
+          Stop-Process -Id $engine.Id -Force
+          Stop-Process -Id $server.Id -Force
+      - name: The token file is not readable by other accounts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'gw\data'
+          $env:GETWORT_DATA_DIR = $data
+          $env:GETWORT_PORT = '5191'
+          $engine = Start-Process '.\target\release\getwort-server.exe' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$data\engine2.log"
+          $health = $null
+          for ($i = 0; $i -lt 120 -and -not $health; $i++) {
+            try { $health = Invoke-RestMethod 'http://127.0.0.1:5191/api/health' } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $health) { throw 'the engine never came back up' }
+          Invoke-RestMethod -Method Patch -Uri 'http://127.0.0.1:5191/api/settings' -ContentType 'application/json' -Body '{"apiToken":"windows-token"}' | Out-Null
+          $token = Join-Path $data 'api_token'
+          if (-not (Test-Path $token)) { throw 'no token file was written' }
+          icacls $token | Tee-Object -FilePath acl.log
+          $acl = Get-Acl $token
+          if (-not $acl.AreAccessRulesProtected) { throw 'the token file still inherits its ACL' }
+          $others = $acl.Access | Where-Object {
+            $_.IdentityReference.Value -notlike "*$env:USERNAME" -and
+            $_.IdentityReference.Value -notlike '*S-1-5-18' # SYSTEM
+          }
+          if ($others) { throw "the token file is readable by: $($others.IdentityReference -join ', ')" }
+          "acl restricted to $($acl.Access.IdentityReference -join ', ')" | Tee-Object -FilePath acl.log -Append
+          $code = try { (Invoke-WebRequest 'http://127.0.0.1:5191/api/state' -UseBasicParsing).StatusCode } catch { $_.Exception.Response.StatusCode.value__ }
+          "direct /api/state without a token: HTTP $code" | Tee-Object -FilePath acl.log -Append
+          if ($code -ne 401) { throw "expected 401 without the token, got $code" }
+          Stop-Process -Id $engine.Id -Force
+      - name: Uninstalling removes the keys it wrote
+        shell: pwsh
+        run: |
+          .\target\release\getwort-host.exe --uninstall-native-host | Tee-Object -FilePath uninstall.log
+          reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.getwort.host" 2>&1 | Tee-Object -FilePath uninstall.log -Append
+          $found = ($LASTEXITCODE -eq 0)
+          # GitHub ends a pwsh step with `exit $LASTEXITCODE`, so a query that is
+          # *expected* to fail would fail the step after every assertion passed.
+          $global:LASTEXITCODE = 0
+          if ($found) { throw 'the Chrome key survived the uninstall' }
+          'PASS  the Chrome key is gone' | Tee-Object -FilePath uninstall.log -Append
+          if (Test-Path "$env:APPDATA\GetWort\com.getwort.host.json") { throw 'the merged manifest survived the uninstall' }
+      - name: Publish the evidence on the pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          '### Windows runtime — registration, a real download, the token file' | Out-File -FilePath evidence.md -Encoding utf8
+          foreach ($file in 'host.log','download.log','acl.log','uninstall.log') {
+            if (Test-Path $file) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $file + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $file | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          # The proof this job works lives in the engine's own log: the download.log
+          # above ends at "queued:" when the wait loop times out, which hides whether
+          # the engine errored, crashed, or is merely slow. The engine writes to
+          # $RUNNER_TEMP\gw (not the workspace), so include those tails too.
+          $gw = Join-Path $env:RUNNER_TEMP 'gw'
+          foreach ($name in 'engine.log','engine.err','engine2.log') {
+            $path = Join-Path $gw $name
+            if (Test-Path $path) {
+              Add-Content -Path evidence.md -Value ''
+              Add-Content -Path evidence.md -Value ('**' + $name + '**')
+              Add-Content -Path evidence.md -Value ('```')
+              Get-Content $path -Tail 120 | Add-Content -Path evidence.md
+              Add-Content -Path evidence.md -Value ('```')
+            }
+          }
+          gh pr comment ${{ github.event.pull_request.number }} --body-file evidence.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-windows-runtime
+          path: |
+            download.log
+            acl.log
+            host.log
+            uninstall.log
+            build.log
+          if-no-files-found: warn
 
   ui-smoke:
     name: UI · renders
@@ -170,13 +1020,28 @@ jobs:
       # server that speaks the engine's JSON shapes: it proves the app draws
       # itself and that all twelve settings sections render, not that Rust runs.
       - name: Mount the built bundle and open every settings section
-        run: node web/test/smoke.mjs
+        run: npm test --workspace web 2>&1 | tee ui.log
+      - name: Publish the evidence on the pull request
+        # `ipc.mjs` is the other half of the same claim: the *desktop* path makes no
+        # HTTP request and passes no token, and a shell that fails makes the page
+        # fall back instead of white-screening.
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          { echo '### UI · the bundle, mounted twice'; echo; echo '```'; cat ui.log 2>/dev/null; echo '```'; } > evidence.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file evidence.md || true
 
   release:
     name: Installers (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
+      # Publishing the SHA-256 lines as a comment is the point (see the step),
+      # and a token without this cannot write one.
+      pull-requests: write
+      issues: write
     strategy:
       fail-fast: false
       matrix:
@@ -190,6 +1055,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+      # This job installs the tauri-cli from crates.io, so it stays online.
+      # `vendor.sh` creates .cargo/config.toml on demand (it is not committed);
+      # `uninstall` ensures this job has none, so cargo uses crates.io.
+      # Everything else in CI runs `vendor.sh setup` and uses vendor/.
+      - name: Switch this job to online (crates.io)
+        run: tools/vendor/vendor.sh uninstall
       - uses: Swatinem/rust-cache@v2
       - run: cargo install tauri-cli --version "^2" --locked
       # `tauri.conf.json` runs `npm run build` before compiling, so the UI in the
@@ -203,6 +1074,23 @@ jobs:
       - name: cargo tauri build
         shell: bash
         run: cargo tauri build 2>&1 | tee build.log
+      # The native messaging host is its own program (`host/`, crate
+      # `getwort-host`). `cargo tauri build` links the engine as a library and
+      # never produces it, so without this step a release would ship an extension
+      # that can talk to a host nobody can install. It is also the binary the
+      # browser launches, which is why it is small and has no server in it.
+      - name: Build the native messaging host
+        shell: bash
+        run: cargo build --locked --release -p getwort-host 2>&1 | tee native.log
+      # The host has to be able to say what it is before anyone points a browser
+      # at it - a broken build must fail here, not in a user's browser.
+      - name: Ask the host who it is
+        shell: bash
+        run: |
+          BIN=target/release/getwort-host
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --doctor 2>&1 | tee host-doctor.log
+          grep -q "getwort-host" host-doctor.log
       - name: Annotate the failure (a dispatch run has no pull request to comment on)
         if: failure()
         shell: bash
@@ -304,13 +1192,61 @@ jobs:
             target/release/bundle/msi/**
             target/release/getwort.exe
             target/release/getwort
+            target/release/getwort-host.exe
+            target/release/getwort-host
           if-no-files-found: warn
-      - name: Say what was built
+      - name: Say what was built, and prove it byte for byte
         shell: bash
         run: |
-          echo "### getwort-${{ runner.os }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          ls -lh target/release/bundle/*/* 2>/dev/null | head -20 >> "$GITHUB_STEP_SUMMARY" || true
-          ls -lh target/release/getwort* 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          (cd target/release && sha256sum getwort getwort.exe 2>/dev/null || true) >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### getwort-${{ runner.os }}"
+            echo '```'
+            ls -lh target/release/bundle/*/* 2>/dev/null | head -20 || true
+            ls -lh target/release/getwort* 2>/dev/null || true
+            echo '```'
+            echo "#### SHA-256"
+            echo '```'
+            find target/release/bundle -type f \
+              \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' \
+                 -o -name '*-setup.exe' -o -name '*.tar.gz' \) > artifacts.txt || true
+            find target/release -maxdepth 1 -type f \
+              \( -name 'getwort' -o -name 'getwort.exe' \
+                 -o -name 'getwort-host' -o -name 'getwort-host.exe' \) >> artifacts.txt || true
+            if [ -s artifacts.txt ]; then
+              xargs sha256sum < artifacts.txt | tee SHA256SUMS.txt
+            else
+              echo "no artifact was produced on this runner"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: getwort-${{ runner.os }}-checksums
+          path: SHA256SUMS.txt
+          if-no-files-found: warn
+      # The artifact blob store is where downloads live; this puts the same
+      # hashes where they can be *read* - a comment - so a person can check a
+      # file they downloaded without opening a run they may not have access to.
+      - name: Publish the checksums on the pull request
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo '<!-- getwort-build-checksums-${{ runner.os }} -->'
+            echo '### Installers (${{ runner.os }}) · what was built'
+            echo
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} · commit ${{ github.sha }}"
+            echo
+            echo '```'
+            ls -lh target/release/bundle/*/* 2>/dev/null | head -20 || true
+            ls -lh target/release/getwort* 2>/dev/null || true
+            echo '```'
+            echo "#### SHA-256 of this runner's artifacts"
+            echo '```'
+            cat SHA256SUMS.txt 2>/dev/null || echo 'no SHA256SUMS.txt'
+            echo '```'
+          } > checksums.md
+          bash .github/scripts/upsert-comment.sh "getwort-build-checksums-${{ runner.os }}" checksums.md

@@ -178,7 +178,14 @@ pub async fn find_or_start(client: &reqwest::Client) -> Option<(u16, Value)> {
     if let Some(found) = find_engine(client).await {
         return Some(found);
     }
+    let launched = app_path();
+    note(&format!(
+        "no engine answered; app_path={:?} published_port={:?}",
+        launched,
+        published_port()
+    ));
     let mut child = launch_app()?;
+    note("launched the app, waiting up to 5 s");
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Some(found) = find_engine(client).await {
@@ -200,6 +207,7 @@ pub async fn find_engine(client: &reqwest::Client) -> Option<(u16, Value)> {
         if let Some(body) = probe_port(client, port).await {
             return Some((port, body));
         }
+        note(&format!("published port {port} did not answer as GetWort"));
     }
     for offset in 0..PORT_COUNT {
         let port = PORT_FIRST + offset;
@@ -305,13 +313,24 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
                 "DELETE" => client.delete(url),
                 other => return json!({"id": id, "ok": false, "error": format!("{other} is not proxied")}),
             };
-            if let Some(token) = request.get("token").and_then(|value| value.as_str()) {
-                if !token.trim().is_empty() {
-                    builder = builder.header("Authorization", format!("Bearer {}", token.trim()));
-                }
+            // The caller's token wins when it has one (a paired browser from an
+            // older build), otherwise the host supplies the engine's own token
+            // from the `0600` file. That is the point of the host: an extension
+            // needs neither the port nor a pairing code, because the browser has
+            // already decided *which* extension is talking to us — the manifest's
+            // allowed origins — before a byte reaches this process.
+            let supplied = request
+                .get("token")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            let token = supplied.or_else(|| crate::store::read_token(&crate::config::data_dir()));
+            if let Some(token) = token {
+                builder = builder.header("Authorization", format!("Bearer {token}"));
             }
-            if let Some(body) = request.get("body") {
-                builder = builder.header("Content-Type", "application/json").body(body.to_string());
+            if let Some(body) = request_body(&request) {
+                builder = builder.header("Content-Type", "application/json").body(body);
             }
             match builder.timeout(Duration::from_secs(30)).send().await {
                 Ok(response) => {
@@ -327,12 +346,64 @@ pub async fn handle(client: &reqwest::Client, request: Value) -> Value {
     }
 }
 
+/// The body to forward, from either shape a caller has.
+///
+/// `Value::to_string()` on a **string** value produces `"{\"url\":…}"` — quoted,
+/// which the engine's JSON extractor refuses with a 400 that says nothing about why.
+/// An extension that has already serialised its body sends exactly that, so both
+/// shapes are accepted: a string is forwarded as it is (it is the caller's JSON), and
+/// an object is serialised. `null` and absence mean no body at all.
+///
+/// This was found by the browser workflow test, which posted a serialised string and
+/// got `400 Bad Request` and `"[object Object]"` back.
+fn request_body(request: &Value) -> Option<String> {
+    match request.get("body")? {
+        Value::Null => None,
+        Value::String(text) if text.trim().is_empty() => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
 fn response_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
 /// The stdio loop a browser starts. Reads until the pipe closes.
+/// A line in `native-host.log`, best effort.
+///
+/// The browser owns this process's stderr: Chromium swallows it unless it is
+/// started with logging, so "the extension does nothing" arrives with no reason
+/// attached. A short log next to the engine's own files is what makes that
+/// answerable from the outside — including from CI, which is where it was needed.
+fn note(line: &str) {
+    let path = crate::config::data_dir().join("native-host.log");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let row = format!("{stamp} {line}\n");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        // A log that grows forever in a user's profile is a bug of its own.
+        if meta.len() > 64 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(row.as_bytes());
+    }
+}
+
 pub fn run_stdio() -> anyhow::Result<()> {
+    note(&format!(
+        "start argv={:?} data_dir={}",
+        std::env::args().skip(1).collect::<Vec<String>>(),
+        crate::config::data_dir().display()
+    ));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -346,6 +417,7 @@ pub fn run_stdio() -> anyhow::Result<()> {
     let mut writer = stdout.lock();
 
     while let Some(frame) = read_frame(&mut reader)? {
+        note(&format!("frame {} bytes", frame.len()));
         let request: Value = match serde_json::from_slice(&frame) {
             Ok(value) => value,
             Err(error) => json!({"cmd": "request", "id": Value::Null, "bad": error.to_string()}),
@@ -356,7 +428,9 @@ pub fn run_stdio() -> anyhow::Result<()> {
         };
         let payload = serde_json::to_vec(&reply)?;
         write_frame(&mut writer, &payload)?;
+        note(&format!("reply {} bytes", payload.len()));
     }
+    note("stdin closed");
     Ok(())
 }
 
@@ -369,6 +443,7 @@ struct Manifest {
 /// One manifest that both browser families accept: Chromium reads
 /// `allowed_origins`, Firefox reads `allowed_extensions`, and each ignores the
 /// other's key. Used where a single file has to serve both (Windows registry).
+#[cfg(any(target_os = "windows", test))]
 fn merged_manifest(binary: &Path, chrome_id: &str, gecko_id: &str) -> String {
     let mut value: Value = serde_json::from_str(&firefox_manifest(binary, &firefox_ids(gecko_id)))
         .unwrap_or_else(|_| json!({}));
@@ -394,7 +469,7 @@ fn firefox_ids(asked: &str) -> Vec<String> {
 }
 
 /// A Chrome extension id: 16-32 characters, a-p or a digit.
-fn looks_like_chrome_id(id: &str) -> bool {
+pub(crate) fn looks_like_chrome_id(id: &str) -> bool {
     id.len() >= 16
         && id
             .chars()
@@ -403,7 +478,7 @@ fn looks_like_chrome_id(id: &str) -> bool {
 
 /// A Firefox add-on id, which is what `allowed_extensions` is matched against:
 /// `name@domain`, no spaces, no slashes.
-fn looks_like_gecko_id(id: &str) -> bool {
+pub(crate) fn looks_like_gecko_id(id: &str) -> bool {
     let mut parts = id.split('@');
     let name = parts.next().unwrap_or_default();
     let domain = parts.next().unwrap_or_default();
@@ -412,6 +487,135 @@ fn looks_like_gecko_id(id: &str) -> bool {
         && parts.next().is_none()
         && !id.contains(' ')
         && !id.contains('/')
+}
+
+/// Where the browser should start the host from.
+///
+/// The host is its own executable (`getwort-host`), so "the binary the browser
+/// runs" is no longer "whatever is running right now": the desktop app and the
+/// CLI both write manifests that point at a program they did not compile into.
+/// The order is deliberate and short — an override, then this binary when it *is*
+/// the host, then next to it, then the places the installers put it. Never `PATH`:
+/// a host that runs whatever `PATH` resolves to is a way to run an arbitrary
+/// program from a web page.
+pub fn host_binary() -> Option<PathBuf> {
+    if let Ok(over) = std::env::var("GETWORT_HOST_BIN") {
+        let path = PathBuf::from(over.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let current = std::env::current_exe().ok();
+    if let Some(exe) = current.as_deref() {
+        let stem = exe.file_stem().and_then(|value| value.to_str()).unwrap_or_default();
+        if stem.eq_ignore_ascii_case("getwort-host") {
+            return Some(exe.to_path_buf());
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = current.as_deref().and_then(|exe| exe.parent()) {
+        for name in ["getwort-host", "getwort-host.exe"] {
+            candidates.push(dir.join(name));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for root in [
+            std::env::var("LOCALAPPDATA").ok().map(PathBuf::from),
+            std::env::var("ProgramFiles").ok().map(PathBuf::from),
+            std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            candidates.push(root.join("GetWort").join("getwort-host.exe"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/usr/lib/getwort/getwort-host",
+            "/usr/lib/GetWort/getwort-host",
+            "/usr/bin/getwort-host",
+            "/usr/local/bin/getwort-host",
+            "/opt/getwort/getwort-host",
+            "/opt/GetWort/getwort-host",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/Applications/GetWort.app/Contents/MacOS/getwort-host"));
+    }
+
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// What `--uninstall-native-host` removed.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UninstallReport {
+    pub removed: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// Remove every manifest this build would have written, and the Windows keys.
+///
+/// The counterpart of [`install`], because an uninstaller that leaves a manifest
+/// pointing at a deleted binary turns "the app is gone" into "the extension does
+/// nothing, silently".
+pub fn uninstall() -> anyhow::Result<UninstallReport> {
+    let binary = host_binary().unwrap_or_else(|| PathBuf::from("getwort-host"));
+    // The `mut` is only exercised on Windows (the registry cleanup); on other
+    // platforms the binding is never mutated.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut report = remove_manifests(manifest_targets(&binary, None, GECKO_ID));
+
+    #[cfg(target_os = "windows")]
+    {
+        for key in [
+            "Software\\Google\\Chrome\\NativeMessagingHosts",
+            "Software\\Chromium\\NativeMessagingHosts",
+            "Software\\Microsoft\\Edge\\NativeMessagingHosts",
+            "Software\\Mozilla\\NativeMessagingHosts",
+        ] {
+            let status = std::process::Command::new("reg")
+                .args(["delete", &format!("HKCU\\{key}\\{HOST_NAME}"), "/f", "/reg:64"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            match status {
+                Ok(status) if status.success() => report.removed.push(format!("registry {key}")),
+                // A key that was never there is not a failure to report.
+                _ => {}
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Delete a set of manifests, keeping a record of what went and what refused.
+fn remove_manifests(manifests: Vec<Manifest>) -> UninstallReport {
+    let mut report = UninstallReport::default();
+    for manifest in manifests {
+        let path = manifest.path;
+        if !path.exists() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => report.removed.push(path.to_string_lossy().to_string()),
+            Err(error) => report
+                .failed
+                .push(format!("{}: {error}", path.to_string_lossy())),
+        }
+    }
+    report
 }
 
 fn exe_path() -> anyhow::Result<PathBuf> {
@@ -442,13 +646,22 @@ fn firefox_manifest(binary: &Path, gecko_ids: &[String]) -> String {
 
 /// Directories Chrome-likes look in, per platform, plus Firefox's own.
 fn manifest_targets(binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    manifest_targets_in(&home, binary, chrome_id, gecko_id)
+}
+
+/// The same list, with the platform's home directory supplied. Split out so
+/// the startup repair can be tested without touching the real one.
+fn manifest_targets_in(home: &Path, binary: &Path, chrome_id: Option<&str>, gecko_id: &str) -> Vec<Manifest> {
     let chrome = chrome_manifest(binary, chrome_id.unwrap_or(GECKO_ID));
     let firefox = firefox_manifest(binary, &firefox_ids(gecko_id));
     let mut out = Vec::new();
 
+    #[cfg(target_os = "windows")]
+    let _ = home;
+
     #[cfg(target_os = "linux")]
     {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         for browser in [
             ".config/google-chrome",
             ".config/chromium",
@@ -549,7 +762,14 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
     }
     let gecko_id = if looks_gecko { given } else { GECKO_ID };
 
-    let binary = exe_path()?;
+    let binary = host_binary().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the native host binary (getwort-host) was not found next to {} or in the system locations — install GetWort, or set GETWORT_HOST_BIN",
+            exe_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "this program".to_string())
+        )
+    })?;
     let mut written = Vec::new();
     let mut failed = Vec::new();
 
@@ -585,7 +805,12 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
             let status = std::process::Command::new("reg")
                 .args([
                     "add",
-                    &format!("{key}\\{HOST_NAME}"),
+                    // The hive is not optional: `reg add Software\...` is an
+                    // invalid key name, and the failure is silent unless the
+                    // status is checked. That is how every Windows machine got
+                    // an extension that could never reach the app, with the
+                    // doctor cheerfully reporting the manifests were written.
+                    &format!("HKCU\\{key}\\{HOST_NAME}"),
                     "/ve",
                     "/t",
                     "REG_SZ",
@@ -632,39 +857,54 @@ pub fn install(extension_id: &str) -> anyhow::Result<InstallReport> {
 ///   somewhere else;
 /// * the **list of ids**, when the extension's gecko id changes between builds.
 ///
-/// So this rewrites every manifest this machine already has (and writes the
-/// ones it is missing), always with every id this build answers to, and on
-/// Windows also fixes the registry keys — including the Mozilla one, which
-/// Firefox alone needs and which was missing.
+/// So this rewrites every manifest this machine already has, always with every
+/// id this build answers to, and on Windows also fixes the registry keys — but
+/// it never **creates** a registration: registering a host is the user's
+/// decision (A6), made through the Approvals dock or the host CLI.
 ///
 /// Best effort by design: it runs at startup and must never stop the app from
-/// starting. What it did is returned so `--doctor` and the UI can show it.
+/// starting. What it rewrote is returned so the UI can show it.
 pub fn ensure() -> Vec<String> {
-    let mut done = Vec::new();
-    let Ok(binary) = exe_path() else {
-        return done;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    // No host binary means no correct path to write: say so, write nothing.
+    let Some(binary) = host_binary() else {
+        log::info!("native host: nothing repaired — getwort-host binary not found");
+        return Vec::new();
     };
-    for manifest in manifest_targets(&binary, Some(CHROME_ID), GECKO_ID) {
-        let wanted = manifest.content.clone();
-        let current = std::fs::read_to_string(&manifest.path).ok();
-        if current.as_deref() == Some(wanted.as_str()) {
+    ensure_in(&home, &binary)
+}
+
+/// Repair only, and only what is already there.
+///
+/// This runs at every startup (`lib.rs`) and behind the *Repair* button, so it
+/// must never be a way to register a host without the user deciding: an
+/// approval-less write path here would walk straight through A6. It rewrites a
+/// manifest **that already exists** (its path, id list or both go stale after
+/// an update) and it never creates one — registering is a user decision made
+/// through the Approvals dock (A6) or `getwort-host --install-native-host`.
+fn ensure_in(home: &Path, binary: &Path) -> Vec<String> {
+    let mut done = Vec::new();
+    let mut had_existing = false;
+    for manifest in manifest_targets_in(home, binary, Some(CHROME_ID), GECKO_ID) {
+        let Ok(current) = std::fs::read_to_string(&manifest.path) else {
+            // Not installed on this machine — say nothing, write nothing (A6).
+            continue;
+        };
+        had_existing = true;
+        if current == manifest.content {
             continue;
         }
-        if let Some(parent) = manifest.path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
-                continue;
-            }
-        }
-        if std::fs::write(&manifest.path, wanted.as_bytes()).is_ok() {
-            done.push(format!(
-                "{} {}",
-                if current.is_some() { "repaired" } else { "wrote" },
-                manifest.path.to_string_lossy()
-            ));
+        if std::fs::write(&manifest.path, manifest.content.as_bytes()).is_ok() {
+            done.push(format!("repaired {}", manifest.path.to_string_lossy()));
         }
     }
     #[cfg(target_os = "windows")]
     {
+        if !had_existing {
+            // The registry is the other half of registration; it is only
+            // refreshed together with an installation that already exists.
+            return done;
+        }
         let manifest = crate::config::data_dir().join(format!("{HOST_NAME}.json"));
         for key in [
             "Software\\Google\\Chrome\\NativeMessagingHosts",
@@ -675,7 +915,7 @@ pub fn ensure() -> Vec<String> {
             let status = std::process::Command::new("reg")
                 .args([
                     "add",
-                    &format!("{key}\\{HOST_NAME}"),
+                    &format!("HKCU\\{key}\\{HOST_NAME}"),
                     "/ve",
                     "/t",
                     "REG_SZ",
@@ -692,6 +932,8 @@ pub fn ensure() -> Vec<String> {
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = had_existing;
     done
 }
 
@@ -700,7 +942,8 @@ pub fn ensure() -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 pub struct HostStatus {
     pub host: String,
-    pub binary: String,
+    /// Where the browser would start the host from; `None` means nobody can.
+    pub binary: Option<PathBuf>,
     pub firefox_id: String,
     pub manifests: Vec<PathBuf>,
     pub installed: Vec<String>,
@@ -714,9 +957,13 @@ pub struct HostStatus {
 }
 
 pub fn status() -> HostStatus {
-    let binary = exe_path().unwrap_or_default();
+    let binary = host_binary();
     // The extension id does not matter for the paths, only the directories.
-    let manifests: Vec<PathBuf> = manifest_targets(&binary, None, GECKO_ID)
+    let manifests: Vec<PathBuf> = manifest_targets(
+        binary.as_deref().unwrap_or_else(|| Path::new("getwort-host")),
+        None,
+        GECKO_ID,
+    )
         .into_iter()
         .map(|manifest| manifest.path)
         .collect();
@@ -783,7 +1030,7 @@ pub fn status() -> HostStatus {
 
     HostStatus {
         host: HOST_NAME.to_string(),
-        binary: binary.to_string_lossy().to_string(),
+        binary: binary.clone(),
         firefox_id: GECKO_ID.to_string(),
         manifests,
         installed,
@@ -797,6 +1044,32 @@ pub fn status() -> HostStatus {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_serialised_body_is_forwarded_as_it_is_and_an_object_is_serialised() {
+        // The bug this pins: `Value::to_string()` on a string quotes it, and the
+        // engine answered 400 with nothing to say about why. The extension's own
+        // transport parses its body into an object first; a caller that does not
+        // must still work.
+        let serialised = json!({"cmd": "request", "body": "{\"url\":\"https://example.com/a.bin\"}"});
+        assert_eq!(
+            request_body(&serialised).as_deref(),
+            Some("{\"url\":\"https://example.com/a.bin\"}"),
+            "a string body is already JSON"
+        );
+
+        let object = json!({"cmd": "request", "body": {"url": "https://example.com/a.bin"}});
+        let forwarded = request_body(&object).expect("an object becomes a body");
+        assert!(!forwarded.starts_with('"'), "no quotes around a serialised object");
+        assert_eq!(
+            serde_json::from_str::<Value>(&forwarded).unwrap(),
+            json!({"url": "https://example.com/a.bin"})
+        );
+
+        assert_eq!(request_body(&json!({"cmd": "request"})), None, "absent");
+        assert_eq!(request_body(&json!({"cmd": "request", "body": null})), None, "null");
+        assert_eq!(request_body(&json!({"cmd": "request", "body": "  "})), None, "blank");
+    }
 
     #[test]
     fn frames_round_trip() {
@@ -984,5 +1257,134 @@ mod published_port_tests {
             read_published_port(std::path::Path::new("/nonexistent/getwort/ipc.json")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod host_binary_tests {
+    use super::*;
+
+    #[test]
+    fn the_host_binary_is_not_whatever_path_says() {
+        // The override is the only way to point a manifest somewhere else, and it
+        // has to be a real file: a directory or a typo must not become the program
+        // a browser launches.
+        let dir = std::env::temp_dir().join(format!("getwort-host-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("getwort-host");
+        std::fs::write(&real, b"not really a program").unwrap();
+
+        let previous = std::env::var_os("GETWORT_HOST_BIN");
+        std::env::set_var("GETWORT_HOST_BIN", &real);
+        assert_eq!(host_binary().as_deref(), Some(real.as_path()));
+
+        std::env::set_var("GETWORT_HOST_BIN", &dir);
+        assert_ne!(host_binary().as_deref(), Some(dir.as_path()));
+
+        std::env::set_var("GETWORT_HOST_BIN", dir.join("typo"));
+        assert_ne!(host_binary().as_deref(), Some(dir.join("typo").as_path()));
+
+        match previous {
+            Some(value) => std::env::set_var("GETWORT_HOST_BIN", value),
+            None => std::env::remove_var("GETWORT_HOST_BIN"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstalling_forgets_what_is_there_and_ignores_what_is_not() {
+        // A manifest left behind points at a binary the user deleted: the browser
+        // opens the pipe, nothing answers, and the extension has no way to say why.
+        let dir = std::env::temp_dir().join(format!("getwort-uninstall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("com.getwort.host.json");
+        std::fs::write(&present, b"{}").unwrap();
+        let missing = dir.join("never-written.json");
+
+        let report = remove_manifests(vec![
+            Manifest {
+                path: present.clone(),
+                content: String::new(),
+            },
+            Manifest {
+                path: missing,
+                content: String::new(),
+            },
+        ]);
+
+        assert!(!present.exists());
+        assert_eq!(report.removed, vec![present.to_string_lossy().to_string()]);
+        assert!(report.failed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn scratch_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "getwort-ensure-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    // A6: a startup hook or the repair button must never be a way to
+    // register a browser host the user did not ask for.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ensure_never_creates_a_manifest_where_none_existed() {
+        let home = scratch_home("create");
+        let fake_host = home.join("getwort-host");
+        std::fs::write(&fake_host, b"host").unwrap();
+
+        let done = ensure_in(&home, &fake_host);
+        assert!(done.is_empty(), "repair must report nothing on a fresh machine");
+        for manifest in manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID) {
+            assert!(!manifest.path.exists(), "repair must not create {}", manifest.path.display());
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ensure_repairs_only_the_existing_manifest_and_points_at_this_builds_host() {
+        let home = scratch_home("repair");
+        let fake_host = home.join("elsewhere").join("getwort-host");
+        std::fs::create_dir_all(fake_host.parent().unwrap()).unwrap();
+        std::fs::write(&fake_host, b"host").unwrap();
+
+        let targets = manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID);
+        let chrome = targets
+            .iter()
+            .find(|manifest| manifest.content.contains("allowed_origins"))
+            .expect("a chromium-shaped manifest target exists on this platform")
+            .path
+            .clone();
+        std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chrome,
+            r#"{"name":"com.getwort.host","path":"/old/getwort-host","type":"stdio","allowed_origins":["chrome-extension://old/"]}"#,
+        )
+        .unwrap();
+
+        let done = ensure_in(&home, &fake_host);
+        assert_eq!(done.len(), 1, "exactly the stale manifest is repaired: {done:?}");
+        let repaired = std::fs::read_to_string(&chrome).unwrap();
+        assert!(repaired.contains(&fake_host.to_string_lossy().to_string()));
+        assert!(repaired.contains(CHROME_ID));
+        // The firefox-shaped target was never created.
+        for manifest in manifest_targets_in(&home, &fake_host, Some(CHROME_ID), GECKO_ID) {
+            if manifest.content.contains("allowed_extensions") {
+                assert!(!manifest.path.exists());
+            }
+        }
+
+        // Second run is a no-op: repair does not churn an already-correct file.
+        assert!(ensure_in(&home, &fake_host).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

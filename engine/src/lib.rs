@@ -8,22 +8,33 @@
 //! Run it standalone with `cargo run -p getwort-engine` (default port 5178).
 
 pub mod aes;
+pub mod antivirus;
 pub mod api;
+pub mod approval;
+pub mod archive;
 pub mod config;
+pub mod desktop;
 pub mod dash;
 pub mod dna;
+pub mod fsx;
 pub mod history;
 pub mod hosts;
+pub mod inflate;
 pub mod job;
 pub mod manager;
+pub mod secrets;
 pub mod native;
 pub mod net;
 pub mod pilot;
+pub mod policy;
 pub mod probe;
+pub mod quarantine;
 pub mod ratelimit;
 pub mod single;
+pub mod sqlite_store;
 pub mod store;
 pub mod webhook;
+pub mod window_state;
 pub mod types;
 pub mod video;
 pub mod hf;
@@ -31,13 +42,14 @@ pub mod localsend;
 pub mod torrent;
 pub mod mcp;
 pub mod mux;
+pub mod shelltok;
 pub mod util;
 
 use crate::manager::Shared;
 use crate::types::{Settings, Status};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -49,6 +61,54 @@ pub struct StartOptions {
     pub host: String,
     pub data_dir: Option<PathBuf>,
     pub desktop: bool,
+    /// Which `Store` backend to open: `sqlite`, `json`, or `None` for
+    /// `GETWORT_STORE` and then the default. Explicit rather than only an
+    /// environment variable so a test can pick a backend without racing every
+    /// other test in the process through `set_var`.
+    pub store: Option<String>,
+}
+
+/// Open the configured backend, falling back loudly.
+///
+/// The one place a concrete `Store` is named (`docs/architecture/STAGE1-STORE.md`).
+/// A SQLite database that cannot be opened is not a reason to refuse to start —
+/// the user still wants to download — so the JSON store takes over and the log
+/// says why. What it must never do is open both and write to both.
+fn build_store(data_dir: &Path, choice: Option<&str>) -> Arc<dyn store::Store> {
+    let choice = choice
+        .map(str::to_string)
+        .or_else(|| std::env::var("GETWORT_STORE").ok())
+        .unwrap_or_default();
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "sqlite" | "sqlite3" | "" => match sqlite_store::SqliteStore::open(data_dir) {
+            Ok(sqlite) => {
+                match sqlite.import_json() {
+                    Ok(true) => log::info!("sqlite: the JSON profile was imported"),
+                    Ok(false) => {}
+                    Err(error) => log::error!("sqlite: the JSON profile could not be imported ({error})"),
+                }
+                Arc::new(sqlite)
+            }
+            Err(error) => {
+                log::error!("sqlite: {error}; falling back to the JSON store");
+                Arc::new(store::JsonStore::new(data_dir.to_path_buf()))
+            }
+        },
+        "json" => Arc::new(store::JsonStore::new(data_dir.to_path_buf())),
+        other => {
+            log::warn!("unknown GETWORT_STORE={other:?}; using SQLite");
+            match sqlite_store::SqliteStore::open(data_dir) {
+                Ok(sqlite) => {
+                    let _ = sqlite.import_json();
+                    Arc::new(sqlite)
+                }
+                Err(error) => {
+                    log::error!("sqlite: {error}; falling back to the JSON store");
+                    Arc::new(store::JsonStore::new(data_dir.to_path_buf()))
+                }
+            }
+        }
+    }
 }
 
 impl Default for StartOptions {
@@ -58,6 +118,7 @@ impl Default for StartOptions {
             host: "127.0.0.1".to_string(),
             data_dir: None,
             desktop: false,
+            store: None,
         }
     }
 }
@@ -99,18 +160,62 @@ pub struct RunningServer {
 pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer> {
     // The browser integration repairs itself: a manifest that points at an old
     // path, or that lists an id this build no longer uses, is rewritten before
-    // anything else happens. It cannot fail the startup — see `native::ensure`.
+    // anything else happens — but nothing is *created* here; registering the
+    // host is the user's decision (A6). It cannot fail the startup.
     for line in native::ensure() {
         log::info!("native host: {line}");
     }
 
     let data_dir = options.data_dir.clone().unwrap_or_else(config::data_dir);
-    let snapshot = store::load(&data_dir);
+    // The one place a backend is chosen. Everything below sees `dyn Store`
+    // (Stage 1, #34): swapping in SQLite is a line here, not a rewrite of the
+    // callers — see `docs/architecture/STAGE1-STORE.md`.
+    let store: Arc<dyn store::Store> = build_store(&data_dir, options.store.as_deref());
+    let snapshot = match store.load() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            log::error!("state could not be read ({error}); starting from an empty profile");
+            store::Snapshot::default()
+        }
+    };
     let mut settings = snapshot.settings;
+    // SEC-06: a Hugging Face token must not live in state.json — migrate it to
+    // the backing store (OS credential store on Windows, 0600 secrets file
+    // elsewhere) and blank it from the persisted document. One-way, at start.
+    let mut secret_migrated = false;
+    if !settings.hf_token.trim().is_empty() {
+        match crate::secrets::set(crate::secrets::HF_TOKEN, settings.hf_token.trim()) {
+            Ok(()) => {
+                settings.hf_token.clear();
+                secret_migrated = true;
+                log::info!("SEC-06: migrated the Hugging Face token out of state.json into the secret store");
+            }
+            Err(error) => {
+                log::warn!(
+                    "SEC-06: could not migrate the Hugging Face token into the secret store ({error}); it remains in state.json until a store becomes available"
+                );
+            }
+        }
+    }
     // A short code the browser extension can trade for the API token, so the
     // extension never has to guess whether it found *our* engine.
     if settings.pairing_code.trim().is_empty() {
         settings.pairing_code = crate::manager::new_pairing_code();
+    }
+    // A code from an older build has no window (audit S4: it never expired). Give
+    // it one now, so a restart makes it usable for ten minutes and then not — the
+    // user can always generate a fresh one under Settings → Browser integration.
+    if settings.pairing_expires_at == 0 {
+        settings.pairing_expires_at = crate::manager::pairing_window_end(crate::util::now_ms());
+    }
+    // SEC-01 / P7 (candidate, gated on the compatibility matrix): an install
+    // that persisted `authRequired: true` must never come up without a token —
+    // mint one at start so "mandatory" is never "locked out". The flip of the
+    // persisted default itself stays behind the P7 decision.
+    let mut minted_token = false;
+    if settings.auth_required && settings.api_token.trim().is_empty() {
+        settings.api_token = crate::manager::new_api_token();
+        minted_token = true;
     }
     let mut downloads = snapshot.downloads;
     let all_time = snapshot.all_time_downloaded;
@@ -151,9 +256,10 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         peaks: Mutex::new(HashMap::new()),
         watchers_checked_at: AtomicU64::new(0),
         hosts: crate::hosts::HostLimits::new(settings.max_per_host),
-        finished: Mutex::new(crate::history::load(&data_dir)),
-        dna: Mutex::new(crate::dna::load(&data_dir)),
+        finished: Mutex::new(store.load_history()),
+        dna: Mutex::new(store.load_dna()),
         pilot_runs: Mutex::new(VecDeque::new()),
+        approvals: Mutex::new(crate::approval::ApprovalStore::new()),
         inbox_checked_at: AtomicU64::new(0),
         data_dir: data_dir.clone(),
         desktop: options.desktop,
@@ -166,7 +272,17 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         started: Instant::now(),
         last_save: Mutex::new(Instant::now()),
         remembered: Mutex::new(String::new()),
+        pair_attempts: Mutex::new((0, 0)),
+        event_tickets: Mutex::new(Vec::new()),
+        store,
     });
+    if minted_token {
+        shared.save();
+        log::info!("auth required: minted an API token for an existing install (SEC-01 migration)");
+    }
+    if secret_migrated {
+        shared.save();
+    }
 
     // Servers remember: bring back the per-host limits learned before the last
     // shutdown, each with its own age, so the first run is not throttled twice.
@@ -178,7 +294,7 @@ pub async fn start_server(options: StartOptions) -> anyhow::Result<RunningServer
         crate::manager::apply_autostart(settings.launch_at_login);
     }
 
-    let remembered = crate::hosts::load_remembered(&data_dir);
+    let remembered = shared.store.load_hosts();
     if !remembered.is_empty() {
         let mut restored = 0;
         for (host, limit, age) in &remembered {

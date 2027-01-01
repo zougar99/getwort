@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   HostsReport,
   LinkCheck,
@@ -12,32 +12,28 @@ import type {
 } from '../types';
 import { formatBytes, timeAgo } from '../format';
 import { actions, pushToast } from '../store';
-import { api } from '../api';
+import { adoptToken, api } from '../api';
 import { AutoPilotCard } from './AutoPilotCard';
 import { SOUND_PACKS, previewCue } from '../sound';
 import { notificationPermission, requestNotificationPermission } from '../notify';
 import { LANGUAGES, useT } from '../i18n';
+import { BINDINGS, SCOPED_BINDINGS, keyLabel } from '../shortcuts';
 import { Modal } from './Modal';
+import { Row, Switch } from './settings/controls';
+import { QuarantineCard } from './settings/QuarantineCard';
+import { SECTIONS, type SectionId } from './settings/sections';
 import { FolderPicker } from './FolderPicker';
+import { desktopCredentials, isDesktopShell, type Credentials } from '../desktop';
 import {
   Check,
-  Clock,
   Copy,
   Download,
   External,
-  Filter,
   Folder,
-  Globe,
-  HardDrive,
   Link,
-  Moon,
-  Refresh,
   Search,
-  Server,
   Settings as SettingsIcon,
-  Sliders,
   X,
-  Zap,
 } from './Icons';
 
 interface Props {
@@ -55,156 +51,7 @@ const ACCENTS: { id: Settings['accent']; color: string; name: string }[] = [
   { id: 'blue', color: '#3b82f6', name: 'Blue' },
 ];
 
-type SectionId =
-  | 'general'
-  | 'appearance'
-  | 'downloads'
-  | 'speed'
-  | 'connection'
-  | 'scheduler'
-  | 'automation'
-  | 'browser'
-  | 'data'
-  | 'tools'
-  | 'about'
-  | 'rules'
-  | 'watchers';
 
-interface Section {
-  id: SectionId;
-  label: string;
-  icon: ReactNode;
-  title: string;
-  subtitle: string;
-  keywords: string;
-}
-
-const SECTIONS: Section[] = [
-  {
-    id: 'general',
-    label: 'General',
-    icon: <SettingsIcon size={15} />,
-    title: 'General',
-    subtitle: 'Where files land and how many downloads run at once.',
-    keywords: 'folder directory concurrency connections resume launch start',
-  },
-  {
-    id: 'appearance',
-    label: 'Appearance',
-    icon: <Moon size={15} />,
-    title: 'Appearance',
-    subtitle: 'Changes apply instantly, everywhere in the window.',
-    keywords: 'theme dark light system accent colour color',
-  },
-  {
-    id: 'downloads',
-    label: 'Downloads',
-    icon: <Download size={15} />,
-    title: 'Downloads',
-    subtitle: 'What happens when a link is added, and how files are stored.',
-    keywords: 'auto sort folders duplicate retries clipboard watch notifications',
-  },
-  {
-    id: 'rules',
-    label: 'Rules',
-    icon: <Filter size={15} />,
-    title: 'Rules',
-    subtitle: 'Route downloads by host, name or extension — the first match wins.',
-    keywords: 'rules packagizer route host extension folder priority limit pattern automation',
-  },
-  {
-    id: 'watchers',
-    label: 'Watchers',
-    icon: <Refresh size={15} />,
-    title: 'Watchers',
-    subtitle: 'Feeds and pages that keep feeding the queue on their own.',
-    keywords: 'watch rss feed atom crawler poll auto episode series',
-  },
-  {
-    id: 'speed',
-    label: 'Speed & queues',
-    icon: <Zap size={15} />,
-    title: 'Speed & queues',
-    subtitle: 'Keep bandwidth free for calls and games without stopping the queue.',
-    keywords: 'limit bandwidth throttle queue concurrent',
-  },
-  {
-    id: 'connection',
-    label: 'Connection',
-    icon: <Globe size={15} />,
-    title: 'Connection',
-    subtitle: 'How GetWort talks to the servers it downloads from.',
-    keywords: 'proxy user agent network http socks',
-  },
-  {
-    id: 'scheduler',
-    label: 'Scheduler',
-    icon: <Clock size={15} />,
-    title: 'Scheduler',
-    subtitle: 'A quieter speed during the hours you choose — in your own timezone.',
-    keywords: 'schedule night window time limit',
-  },
-  {
-    id: 'automation',
-    label: 'Automation',
-    icon: <Refresh size={15} />,
-    title: 'Automation',
-    subtitle: 'Pipelines, hooks and shutdown when a download finishes.',
-    keywords: 'pipeline autopilot studio verify hash rename move extract unzip notify command hook script shutdown power off after queue empty',
-  },
-  {
-    id: 'browser',
-    label: 'Browser integration',
-    icon: <External size={15} />,
-    title: 'Browser integration',
-    subtitle: 'Send links straight from Chrome, Edge or Firefox to the engine.',
-    keywords: 'extension chrome firefox edge capture port',
-  },
-  {
-    id: 'data',
-    label: 'Data',
-    icon: <HardDrive size={15} />,
-    title: 'Data',
-    subtitle: 'Move a download list between machines, or keep a backup.',
-    keywords: 'import export json aria2 backup state',
-  },
-  {
-    id: 'tools',
-    label: 'Tools',
-    icon: <Sliders size={15} />,
-    title: 'Tools',
-    subtitle: 'Small utilities that save a trip to the terminal.',
-    keywords: 'hash checksum md5 sha1 sha256 link check probe cleanup part logs diagnostics',
-  },
-  {
-    id: 'about',
-    label: 'About',
-    icon: <Server size={15} />,
-    title: 'About GetWort',
-    subtitle: 'One Rust engine, one React UI, a thin Tauri shell.',
-    keywords: 'version system engine data folder uptime',
-  },
-];
-
-function Row({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="card-row">
-      <div className="row-copy">
-        <b>{title}</b>
-        {description ? <small>{description}</small> : null}
-      </div>
-      <div className="row-control">{children}</div>
-    </div>
-  );
-}
 
 /** Same alphabet as the engine: no 0/O/1/I so it survives being read out loud. */
 const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -212,6 +59,16 @@ const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function randomPairingCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return Array.from(bytes, (byte) => PAIR_ALPHABET[byte % PAIR_ALPHABET.length]).join('');
+}
+
+/**
+ * Minutes left on the pairing window, `0` when it has run out, `null` when the
+ * engine never opened one. Rounded up so "1" means "still good".
+ */
+function pairingMinutesLeft(expiresAt: number | undefined, now: number): number | null {
+  if (!expiresAt) return null;
+  const left = expiresAt - now;
+  return left <= 0 ? 0 : Math.ceil(left / 60_000);
 }
 
 function formatAgo(at: number): string {
@@ -230,24 +87,13 @@ function formatUptime(seconds: number): string {
   return `${hours}h ${Math.round((seconds % 3600) / 60)}m`;
 }
 
-function Switch({ checked, onChange, label }: { checked: boolean; onChange: (value: boolean) => void; label: string }) {
-  return (
-    <button
-      className="switch"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      type="button"
-    />
-  );
-}
 
 export function SettingsModal({ settings, system, onClose }: Props) {
   const t = useT();
   const [section, setSection] = useState<SectionId>('general');
   const [query, setQuery] = useState('');
   const [dir, setDir] = useState(settings.downloadDir);
+  const [rootsDraft, setRootsDraft] = useState((settings.approvedDownloadRoots ?? []).join('\n'));
   const [picking, setPicking] = useState(false);
   const [concurrent, setConcurrent] = useState(settings.maxConcurrent);
   const [connections, setConnections] = useState(settings.connections);
@@ -274,6 +120,16 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   const [watchers, setWatchers] = useState<Watcher[]>(settings.watchers ?? []);
   const [tokenDraft, setTokenDraft] = useState(settings.apiToken ?? '');
   const [pairCopied, setPairCopied] = useState(false);
+  // The engine redacts both credentials from every HTTP response (audit S3).
+  // Inside the desktop shell the real values arrive over Tauri IPC; in a plain
+  // browser `credentials` stays null and the UI says so instead of showing blank.
+  const [credentials, setCredentials] = useState<Credentials | null>(null);
+  // A code this page generated a moment ago. The shell's copy is a snapshot from
+  // page load and cannot follow a rotation, so the page remembers its own.
+  const [pairOverride, setPairOverride] = useState<string | null>(null);
+  const [secretState, setSecretState] = useState<'loading' | 'desktop' | 'browser'>(
+    isDesktopShell() ? 'loading' : 'browser',
+  );
   const [native, setNative] = useState<NativeStatus | null>(null);
   const [nativeId, setNativeId] = useState('');
   const [nativeBusy, setNativeBusy] = useState(false);
@@ -306,11 +162,21 @@ export function SettingsModal({ settings, system, onClose }: Props) {
     setNativeBusy(true);
     try {
       const report = await api.installNative(nativeId.trim());
-      setNative(await api.native());
-      setNativeHint(
-        `${report.written.length} manifest(s) written${report.failed.length ? `, ${report.failed.length} failed` : ''} — restart the browser.`,
-      );
-      pushToast(`Native host installed for ${report.extensionId}`, 'success');
+      // A6: the engine writes nothing until the human approves the request in
+      // the Approvals dock — saying "installed" here would be a lie.
+      if ('pending' in report && report.pending) {
+        setNativeHint(
+          'Approval requested — nothing is written until you approve it in the Approvals dock.',
+        );
+        pushToast('Approval requested in the Approvals dock — nothing written yet', 'info');
+      } else {
+        const immediate = report as Exclude<typeof report, { pending: true }>;
+        setNative(await api.native());
+        setNativeHint(
+          `${immediate.written.length} manifest(s) written${immediate.failed.length ? `, ${immediate.failed.length} failed` : ''} — restart the browser.`,
+        );
+        pushToast(`Native host installed for ${immediate.extensionId}`, 'success');
+      }
     } catch (error) {
       setNativeHint((error as Error).message);
       pushToast((error as Error).message, 'error');
@@ -350,6 +216,7 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
   useEffect(() => {
     setDir(settings.downloadDir);
+    setRootsDraft((settings.approvedDownloadRoots ?? []).join('\n'));
     setConcurrent(settings.maxConcurrent);
     setConnections(settings.connections);
     setLimitMb(settings.speedLimit > 0 ? Math.max(0.1, Number((settings.speedLimit / (1024 * 1024)).toFixed(1))) : 0);
@@ -394,6 +261,23 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, []);
 
   useEffect(() => {
+    // The shell hands the page its credentials once, before the page loads. There
+    // is nothing to poll, and re-reading on every settings change would overwrite
+    // a token the user had just generated with the value the page started with.
+    let alive = true;
+    void desktopCredentials().then((found) => {
+      if (!alive) return;
+      setCredentials(found);
+      setSecretState(found ? 'desktop' : 'browser');
+      // Deliberately not prefilled: the field is for *replacing* the token, and a
+      // token rendered into an input is a token in a screenshot (audit S7).
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (section !== 'tools') return;
     let alive = true;
     const load = () => {
@@ -413,6 +297,15 @@ export function SettingsModal({ settings, system, onClose }: Props) {
   }, [section]);
 
   const turboLeft = system?.turboUntil ? Math.max(0, Math.ceil((system.turboUntil - now) / 60_000)) : 0;
+  // Inside the desktop shell the real values come from IPC; in a browser they do
+  // not exist at all, and the UI has to say so rather than render an empty box.
+  const tokenRequired = settings.security?.tokenRequired ?? Boolean(settings.apiToken);
+  const pairingOpen = settings.security?.pairing ?? Boolean(settings.pairingCode);
+  const pairCode = pairOverride ?? credentials?.pairingCode ?? settings.pairingCode;
+  const pairMinutes =
+    pairOverride !== null
+      ? pairingMinutesLeft(now + 10 * 60_000, now)
+      : pairingMinutesLeft(credentials?.pairingExpiresAt || settings.pairingExpiresAt, now);
 
   const saveRules = (next: Rule[]) => {
     setRules(next);
@@ -515,6 +408,14 @@ export function SettingsModal({ settings, system, onClose }: Props) {
     }
   }, [matches, query, section]);
 
+  const cleanRoots = (value: string): string[] => {
+    return value
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .slice(0, 32);
+  };
+
   const saveDir = (value: string) => {
     setDir(value);
     change({ downloadDir: value });
@@ -588,6 +489,28 @@ export function SettingsModal({ settings, system, onClose }: Props) {
 
             {section === 'general' ? (
               <>
+                <div className="settings-card">
+                  <div className="card-title">Approved roots</div>
+                  <div className="card-field">
+                    <textarea
+                      className="input mono"
+                      rows={3}
+                      spellCheck={false}
+                      placeholder="one absolute path per line — empty means every folder is allowed"
+                      aria-label="Approved download roots"
+                      value={rootsDraft}
+                      onChange={(event) => setRootsDraft(event.target.value)}
+                      onBlur={() => change({ approvedDownloadRoots: cleanRoots(rootsDraft) })}
+                    />
+                    <small className="hint-text">
+                      Where downloads are allowed to be pointed at. One directory per line, e.g.{' '}
+                      <code>/srv/downloads</code> or <code>D:\Downloads</code>. Empty keeps the default behaviour —
+                      any folder. Arming this refuses any <code>dir</code> outside the list with a 400, and the same
+                      check guards “open folder”. Changes apply immediately.
+                    </small>
+                  </div>
+                </div>
+
                 <div className="settings-card">
                   <div className="card-title">Save location</div>
                   <div className="card-row">
@@ -1015,6 +938,50 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     </Row>
                   ) : null}
                 </div>
+
+                <div className="settings-card">
+                  <div className="card-title">Antivirus</div>
+                  <Row
+                    title="Scan finished files"
+                    description="Runs an external scanner on the file once it is complete. Nothing is deleted and nothing is uploaded — an infected verdict is recorded on the row and the file is left for you to decide about."
+                  >
+                    <Switch
+                      checked={Boolean(settings.scanOnComplete)}
+                      onChange={(value) => change({ scanOnComplete: value })}
+                      label="Scan finished files"
+                    />
+                  </Row>
+                  <div className="card-field">
+                    <span className="field-label">Scanner command</span>
+                    <input
+                      className="input mono"
+                      placeholder="leave empty: Windows Defender, or clamscan on PATH"
+                      spellCheck={false}
+                      value={settings.scanCommand ?? ''}
+                      aria-label="Scanner command"
+                      onChange={(event) => change({ scanCommand: event.target.value })}
+                    />
+                    <small className="hint-text">
+                      <b>{'{file}'}</b> is replaced by the path; with no placeholder the path is
+                      appended. Exit codes: 0 clean, 1 infected (ClamAV), 2 infected on{' '}
+                      <b>MpCmdRun.exe</b> — anything else is recorded as a scan error, never as
+                      clean.
+                    </small>
+                  </div>
+                  <div className="card-field">
+                    <span className="field-label">Only these extensions</span>
+                    <input
+                      className="input mono"
+                      placeholder=".exe, .zip, .msi — empty scans everything"
+                      spellCheck={false}
+                      value={settings.scanExtensions ?? ''}
+                      aria-label="Extensions to scan"
+                      onChange={(event) => change({ scanExtensions: event.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <QuarantineCard />
 
                 <div className="settings-card">
                   <div className="card-title">Reliability</div>
@@ -1504,39 +1471,75 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     title="Require a token"
                     description="Every /api call then needs Authorization: Bearer <token>. The UI asks once and remembers it. Leave empty to keep the loopback API open."
                   >
-                    <span className={`hint-text${settings.apiToken ? ' turbo-text' : ''}`}>
-                      {settings.apiToken ? 'enabled' : 'open'}
+                    <span className={`hint-text${tokenRequired ? ' turbo-text' : ''}`}>
+                      {tokenRequired ? 'enabled' : 'open'}
                     </span>
                   </Row>
                   <div className="card-field">
                     <div className="btn-row token-row">
                       <input
                         className="input mono"
-                        placeholder="paste or generate a token"
+                        placeholder={
+                          tokenRequired
+                            ? 'a token is set — paste a new one to replace it'
+                            : secretState === 'desktop'
+                              ? 'paste or generate a token'
+                              : 'hidden — open the desktop app to set one'
+                        }
                         spellCheck={false}
+                        readOnly={secretState === 'browser'}
                         value={tokenDraft}
                         aria-label="API token"
                         onChange={(event) => setTokenDraft(event.target.value)}
-                        onBlur={() => change({ apiToken: tokenDraft.trim() })}
+                        onBlur={() => {
+                          // The field replaces the token, so leaving it empty is not
+                          // an instruction to remove one: that would silently switch
+                          // authentication off (audit S3).
+                          if (tokenDraft.trim() === '') return;
+                          adoptToken(tokenDraft);
+                          change({ apiToken: tokenDraft.trim() });
+                        }}
                       />
                       <button
                         className="btn btn-sm"
                         type="button"
+                        disabled={secretState === 'browser'}
+                        title={
+                          secretState === 'browser'
+                            ? 'Generate it in the desktop app, or paste one you already have'
+                            : undefined
+                        }
                         onClick={() => {
                           const generated = Array.from(
                             crypto.getRandomValues(new Uint8Array(16)),
                             (byte) => byte.toString(16).padStart(2, '0'),
                           ).join('');
                           setTokenDraft(generated);
+                          adoptToken(generated);
                           change({ apiToken: generated });
                         }}
                       >
                         Generate
                       </button>
+                      <button
+                        className="btn btn-sm ghost"
+                        type="button"
+                        disabled={!tokenRequired}
+                        title="Stop requiring a token. The loopback API becomes open again."
+                        onClick={() => {
+                          setTokenDraft('');
+                          adoptToken('');
+                          change({ apiToken: '' });
+                          pushToast('Token removed — the loopback API is open again', 'info');
+                        }}
+                      >
+                        Remove
+                      </button>
                     </div>
                     <small className="hint-text">
-                      Stored in state.json in clear text — it is a local-network convenience, not a
-                      vault.
+                      {secretState === 'browser'
+                        ? 'The token is not sent to browsers any more, so this page cannot show it. A browser can only learn that one is required; use the GetWort app to set it.'
+                        : 'Shown as a status, never as text: the field above only replaces the token. Stored in state.json in clear text and in a 0600 api_token file for the CLI — a local convenience, not a vault.'}
                     </small>
                   </div>
                   <Row
@@ -1728,8 +1731,9 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       }}
                     />
                     <small className="hint-text">
-                      Runs through <code>sh -c</code> (<code>cmd /C</code> on Windows) with GETWORT_FILE, GETWORT_NAME,
-                      GETWORT_DIR, GETWORT_URL and GETWORT_SIZE in the environment.
+                      Runs as a program with arguments — never through a shell — and only after you approve it,
+                      once per run. GETWORT_FILE, GETWORT_NAME, GETWORT_DIR, GETWORT_URL and GETWORT_SIZE are in
+                      the environment.
                     </small>
                   </div>
                 </div>
@@ -1760,15 +1764,16 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                     <input
                       className="input mono"
                       type="password"
-                      placeholder="hf_… (optional)"
+                      placeholder="hf_… — stored securely, re-enter to rotate"
                       autoComplete="new-password"
-                      value={settings.hfToken}
+                      value={settings.hfToken ?? ''}
                       aria-label="Hugging Face token"
                       onChange={(event) => change({ hfToken: event.target.value })}
                     />
                     <small className="hint-text">
-                      Sent only to the Hub — as a bearer header on the file listing and on the download itself. Never
-                      stored anywhere else.
+                      Sent only to the Hub — as a bearer header on the file listing and on the download itself.
+                      Stored in the OS credential store (or a 0600 secrets file on Linux), never in state.json and
+                      never shown to this page again — re-enter to rotate.
                     </small>
                   </div>
                   <div className="card-field" style={{ marginTop: 8 }}>
@@ -1904,22 +1909,34 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                   <div className="card-note">
                     Type this code into <b>extension options → Pairing</b> once. The extension trades
                     it for the API token, so the token itself never leaves the app unless you paste it.
+                    The code works for ten minutes and is replaced as soon as it is used — pair one
+                    browser, then read the next code if you have a second one.
                   </div>
                   <Row
                     title="Pairing code"
-                    description="Readable out loud over the phone to another machine on your loopback. Regenerating signs every paired browser out."
+                    description={
+                      secretState === 'browser'
+                        ? 'Hidden in a plain browser — the engine no longer sends it over HTTP. Open the GetWort app to read it here; you can still type a new one below.'
+                        : pairMinutes === null
+                          ? 'No window is open — press New code to get one that works.'
+                          : pairMinutes === 0
+                            ? 'This code has expired. Press New code to open a fresh ten-minute window.'
+                            : `Works for another ${pairMinutes} minute${pairMinutes === 1 ? '' : 's'}. Regenerating signs every paired browser out.`
+                    }
                   >
-                    <span className="hint-text mono">{settings.pairingCode || '—'}</span>
+                    <span className="hint-text mono">
+                      {secretState === 'browser' ? 'hidden' : pairCode || '—'}
+                    </span>
                   </Row>
                   <div className="card-field">
                     <div className="btn-row token-row">
                       <button
                         className="btn btn-sm"
                         type="button"
-                        disabled={!settings.pairingCode}
+                        disabled={!pairCode}
                         onClick={() => {
-                          if (!settings.pairingCode) return;
-                          void navigator.clipboard?.writeText(settings.pairingCode).then(
+                          if (!pairCode) return;
+                          void navigator.clipboard?.writeText(pairCode).then(
                             () => setPairCopied(true),
                             () => setPairCopied(false),
                           );
@@ -1931,15 +1948,20 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                       <button
                         className="btn btn-sm ghost"
                         type="button"
-                        onClick={() => change({ pairingCode: randomPairingCode() })}
+                        onClick={() => {
+                          const next = randomPairingCode();
+                          setPairOverride(next);
+                          change({ pairingCode: next });
+                        }}
                       >
                         New code
                       </button>
                     </div>
                     <small className="hint-text">
-                      {settings.apiToken
+                      {tokenRequired
                         ? 'A token is set — the extension must pair (or carry the token) before it can add downloads.'
                         : 'No token set yet: the browser can add downloads without pairing, but pairing still works.'}
+                      {pairingOpen ? '' : ' No pairing window is open right now.'}
                     </small>
                   </div>
                 </div>
@@ -2346,17 +2368,18 @@ export function SettingsModal({ settings, system, onClose }: Props) {
                 <div className="settings-card">
                   <div className="card-title">Keyboard shortcuts</div>
                   <div className="shortcut-grid">
-                    {[
-                      ['Ctrl + N', 'New download'],
-                      ['Ctrl + F', 'Search the list'],
-                      ['Ctrl + Enter', 'Start the download in the dialog'],
-                      ['/', 'Focus the search field'],
-                      ['Esc', 'Close a dialog or the details panel'],
-                      ['o', 'Open a finished file (details selected)'],
-                    ].map(([keys, action]) => (
-                      <div className="shortcut" key={keys}>
-                        <kbd>{keys}</kbd>
-                        <span>{action}</span>
+                    {/* Rendered from the table the key handler is typed against, so this list
+                        cannot name a key the window does not answer. */}
+                    {BINDINGS.map((binding) => (
+                      <div className="shortcut" key={`${binding.action}-${binding.key}`}>
+                        <kbd>{keyLabel(binding)}</kbd>
+                        <span>{t(binding.label)}</span>
+                      </div>
+                    ))}
+                    {SCOPED_BINDINGS.map((entry) => (
+                      <div className="shortcut" key={entry.keys}>
+                        <kbd>{entry.keys}</kbd>
+                        <span>{t(entry.label)}</span>
                       </div>
                     ))}
                   </div>

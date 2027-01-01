@@ -10,15 +10,22 @@ downloading, and a UI that only ever talks to it over local HTTP.**
 └───────────────┬───────────────────────────────────────────────▲───────────────┘
                 │                                               │
 ┌───────────────▼──────────────────  engine/ (Rust)  ────────────┴───────────────┐
-│  api.rs      axum router: REST, SSE, embedded static files                     │
+│  api/        axum router (mod.rs) + one file per responsibility:               │
+│              guard (Host/Origin), auth, pairing, error, prelude,               │
+│              handlers/* (one per feature), static_files (embedded UI)          │
 │  manager.rs  Shared state: downloads, settings, queue, scheduler, events        │
 │  job.rs      one download: probe → segments → workers → fsync → rename          │
 │  probe.rs    1-byte Range probe (size, range support, filename)                 │
 │  ratelimit.rs token bucket (global speed limit)                                 │
-│  store.rs    state.json, written atomically                                     │
+│  store.rs    `Store` trait: atomic, serialised, fallible persistence            │
+│              (JsonStore today; SqliteStore planned)                             │
 │  config.rs   paths, defaults, disk info                                         │
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+The API split and the `Store` contract are Stage 1 (#34); the reasoning, the
+transaction boundary and the SQLite plan are in
+[`docs/architecture/STAGE1-STORE.md`](architecture/STAGE1-STORE.md).
 
 ## 1. Process model
 
@@ -26,7 +33,7 @@ downloading, and a UI that only ever talks to it over local HTTP.**
 |---|---|---|
 | `cargo run -p getwort-engine` | one process: axum serves the UI, the API and the downloads on `127.0.0.1:5178` (`default-run = "getwort-server"`; the crate also holds the `getwort` CLI and `mz1-bench`) | `GETWORT_DATA_DIR`, else the OS config dir |
 | `cargo run --release -p getwort-engine` | same, optimised binary | same |
-| `cargo run -p getwort-app` | Tauri shell starts the engine in-process, binds 5178 first and walks to 5197, then opens a window at `http://127.0.0.1:<port>` | OS config dir (`%APPDATA%\GetWort`, `~/.config/GetWort`) |
+| `cargo run -p getwort-app` | Tauri shell starts the engine in-process (binds 5178 first, walks to 5197), then opens a window on the **bundled** UI (`WebviewUrl::App`), which reaches the engine over loopback HTTP | OS config dir (`%APPDATA%\GetWort`, `~/.config/GetWort`) |
 | `cargo tauri build` | the same binary, bundled into `.msi` / `.deb` / `.AppImage`; needs `tauri-cli`, the app does not | — |
 | `npm run dev` (UI only) | Vite on `:5173`, proxying `/api` (and the SSE stream) to `:5178` | engine's |
 
@@ -657,26 +664,38 @@ sandboxed page may make the API awkward to reach. Browsers solve this themselves
 — an extension may ask the browser to *launch* a program and speak to it over
 stdin/stdout with a 4-byte little-endian length followed by JSON.
 
-`engine/src/native.rs` is that program:
+That program is its own executable, `getwort-host`, in the `host/` crate, and the
+mechanism lives in `engine/src/native.rs` as a library the app and the CLI share:
 
 | Piece | Detail |
 |---|---|
 | `read_frame` / `write_frame` | The framing, with a 1 MiB cap (Chrome's own limit) and a clean EOF when the browser closes the pipe. Tested with hand-built bytes: short frame, truncated header, oversized frame, zero-length frame. |
 | `find_engine` | Probes `127.0.0.1:5178-5197`, 400 ms each, and only accepts an answer whose `/api/health` says `app: "getwort"`. |
-| `handle` | `{cmd:"ping"}` → port + version; `{cmd:"request", method, path, body, token}` → the same JSON the HTTP API would answer. Only `/api/*` paths are proxied, so the host is not a general-purpose proxy, and the caller's bearer token is forwarded as-is. |
-| `run_stdio` | The loop, started by `getwort-server --native-messaging`. |
-| `install` | Writes `com.getwort.host.json` into every Chrome-likes `NativeMessagingHosts` directory on this OS plus Firefox's (`allowed_extensions: ["getwort@local"]`); on Windows it also writes the `HKCU\Software\<Browser>\NativeMessagingHosts\com.getwort.host` key. |
+| `handle` | `{cmd:"ping"}` → port + version; `{cmd:"request", method, path, body, token}` → the same JSON the HTTP API would answer. Only `/api/*` paths are proxied, so the host is not a general-purpose proxy. The caller's token is used when it sends one (a paired browser from an older build); otherwise the host reads the engine's own `0600` token file. |
+| `run_stdio` | The loop. `getwort-host` with no arguments runs it; the server binary no longer has this mode. |
+| `install` | Writes `com.getwort.host.json` into every Chrome-likes `NativeMessagingHosts` directory on this OS plus Firefox's (`allowed_extensions: ["getwort@local"]`); on Windows it also writes one merged manifest under the data directory and the `HKCU\Software\<Browser>\NativeMessagingHosts\com.getwort.host` key. The `path` it writes is `host_binary()` — `GETWORT_HOST_BIN`, else this executable when it *is* the host, else `getwort-host(.exe)` next to it and in the installer's directories; never `PATH`, because a web page must not be able to choose the program. |
+| `uninstall` | Removes those manifests and the registry keys. `--uninstall-native-host` on `getwort-host`, and the options page can ask the engine to do it, so an uninstall does not leave a manifest pointing at a deleted binary. |
+
+The host starts the app when it is not running (`GETWORT_ENGINE_BIN`, then
+`getwort(.exe)` next to the host and in the same installer directories), waits for
+`/api/health` to answer, and keeps that child alive across calls; `--doctor`
+prints the binary it would launch, the manifests it finds, and which port answers.
 
 Chrome derives a native host's allowed origin from the extension **id**, and an
 unpacked extension's id is a hash of its path — so the id cannot be guessed. The
 app asks for it once (*Settings → Browser integration → Native messaging host*,
 `POST /api/native/install {extensionId}`), validates that it looks like an id, and
-reports which manifests exist (`GET /api/native`). The CLI has the same two
-switches: `--install-native-host <id>` and `--native-status`.
+reports which manifests exist (`GET /api/native`). `getwort-host
+--install-native-host [id]`, `--uninstall-native-host` and `--doctor` do the same
+from a terminal, and the installers run the first one so registration is not a
+manual step.
 
 On the extension side `engineFetch()` tries `chrome.runtime.connectNative(HOST)`
 first and falls back to the port scan on the first failure, remembering that
-(`nativeHost: false`) so the pipe is not retried on every request.
+(`nativeHost: false`) so the pipe is not retried on every request. A native call
+carries **no token**: the browser already decided which extension may open the
+pipe (the manifest's `allowed_origins`/`allowed_extensions`), and the host speaks
+for the user who installed it. Pairing remains for the HTTP fallback only.
 
 ## 4. Frontend (`web/`)
 
@@ -711,6 +730,57 @@ first and falls back to the port scan on the first failure, remembering that
 - `main.tsx` renders `MiniWidget` instead of `App` when the URL carries `?mini=1`:
   a 336×148 always-on-top window with the speed, the current file's progress and
   pause/resume, styled by the `.mini` rules in `styles.css`.
+
+## 4b. Browser extension (`extension/`)
+
+TypeScript in `src/`, bundled with esbuild by `scripts/build.mjs`, packaged for two
+stores from one `manifest.json`.
+
+| Piece | What it is |
+|---|---|
+| `src/background.ts` | The MV3 service worker (2.4k lines): click capture, download take-over, link grabber, media sniffer, badge, context menus, the message router. Bundled, because it imports the three modules below. |
+| `src/lib/protocol.ts` | The contract with the host and the engine: `NATIVE_HOST`, the port window, the framed message shapes, `/api/health`'s fields, the disconnect classification. No browser, no network — a rename here is a compile error there. |
+| `src/lib/settings.ts` | One typed `Settings` interface and one list of defaults, coerced on read. There used to be two hand-written lists that disagreed, so `paused`, `excludedSites`, `bypassKey`, `sniffMedia` and `preflight` were read out of a snapshot that never had them. |
+| `src/lib/transport.ts` | How the engine is reached: native pipe first, then a scan of 5178…5197 that must answer `app: "getwort"`, one re-scan on failure, pairing, the health probe. Typed, shared by the worker and every page. |
+| `src/{popup,options,media,clickguard,ask,welcome,diagnose,i18n}.ts` | Pages and content scripts. No imports, so they are transpiled in place and keep their top-level functions global, which is how the HTML loads them. |
+| `scripts/zip.mjs` | The archive writer: entries sorted, every timestamp pinned to 1980-01-01, fixed attributes, deflate level 9. Two builds of one tree produce the same bytes, so a published SHA-256 can be reproduced. |
+
+`npm run typecheck --workspace extension` is the strict project (`src/lib`); the
+pages are held to `tsconfig.all.json`, which reports how many typing gaps remain
+(202 today, from 251) — a ratchet, per file, printed by CI on every run.
+
+The build is what is tested: `extension/test/run.mjs` builds first, then runs six
+suites (sniffer 26, capture 57, pairing 24, diagnose 25, i18n 13, compat 24 — 169
+assertions, 0 failed), three of
+them against `dist/chrome/background.js` in a `vm` with a `chrome` stand-in. That
+proves the logic and not the packaging.
+
+The packaging is what the `windows-browser` CI job is for, and it asserts seven
+things in a browser, not in a stand-in: the MV3 worker starts; `chrome.runtime.id`
+read from inside the popup is the id the manifest `key` derives; the popup loads
+and is screenshotted; `chrome.runtime.connectNative('com.getwort.host')` launches
+the `getwort-host` built from the same commit and answers a `ping` with the engine's
+port; a proxied `GET /api/state` answers 200 while the same request straight from
+the page is 401 — because only the host holds the engine's token. Further up the
+same job, the host is pinged by hand with a browser's argv and the registration is
+read back out of the registry, so a failure says which of the four died.
+
+It runs on `windows-latest` and with Playwright's Chromium rather than branded
+Chrome. Both choices are forced. Branded Chrome stopped honouring
+`--load-extension` in 2025, so it cannot load an unpacked build; and on Linux a
+Chromium started with `--user-data-dir` resolves native hosts inside that profile,
+where — with the manifest in six product directories *and* three system-wide ones
+*and* the profile itself — the Playwright build still reported "Native host has
+exited" without ever executing the manifest's `path` (the wrapper that logs its own
+argv was never run, while the extension's own error changed from "not found" to
+"has exited", so something was being read and it was not our file). Windows finds
+hosts through the registry, which is a path this branch already proves by querying
+it three times: install, runtime, uninstall.
+
+`extension/test/browser/host-ping.mjs` is the same ping without a browser — a
+framed `{"cmd":"ping"}` on stdin, the origin as the first argument, the reply
+asserted — so a host that cannot start fails in seconds with a reason instead of
+six minutes later as "Native host has exited".
 
 ## 5. Desktop shell (`src-tauri/`)
 
