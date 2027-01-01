@@ -32,7 +32,6 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -123,29 +122,21 @@ impl Receiver {
 /// Six digits, from the clock and the process id. Not a secret worth an RNG: it
 /// is a doorman's question, not a key, and the traffic itself is in clear.
 pub fn generated_pin() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or(0);
-    format!("{:06}", (nanos + std::process::id() as u128) % 1_000_000)
+    // Six digits is a protocol-driven UX constraint; the entropy has to come
+    // from a CSPRNG, not from the clock. uuid v4 is getrandom-backed.
+    format!("{:06}", uuid::Uuid::new_v4().as_u128() % 1_000_000)
 }
 
 fn random_fingerprint() -> String {
-    // No new dependency: the fingerprint only has to avoid self-discovery.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or(0);
-    format!("getwort-{nanos:x}-{}", std::process::id())
+    // uuid v4 is already a dependency (getrandom-backed); the fingerprint
+    // only has to avoid self-discovery, but it must not repeat either.
+    format!("getwort-{}", uuid::Uuid::new_v4().simple())
 }
 
 fn random_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or(0);
-    let mixed = nanos ^ ((std::process::id() as u128) << 64);
-    format!("{:032x}", mixed)
+    // This token is the only credential between the network and writing
+    // into the user's receive folder. uuid v4 is already a dependency.
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// A file name from the network is a name, never a path.
@@ -769,6 +760,21 @@ mod tests {
         let second = Receiver::new("b", None, PathBuf::from("/tmp"), DEFAULT_PORT);
         assert_ne!(first.fingerprint, second.fingerprint);
         assert_ne!(random_token(), random_token());
+    }
+
+    #[test]
+    fn a_burst_of_tokens_and_fingerprints_never_repeats() {
+        // Regression: two values built in the same clock tick used to compare
+        // equal on coarse-clock runners (macOS CI) and fail the suite. The
+        // burst is deliberately tight — this test fails within milliseconds
+        // on any time-derived implementation.
+        use std::collections::HashSet;
+        let tokens: HashSet<String> = (0..10_000).map(|_| random_token()).collect();
+        assert_eq!(tokens.len(), 10_000, "random_token repeated");
+        let fingerprints: HashSet<String> = (0..1_000).map(|_| random_fingerprint()).collect();
+        assert_eq!(fingerprints.len(), 1_000, "random_fingerprint repeated");
+        let pins: HashSet<String> = (0..1_000).map(|_| generated_pin()).collect();
+        assert!(pins.iter().all(|pin| pin.len() == 6 && pin.chars().all(|c| c.is_ascii_digit())));
     }
 
     #[test]
